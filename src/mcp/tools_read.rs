@@ -1,5 +1,6 @@
 //! Read-only MCP tool implementations (`vault_overview`, `read_note`, `search_vault`,
-//! `query_graph`, `inspect_visual`, `read_canvas`, `query_base`).
+//! `query_graph`, `inspect_visual`, `read_canvas`, `query_base`, `workspace_query`,
+//! `tasks_and_reminders`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,15 +15,20 @@ use rmcp::{
 use crate::config::resolve_daily_note_path;
 use crate::error::{VaultError, VaultResult};
 use crate::index::VaultEngine;
-use crate::index::hybrid::{SearchFilters, SearchMode, SearchRequest};
+use crate::index::hybrid::{
+    SearchFilters, SearchMode, SearchRequest, decode_opaque_cursor, encode_opaque_cursor,
+};
 use crate::mcp::server::ObsidianServer;
 use crate::mcp::types::{
-    GraphBacklinkDto, GraphOutlinkDto, GraphQueryType, HubEntryDto, InspectVisualOutput,
-    InspectVisualParams, NoteLinksDto, PropertySchemaEntryDto, QueryBaseOutput, QueryBaseParams,
-    QueryGraphOutput, QueryGraphParams, ReadCanvasOutput, ReadCanvasParams, ReadNoteItemDto,
-    ReadNoteOutput, ReadNoteParams, ReadNoteView, RecentFileDto, SearchVaultOutput,
-    SearchVaultParams, SectionTargetType, TagCountDto, TreeEntryDto, UnresolvedLinkDto,
-    VaultOverviewMode, VaultOverviewOutput, VaultOverviewParams, VisualKindDto,
+    DailyBriefingDto, GraphBacklinkDto, GraphOutlinkDto, GraphQueryType, HubEntryDto,
+    InspectVisualOutput, InspectVisualParams, NoteLinksDto, ProjectBriefDto, ProjectDto,
+    PropertySchemaEntryDto, QueryBaseOutput, QueryBaseParams, QueryGraphOutput, QueryGraphParams,
+    ReadCanvasOutput, ReadCanvasParams, ReadNoteItemDto, ReadNoteOutput, ReadNoteParams,
+    ReadNoteView, RecentFileDto, ReminderDto, ScratchpadFullDto, ScratchpadSummaryDto,
+    SearchVaultOutput, SearchVaultParams, SectionTargetType, SpaceDto, StoreStatsDto, TagCountDto,
+    TaskDto, TasksAndRemindersOutput, TasksAndRemindersParams, TasksRemindersAction, TreeEntryDto,
+    UnresolvedLinkDto, VaultOverviewMode, VaultOverviewOutput, VaultOverviewParams, VisualKindDto,
+    WorkspaceQueryAction, WorkspaceQueryOutput, WorkspaceQueryParams,
 };
 use crate::parsers::base::{evaluate_base_view, parse_base};
 use crate::parsers::canvas::{parse_canvas, to_semantic};
@@ -32,6 +38,7 @@ use crate::parsers::visual::{
     MAX_VISUAL_LONG_EDGE, read_vault_image_as_png, render_excalidraw_with_companions,
 };
 use crate::security::VaultJail;
+use crate::store::{ReminderTrigger, ScratchpadKind, TaskPriority, TaskStatus, now_epoch_ms};
 
 const MAX_FULL_NOTE_CHARS: usize = 200_000;
 const MAX_BATCH_NOTE_PATHS: usize = 20;
@@ -101,13 +108,22 @@ impl ObsidianServer {
                     .limit
                     .unwrap_or(DEFAULT_OVERVIEW_LIMIT)
                     .clamp(1, MAX_OVERVIEW_LIMIT);
-                let offset = match parse_cursor_offset(params.cursor.as_deref()) {
-                    Ok(offset) => offset,
-                    Err(err) => return Self::err_result(err),
+                let start_dir = params.folder.as_deref().unwrap_or("");
+                let scope_fp = tree_scope_fp(start_dir, max_depth);
+                let offset = match params
+                    .cursor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => match decode_opaque_cursor(raw, &scope_fp, &vault_hash) {
+                        Ok(off) => off,
+                        Err(err) => return Self::err_result(err),
+                    },
+                    None => 0,
                 };
 
                 let mut entries = Vec::new();
-                let start_dir = params.folder.as_deref().unwrap_or("");
                 if let Err(err) =
                     collect_tree_entries(engine.jail(), start_dir, 1, max_depth, &mut entries)
                 {
@@ -118,7 +134,8 @@ impl ObsidianServer {
                 let page: Vec<TreeEntryDto> =
                     entries.into_iter().skip(offset).take(limit).collect();
                 let next_idx = offset + page.len();
-                let next_cursor = (next_idx < total_entries).then(|| next_idx.to_string());
+                let next_cursor = (next_idx < total_entries)
+                    .then(|| encode_opaque_cursor(next_idx, &scope_fp, &vault_hash));
                 let returned = page.len();
 
                 let output = VaultOverviewOutput {
@@ -342,11 +359,17 @@ impl ObsidianServer {
                 Err(err) => return Self::err_result(err),
             };
             let rel_path = item.rel_path.clone();
+            let triggered_reminders = engine
+                .trigger_reminders_for_notes(std::slice::from_ref(&rel_path))
+                .into_iter()
+                .map(Into::into)
+                .collect();
             let output = ReadNoteOutput {
                 view,
                 vault_hash,
                 notes: vec![item],
                 error_count: 0,
+                triggered_reminders,
             };
             return Self::ok_structured(&output, format!("Read daily note '{rel_path}'."));
         }
@@ -405,11 +428,22 @@ impl ObsidianServer {
             }
 
             let ok_count = notes.len() - error_count;
+            let read_paths: Vec<String> = notes
+                .iter()
+                .filter(|n| n.error.is_none())
+                .map(|n| n.rel_path.clone())
+                .collect();
+            let triggered_reminders = engine
+                .trigger_reminders_for_notes(&read_paths)
+                .into_iter()
+                .map(Into::into)
+                .collect();
             let output = ReadNoteOutput {
                 view,
                 vault_hash,
                 notes,
                 error_count,
+                triggered_reminders,
             };
             return Self::ok_structured(
                 &output,
@@ -428,11 +462,17 @@ impl ObsidianServer {
             Err(err) => return Self::err_result(err),
         };
         let rel_path = item.rel_path.clone();
+        let triggered_reminders = engine
+            .trigger_reminders_for_notes(std::slice::from_ref(&rel_path))
+            .into_iter()
+            .map(Into::into)
+            .collect();
         let output = ReadNoteOutput {
             view,
             vault_hash,
             notes: vec![item],
             error_count: 0,
+            triggered_reminders,
         };
         Self::ok_structured(&output, format!("Read note '{rel_path}'."))
     }
@@ -1046,21 +1086,478 @@ impl ObsidianServer {
             ),
         )
     }
+
+    /// Query spaces, projects, project briefs, scratchpads (manifest-only or O(1) blob read),
+    /// and store telemetry in the vault's binary OBSP workspace store.
+    #[tool(
+        name = "workspace_query",
+        description = "Query workspace spaces, projects, project briefs (with triggered reminders), scratchpad manifests/search/full-reads, and OBSP store statistics.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<WorkspaceQueryOutput>(),
+        annotations(
+            title = "Workspace Query",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn workspace_query(
+        &self,
+        Parameters(params): Parameters<WorkspaceQueryParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let engine = match self.resolve_vault(params.vault.as_deref()) {
+            Ok(engine) => engine,
+            Err(err) => return Self::err_result(err),
+        };
+
+        let action = params.action;
+        let space = non_empty_trimmed(params.space.as_deref());
+        let project = non_empty_trimmed(params.project.as_deref());
+        let include_archived = params.include_archived.unwrap_or(false);
+        let include_superseded = params.include_superseded.unwrap_or(false);
+
+        let mut output = WorkspaceQueryOutput {
+            action,
+            vault_hash: String::new(),
+            spaces: None,
+            projects: None,
+            brief: None,
+            scratchpads: None,
+            scratchpad: None,
+            stats: None,
+        };
+
+        let summary = match action {
+            WorkspaceQueryAction::ListSpaces => {
+                let spaces = match engine.with_store(|s| {
+                    Ok(s.list_spaces(include_archived)
+                        .into_iter()
+                        .cloned()
+                        .map(Into::into)
+                        .collect::<Vec<SpaceDto>>())
+                }) {
+                    Ok(list) => list,
+                    Err(err) => return Self::err_result(err),
+                };
+                let count = spaces.len();
+                output.spaces = Some(spaces);
+                format!("Listed {count} workspace space(s).")
+            }
+            WorkspaceQueryAction::ListProjects => {
+                let projects = match engine.with_store(|s| {
+                    Ok(s.list_projects(space, None, include_archived)?
+                        .into_iter()
+                        .cloned()
+                        .map(Into::into)
+                        .collect::<Vec<ProjectDto>>())
+                }) {
+                    Ok(list) => list,
+                    Err(err) => return Self::err_result(err),
+                };
+                let count = projects.len();
+                output.projects = Some(projects);
+                format!("Listed {count} workspace project(s).")
+            }
+            WorkspaceQueryAction::ProjectBrief => {
+                let Some(project_key) = project else {
+                    return Self::err_result(VaultError::validation(
+                        "'project' is required for action 'project_brief'",
+                    ));
+                };
+                let brief = match engine.with_store(|s| s.project_brief(project_key, space)) {
+                    Ok(b) => b,
+                    Err(err) => return Self::err_result(err),
+                };
+                let mut brief_dto = ProjectBriefDto::from(brief);
+                let triggered: Vec<ReminderDto> = engine
+                    .trigger_reminders_for_project(&brief_dto.project.id)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                for rem in triggered {
+                    if let Some(existing) = brief_dto
+                        .triggered_reminders
+                        .iter_mut()
+                        .find(|r| r.id == rem.id)
+                    {
+                        *existing = rem;
+                    } else {
+                        brief_dto.triggered_reminders.push(rem);
+                    }
+                }
+                let msg = format!(
+                    "Project brief '{}': {} active task(s), {} pinned / {} recent scratchpad(s), {} reminder(s).",
+                    brief_dto.project.name,
+                    brief_dto.active_tasks.len(),
+                    brief_dto.pinned_scratchpads.len(),
+                    brief_dto.recent_scratchpads.len(),
+                    brief_dto.triggered_reminders.len(),
+                );
+                output.brief = Some(brief_dto);
+                msg
+            }
+            WorkspaceQueryAction::ListScratchpads => {
+                let kind: Option<ScratchpadKind> = params.kind.map(Into::into);
+                let filter_tags = normalize_tags(params.tags);
+                let limit = params.limit.unwrap_or(50).clamp(1, MAX_OVERVIEW_LIMIT);
+                let scratchpads = match engine.with_store(|s| {
+                    let mut list = s.list_scratchpads(
+                        space,
+                        project,
+                        kind,
+                        None,
+                        include_archived,
+                        include_superseded,
+                    )?;
+                    if !filter_tags.is_empty() {
+                        list.retain(|m| {
+                            filter_tags
+                                .iter()
+                                .all(|req| m.tags.iter().any(|mt| mt.eq_ignore_ascii_case(req)))
+                        });
+                    }
+                    list.truncate(limit);
+                    Ok(list
+                        .into_iter()
+                        .cloned()
+                        .map(Into::into)
+                        .collect::<Vec<ScratchpadSummaryDto>>())
+                }) {
+                    Ok(list) => list,
+                    Err(err) => return Self::err_result(err),
+                };
+                let count = scratchpads.len();
+                output.scratchpads = Some(scratchpads);
+                format!("Listed {count} scratchpad manifest(s).")
+            }
+            WorkspaceQueryAction::ReadScratchpad => {
+                let Some(id) = non_empty_trimmed(params.scratchpad_id.as_deref()) else {
+                    return Self::err_result(VaultError::validation(
+                        "'scratchpad_id' is required for action 'read_scratchpad'",
+                    ));
+                };
+                let full: ScratchpadFullDto = match engine
+                    .with_store(|s| s.read_scratchpad(engine.jail(), id).map(Into::into))
+                {
+                    Ok(sp) => sp,
+                    Err(err) => return Self::err_result(err),
+                };
+                let msg = format!(
+                    "Read scratchpad '{}' ({} bytes).",
+                    full.meta.title, full.meta.byte_len
+                );
+                output.scratchpad = Some(full);
+                msg
+            }
+            WorkspaceQueryAction::SearchScratchpads => {
+                let Some(query) = non_empty_trimmed(params.query.as_deref()) else {
+                    return Self::err_result(VaultError::validation(
+                        "'query' is required and must be non-empty for action 'search_scratchpads'",
+                    ));
+                };
+                let kind: Option<ScratchpadKind> = params.kind.map(Into::into);
+                let filter_tags = normalize_tags(params.tags);
+                let limit = params.limit.unwrap_or(20).clamp(1, MAX_OVERVIEW_LIMIT);
+                let hits = match engine.with_store(|s| {
+                    let list = s.search_scratchpads(
+                        query,
+                        space,
+                        project,
+                        kind,
+                        &filter_tags,
+                        limit,
+                        engine.embedder(),
+                    )?;
+                    Ok(list
+                        .into_iter()
+                        .map(Into::into)
+                        .collect::<Vec<ScratchpadSummaryDto>>())
+                }) {
+                    Ok(list) => list,
+                    Err(err) => return Self::err_result(err),
+                };
+                let count = hits.len();
+                output.scratchpads = Some(hits);
+                format!("Found {count} matching scratchpad(s).")
+            }
+            WorkspaceQueryAction::StoreStats => {
+                let stats: StoreStatsDto = match engine.with_store(|s| Ok(s.stats().into())) {
+                    Ok(st) => st,
+                    Err(err) => return Self::err_result(err),
+                };
+                let msg = format!(
+                    "OBSP store: {} spaces, {} projects, {} active scratchpads, {} open tasks, {} pending reminders.",
+                    stats.spaces_count,
+                    stats.projects_count,
+                    stats.active_scratchpads_count,
+                    stats.open_tasks_count,
+                    stats.pending_reminders_count,
+                );
+                output.stats = Some(stats);
+                msg
+            }
+        };
+
+        output.vault_hash = engine.vault_hash();
+        Self::ok_structured(&output, summary)
+    }
+
+    /// Query tasks, active timers, reminders, due reminders, or generate a daily operational briefing.
+    #[tool(
+        name = "tasks_and_reminders",
+        description = "Query workspace tasks, active timer task, scheduled/contextual reminders, due reminders, or a daily briefing.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<TasksAndRemindersOutput>(),
+        annotations(
+            title = "Tasks and Reminders",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn tasks_and_reminders(
+        &self,
+        Parameters(params): Parameters<TasksAndRemindersParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let engine = match self.resolve_vault(params.vault.as_deref()) {
+            Ok(engine) => engine,
+            Err(err) => return Self::err_result(err),
+        };
+
+        let action = params.action;
+        let space = non_empty_trimmed(params.space.as_deref());
+        let project = non_empty_trimmed(params.project.as_deref());
+        let note_ref = non_empty_trimmed(params.note_ref.as_deref());
+        let include_deleted = params.include_deleted.unwrap_or(false);
+        let now_ms = now_epoch_ms();
+
+        let mut output = TasksAndRemindersOutput {
+            action,
+            vault_hash: engine.vault_hash(),
+            tasks: None,
+            task: None,
+            active_task: None,
+            reminders: None,
+            daily_briefing: None,
+        };
+
+        let summary = match action {
+            TasksRemindersAction::ListTasks => {
+                let status: Option<TaskStatus> = params.status.map(Into::into);
+                let priority: Option<TaskPriority> = params.priority.map(Into::into);
+                let tag = non_empty_trimmed(params.tag.as_deref());
+                let limit = params.limit.unwrap_or(100).clamp(1, MAX_OVERVIEW_LIMIT);
+
+                let tasks = match engine.with_store(|s| {
+                    let mut list = s.list_tasks(
+                        space,
+                        project,
+                        note_ref,
+                        status,
+                        priority,
+                        tag,
+                        include_deleted,
+                    )?;
+                    list.truncate(limit);
+                    Ok(list
+                        .into_iter()
+                        .cloned()
+                        .map(|t| TaskDto::from_record_at(t, now_ms))
+                        .collect::<Vec<TaskDto>>())
+                }) {
+                    Ok(list) => list,
+                    Err(err) => return Self::err_result(err),
+                };
+                let count = tasks.len();
+                output.tasks = Some(tasks);
+                format!("Listed {count} task(s).")
+            }
+            TasksRemindersAction::GetTask => {
+                let Some(task_id) = non_empty_trimmed(params.task_id.as_deref()) else {
+                    return Self::err_result(VaultError::validation(
+                        "'task_id' is required for action 'get_task'",
+                    ));
+                };
+                let task = match engine.with_store(|s| {
+                    s.get_task(task_id)
+                        .cloned()
+                        .map(|t| TaskDto::from_record_at(t, now_ms))
+                }) {
+                    Ok(t) => t,
+                    Err(err) => return Self::err_result(err),
+                };
+                let msg = format!("Task '{}' [{}].", task.title, task.id);
+                output.task = Some(task);
+                msg
+            }
+            TasksRemindersAction::ActiveTimer => {
+                let active = match engine.with_store(|s| {
+                    Ok(s.active_timer_task()
+                        .cloned()
+                        .map(|t| TaskDto::from_record_at(t, now_ms)))
+                }) {
+                    Ok(t) => t,
+                    Err(err) => return Self::err_result(err),
+                };
+                let msg = match &active {
+                    Some(t) => format!("Active timer: '{}' ({}s elapsed).", t.title, t.active_secs),
+                    None => "No active task timer running.".to_string(),
+                };
+                output.active_task = active;
+                msg
+            }
+            TasksRemindersAction::ListReminders => {
+                let limit = params.limit.unwrap_or(100).clamp(1, MAX_OVERVIEW_LIMIT);
+                let reminders = match engine.with_store(|s| {
+                    let mut list = s.list_reminders(None, space, project, include_deleted)?;
+                    if let Some(nr) = note_ref {
+                        list.retain(|r| {
+                            r.note_ref.as_deref() == Some(nr)
+                                || matches!(&r.trigger, ReminderTrigger::OnNoteRead { note_path } if note_path == nr)
+                        });
+                    }
+                    list.sort_by(|a, b| {
+                        a.next_fire_at_ms
+                            .unwrap_or(i64::MAX)
+                            .cmp(&b.next_fire_at_ms.unwrap_or(i64::MAX))
+                            .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                    });
+                    list.truncate(limit);
+                    Ok(list
+                        .into_iter()
+                        .cloned()
+                        .map(Into::into)
+                        .collect::<Vec<ReminderDto>>())
+                }) {
+                    Ok(list) => list,
+                    Err(err) => return Self::err_result(err),
+                };
+                let count = reminders.len();
+                output.reminders = Some(reminders);
+                format!("Listed {count} reminder(s).")
+            }
+            TasksRemindersAction::DueReminders => {
+                let mut due = engine.due_reminders_snapshot(now_ms);
+                if let Some(limit) = params.limit {
+                    due.truncate(limit.clamp(1, MAX_OVERVIEW_LIMIT));
+                }
+                let reminders: Vec<ReminderDto> = due.into_iter().map(Into::into).collect();
+                let count = reminders.len();
+                output.reminders = Some(reminders);
+                format!("{count} due reminder(s).")
+            }
+            TasksRemindersAction::DailyBriefing => {
+                let due_horizon_ms = now_ms.saturating_add(24 * 3_600 * 1_000);
+                let briefing = match engine.with_store(|s| {
+                    let space_filter = match space {
+                        Some(sp) => Some(s.get_space(sp)?.id.clone()),
+                        None => None,
+                    };
+                    let project_filter = match project {
+                        Some(pr) => Some(s.get_project(pr, space_filter.as_deref())?.id.clone()),
+                        None => None,
+                    };
+
+                    let tasks = s.list_tasks(space, project, None, None, None, None, false)?;
+                    let in_progress_tasks: Vec<TaskDto> = tasks
+                        .iter()
+                        .copied()
+                        .filter(|t| t.status == TaskStatus::InProgress)
+                        .cloned()
+                        .map(|t| TaskDto::from_record_at(t, now_ms))
+                        .collect();
+                    let urgent_or_due_tasks: Vec<TaskDto> = tasks
+                        .iter()
+                        .copied()
+                        .filter(|t| !t.deleted && !t.status.is_terminal())
+                        .filter(|t| {
+                            matches!(t.priority, TaskPriority::Urgent | TaskPriority::High)
+                                || t.due_at_ms.is_some_and(|due| due <= due_horizon_ms)
+                        })
+                        .cloned()
+                        .map(|t| TaskDto::from_record_at(t, now_ms))
+                        .collect();
+
+                    let due_reminders: Vec<ReminderDto> = s
+                        .due_reminders(now_ms)
+                        .into_iter()
+                        .filter(|r| {
+                            space_filter
+                                .as_deref()
+                                .is_none_or(|sid| r.space_id.as_deref() == Some(sid))
+                        })
+                        .filter(|r| {
+                            project_filter
+                                .as_deref()
+                                .is_none_or(|pid| r.project_id.as_deref() == Some(pid))
+                        })
+                        .cloned()
+                        .map(Into::into)
+                        .collect();
+
+                    let mut scratchpads =
+                        s.list_scratchpads(space, project, None, None, false, false)?;
+                    scratchpads.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
+                    scratchpads.truncate(10);
+                    let recent_scratchpads: Vec<ScratchpadSummaryDto> =
+                        scratchpads.into_iter().cloned().map(Into::into).collect();
+
+                    Ok(DailyBriefingDto {
+                        in_progress_tasks,
+                        urgent_or_due_tasks,
+                        due_reminders,
+                        recent_scratchpads,
+                    })
+                }) {
+                    Ok(b) => b,
+                    Err(err) => return Self::err_result(err),
+                };
+
+                let msg = format!(
+                    "Daily briefing: {} in-progress, {} urgent/due task(s), {} due reminder(s), {} recent scratchpad(s).",
+                    briefing.in_progress_tasks.len(),
+                    briefing.urgent_or_due_tasks.len(),
+                    briefing.due_reminders.len(),
+                    briefing.recent_scratchpads.len(),
+                );
+                output.daily_briefing = Some(briefing);
+                msg
+            }
+        };
+
+        Self::ok_structured(&output, summary)
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn parse_cursor_offset(cursor: Option<&str>) -> VaultResult<usize> {
-    match cursor.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => raw.parse::<usize>().map_err(|_| {
-            VaultError::validation(format!(
-                "invalid pagination cursor '{raw}'; expected a non-negative integer"
-            ))
-        }),
-        None => Ok(0),
-    }
+fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn normalize_tags(tags: Option<Vec<String>>) -> Vec<String> {
+    tags.unwrap_or_default()
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn tree_scope_fp(folder: &str, max_depth: usize) -> String {
+    let normalized = folder
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"obsidian-mcp:tree-cursor:v1:");
+    hasher.update(normalized.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&(max_depth as u64).to_le_bytes());
+    let hex = hasher.finalize().to_hex();
+    hex.as_str()[..16].to_string()
 }
 
 fn short_hash_prefix(hash: &str) -> &str {

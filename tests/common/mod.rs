@@ -105,6 +105,7 @@ pub struct McpStdioClient {
     stdout: std::io::BufReader<std::process::ChildStdout>,
     stderr_thread: Option<std::thread::JoinHandle<String>>,
     next_id: i64,
+    notifications: Vec<serde_json::Value>,
 }
 
 #[allow(dead_code)]
@@ -153,6 +154,42 @@ impl McpStdioClient {
             stdout,
             stderr_thread: Some(stderr_thread),
             next_id: 1,
+            notifications: Vec::new(),
+        }
+    }
+
+    /// Drains and returns all server-pushed JSON-RPC notifications captured during requests.
+    pub fn take_notifications(&mut self) -> Vec<serde_json::Value> {
+        std::mem::take(&mut self.notifications)
+    }
+
+    /// Reads the next non-empty JSON-RPC 2.0 message (notification or response) from stdout.
+    pub fn read_next_message(&mut self) -> serde_json::Value {
+        use std::io::BufRead as _;
+
+        loop {
+            let mut line = String::new();
+            let n = self
+                .stdout
+                .read_line(&mut line)
+                .expect("read line from mcp stdout");
+            if n == 0 {
+                let stderr = self.drain_stderr_for_diag();
+                panic!("MCP server closed stdout unexpectedly; stderr:\n{stderr}");
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let msg: serde_json::Value = serde_json::from_str(trimmed).unwrap_or_else(|err| {
+                panic!("stray non-JSON output on MCP stdout ({err}): {trimmed:?}")
+            });
+            assert_eq!(
+                msg.get("jsonrpc").and_then(|v| v.as_str()),
+                Some("2.0"),
+                "invalid JSON-RPC envelope on MCP stdout: {trimmed}"
+            );
+            return msg;
         }
     }
 
@@ -256,6 +293,7 @@ impl McpStdioClient {
                         msg.get("method").and_then(|v| v.as_str()).is_some(),
                         "JSON-RPC message without id must be a notification with method: {trimmed}"
                     );
+                    self.notifications.push(msg);
                 }
                 Some(other_id) => {
                     panic!(

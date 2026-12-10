@@ -17,7 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ObsidianConfig, VaultDescriptor};
-use crate::error::{VaultError, VaultResult};
+use crate::error::{ErrorCode, VaultError, VaultResult};
 use crate::index::bloom::BlockedTrigramBloom;
 use crate::index::bm25::{Bm25Index, IndexedChunkInput};
 use crate::index::graph::{
@@ -39,8 +39,12 @@ use crate::parsers::markdown::{
     BlockRefInfo, HeadingInfo, NoteChunk, TaskItem, parse_markdown_note,
 };
 use crate::security::{PathGate, VaultFileEntry, VaultJail};
+use crate::store::{
+    ReminderRecord, ReminderStatus, ReminderTrigger, VaultStore, now_epoch_ms,
+    render_dashboard_markdown, render_project_board_markdown,
+};
 
-const PERSISTED_INDEX_META_VERSION: u32 = 1;
+const PERSISTED_INDEX_META_VERSION: u32 = 2;
 
 /// High-level summary statistics of the indexed vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +117,7 @@ struct CachedParsedDoc {
     mtime_ns: i128,
     content_hash: String,
     file_merkle: FileMerkleMeta,
+    is_generated: bool,
 }
 
 /// Postcard-safe persisted representation (avoids `serde_json::Value` in binary encoding).
@@ -134,6 +139,8 @@ struct PersistedCacheDoc {
     mtime_ns: i128,
     content_hash: String,
     file_merkle: FileMerkleMeta,
+    #[serde(default)]
+    is_generated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +174,7 @@ impl From<&CachedParsedDoc> for PersistedCacheDoc {
             mtime_ns: doc.mtime_ns,
             content_hash: doc.content_hash.clone(),
             file_merkle: doc.file_merkle.clone(),
+            is_generated: doc.is_generated,
         }
     }
 }
@@ -193,6 +201,7 @@ impl From<PersistedCacheDoc> for CachedParsedDoc {
             mtime_ns: doc.mtime_ns,
             content_hash: doc.content_hash,
             file_merkle: doc.file_merkle,
+            is_generated: doc.is_generated,
         }
     }
 }
@@ -208,6 +217,7 @@ struct VaultIndexState {
     image_files: Vec<VaultFileEntry>,
     merkle_history: MerkleHistory,
     snapshot_hashes: VecDeque<String>,
+    store_merkle_hex: String,
     last_refresh_stats: RefreshStats,
     cache_hydrated: bool,
 }
@@ -225,16 +235,24 @@ impl VaultIndexState {
             image_files: Vec::new(),
             merkle_history: MerkleHistory::new(),
             snapshot_hashes: VecDeque::with_capacity(MAX_MERKLE_HISTORY),
+            store_merkle_hex: String::new(),
             last_refresh_stats: RefreshStats::default(),
             cache_hydrated: false,
         }
     }
 
     fn vault_hash(&self) -> String {
-        self.merkle_history
+        let file_root = self
+            .merkle_history
             .latest()
             .map(|s| s.root_hex.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if self.store_merkle_hex.is_empty() {
+            file_root
+        } else {
+            let combined = format!("{file_root}:{}", self.store_merkle_hex);
+            blake3::hash(combined.as_bytes()).to_hex().to_string()
+        }
     }
 }
 
@@ -247,8 +265,11 @@ pub struct VaultEngine {
     cache_dir: Option<PathBuf>,
     embedder: Arc<dyn Embedder>,
     enable_cache: bool,
+    enable_projections: bool,
     refresh_lock: Mutex<()>,
     state: RwLock<VaultIndexState>,
+    store: RwLock<VaultStore>,
+    store_notify: Arc<tokio::sync::Notify>,
 }
 
 impl VaultEngine {
@@ -262,6 +283,28 @@ impl VaultEngine {
         embedder: Arc<dyn Embedder>,
         enable_cache: bool,
     ) -> VaultResult<Self> {
+        Self::open_with_options(
+            desc,
+            read_only,
+            allow_permanent_delete,
+            cache_root_override,
+            embedder,
+            enable_cache,
+            true,
+        )
+    }
+
+    /// Opens a vault with explicit projection control, warming from cache and `.obsp` store
+    /// before performing an initial incremental [`VaultEngine::refresh`].
+    pub fn open_with_options(
+        desc: &VaultDescriptor,
+        read_only: bool,
+        allow_permanent_delete: bool,
+        cache_root_override: Option<&Path>,
+        embedder: Arc<dyn Embedder>,
+        enable_cache: bool,
+        enable_projections: bool,
+    ) -> VaultResult<Self> {
         let mut jail = VaultJail::open(
             &desc.path,
             PathGate::default(),
@@ -269,6 +312,7 @@ impl VaultEngine {
             allow_permanent_delete,
         )?;
         let config = ObsidianConfig::load_from_jail(&mut jail)?;
+        let store = VaultStore::open(&jail)?;
 
         let cache_dir = if enable_cache {
             cache_root_override
@@ -282,6 +326,11 @@ impl VaultEngine {
         let model_id = embedder.model_id().to_string();
         let dim = embedder.dim();
         let mut initial_state = VaultIndexState::empty(&model_id, dim);
+        initial_state.store_merkle_hex = if store.is_empty() {
+            String::new()
+        } else {
+            store.merkle_hex()
+        };
 
         if enable_cache
             && let Some(ref dir) = cache_dir
@@ -309,8 +358,11 @@ impl VaultEngine {
             cache_dir,
             embedder,
             enable_cache,
+            enable_projections,
             refresh_lock: Mutex::new(()),
             state: RwLock::new(initial_state),
+            store: RwLock::new(store),
+            store_notify: Arc::new(tokio::sync::Notify::new()),
         };
 
         engine.refresh()?;
@@ -391,7 +443,9 @@ impl VaultEngine {
             {
                 reused_files += 1;
                 new_cached_docs.insert(entry.rel_path.clone(), cached.clone());
-                ordered_docs.push(cached.clone());
+                if !cached.is_generated {
+                    ordered_docs.push(cached.clone());
+                }
                 continue;
             }
 
@@ -422,7 +476,9 @@ impl VaultEngine {
 
             reparsed_files += 1;
             new_cached_docs.insert(entry.rel_path.clone(), parsed_doc.clone());
-            ordered_docs.push(parsed_doc);
+            if !parsed_doc.is_generated {
+                ordered_docs.push(parsed_doc);
+            }
         }
 
         let files_removed = prev_cached_docs
@@ -589,8 +645,10 @@ impl VaultEngine {
         };
 
         let persisted_meta = if self.enable_cache && self.cache_dir.is_some() && anything_changed {
-            let persisted_docs: Vec<PersistedCacheDoc> =
-                ordered_docs.iter().map(PersistedCacheDoc::from).collect();
+            let persisted_docs: Vec<PersistedCacheDoc> = new_cached_docs
+                .values()
+                .map(PersistedCacheDoc::from)
+                .collect();
             Some((
                 PersistedCacheMeta {
                     schema_version: PERSISTED_INDEX_META_VERSION,
@@ -966,6 +1024,271 @@ impl VaultEngine {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         guard.image_files.clone()
     }
+
+    pub fn store_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.store_notify)
+    }
+
+    pub fn enable_projections(&self) -> bool {
+        self.enable_projections
+    }
+
+    pub fn with_store<T>(&self, f: impl FnOnce(&VaultStore) -> VaultResult<T>) -> VaultResult<T> {
+        let store = self
+            .store
+            .read()
+            .map_err(|_| VaultError::internal("store read lock poisoned"))?;
+        f(&store)
+    }
+
+    pub fn mutate_store<T>(
+        &self,
+        f: impl FnOnce(&mut VaultStore, &VaultJail) -> VaultResult<T>,
+    ) -> VaultResult<T> {
+        if self.jail.is_read_only() {
+            return Err(VaultError::read_only("vault is open in read-only mode"));
+        }
+
+        let (result, committed, next_hex) = {
+            let mut store = self
+                .store
+                .write()
+                .map_err(|_| VaultError::internal("store write lock poisoned"))?;
+            let result = f(&mut store, &self.jail)?;
+            let committed = if store.is_dirty() {
+                store.commit(&self.jail)?
+            } else {
+                false
+            };
+            if committed && self.enable_projections {
+                sync_store_projections(&self.jail, &store)?;
+            }
+            let next_hex = if store.is_empty() {
+                String::new()
+            } else {
+                store.merkle_hex()
+            };
+            (result, committed, next_hex)
+        };
+
+        if committed {
+            let mut state = self
+                .state
+                .write()
+                .map_err(|_| VaultError::internal("index state write lock poisoned"))?;
+            state.store_merkle_hex = next_hex;
+            drop(state);
+            self.store_notify.notify_waiters();
+        }
+
+        Ok(result)
+    }
+
+    pub fn compact_store(&self) -> VaultResult<()> {
+        if self.jail.is_read_only() {
+            return Err(VaultError::read_only("vault is open in read-only mode"));
+        }
+
+        let next_hex = {
+            let mut store = self
+                .store
+                .write()
+                .map_err(|_| VaultError::internal("store write lock poisoned"))?;
+            store.compact(&self.jail)?;
+            if self.enable_projections {
+                sync_store_projections(&self.jail, &store)?;
+            }
+            if store.is_empty() {
+                String::new()
+            } else {
+                store.merkle_hex()
+            }
+        };
+
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| VaultError::internal("index state write lock poisoned"))?;
+        state.store_merkle_hex = next_hex;
+        drop(state);
+        self.store_notify.notify_waiters();
+        Ok(())
+    }
+
+    pub fn trigger_reminders_for_notes(&self, rel_paths: &[String]) -> Vec<ReminderRecord> {
+        if rel_paths.is_empty() {
+            return Vec::new();
+        }
+        let now_ms = now_epoch_ms();
+
+        let preview = {
+            let store = self.store.read().unwrap_or_else(|e| e.into_inner());
+            let mut matched = Vec::new();
+            let mut seen = FxHashSet::default();
+            for rem in store.footer().reminders.values() {
+                if rem.deleted || !reminder_is_triggerable_now(rem, now_ms) {
+                    continue;
+                }
+                if let ReminderTrigger::OnNoteRead { note_path } = &rem.trigger
+                    && rel_paths.iter().any(|p| p == note_path)
+                    && seen.insert(rem.id.clone())
+                {
+                    matched.push(rem.clone());
+                }
+            }
+            matched
+        };
+
+        if preview.is_empty() || self.jail.is_read_only() {
+            return preview;
+        }
+
+        self.mutate_store(|store, _| {
+            let mut fired = Vec::new();
+            let mut seen = FxHashSet::default();
+            for rel_path in rel_paths {
+                for rem in store.trigger_for_note(rel_path, now_ms) {
+                    if seen.insert(rem.id.clone()) {
+                        fired.push(rem);
+                    }
+                }
+            }
+            Ok(fired)
+        })
+        .unwrap_or(preview)
+    }
+
+    pub fn trigger_reminders_for_project(&self, project_id_or_slug: &str) -> Vec<ReminderRecord> {
+        let now_ms = now_epoch_ms();
+        let preview = {
+            let store = self.store.read().unwrap_or_else(|e| e.into_inner());
+            let resolved_id = store
+                .get_project(project_id_or_slug, None)
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|_| project_id_or_slug.to_string());
+            let mut matched = Vec::new();
+            for rem in store.footer().reminders.values() {
+                if rem.deleted || !reminder_is_triggerable_now(rem, now_ms) {
+                    continue;
+                }
+                if let ReminderTrigger::OnProjectOpen { project_id } = &rem.trigger
+                    && (project_id == &resolved_id || project_id == project_id_or_slug)
+                {
+                    matched.push(rem.clone());
+                }
+            }
+            matched
+        };
+
+        if preview.is_empty() || self.jail.is_read_only() {
+            return preview;
+        }
+
+        self.mutate_store(|store, _| Ok(store.trigger_for_project(project_id_or_slug, now_ms)))
+            .unwrap_or(preview)
+    }
+
+    pub fn next_due_reminder_at_ms(&self) -> Option<i64> {
+        let store = self.store.read().unwrap_or_else(|e| e.into_inner());
+        let footer = store.footer();
+        footer.due_index.iter().find_map(|(fire_at_ms, id)| {
+            footer
+                .reminders
+                .get(id)
+                .filter(|r| {
+                    !r.deleted
+                        && matches!(r.status, ReminderStatus::Pending | ReminderStatus::Snoozed)
+                })
+                .map(|_| *fire_at_ms)
+        })
+    }
+
+    pub fn due_reminders_snapshot(&self, now_ms: i64) -> Vec<ReminderRecord> {
+        let store = self.store.read().unwrap_or_else(|e| e.into_inner());
+        store.due_reminders(now_ms).into_iter().cloned().collect()
+    }
+
+    pub fn mark_reminders_fired(&self, ids: &[String], now_ms: i64) -> VaultResult<()> {
+        if ids.is_empty() || self.jail.is_read_only() {
+            return Ok(());
+        }
+        self.mutate_store(|store, _| {
+            let _ = store.mark_fired(ids, now_ms)?;
+            Ok(())
+        })
+    }
+
+    pub fn rewrite_store_note_path(&self, from_rel: &str, to_rel: &str) -> VaultResult<bool> {
+        {
+            let store = self
+                .store
+                .read()
+                .map_err(|_| VaultError::internal("store read lock poisoned"))?;
+            if store.is_empty() {
+                return Ok(false);
+            }
+        }
+        self.mutate_store(|s, _| Ok(s.rewrite_note_path(from_rel, to_rel)))
+    }
+
+    pub fn rewrite_store_note_prefix(
+        &self,
+        from_prefix: &str,
+        to_prefix: &str,
+    ) -> VaultResult<usize> {
+        {
+            let store = self
+                .store
+                .read()
+                .map_err(|_| VaultError::internal("store read lock poisoned"))?;
+            if store.is_empty() {
+                return Ok(0);
+            }
+        }
+        self.mutate_store(|s, _| Ok(s.rewrite_note_prefix(from_prefix, to_prefix)))
+    }
+}
+
+fn reminder_is_triggerable_now(rem: &ReminderRecord, now_ms: i64) -> bool {
+    match rem.status {
+        ReminderStatus::Pending => true,
+        ReminderStatus::Snoozed => rem.snooze_until_ms.is_some_and(|until| until <= now_ms),
+        ReminderStatus::Fired | ReminderStatus::Dismissed => false,
+    }
+}
+
+fn write_projection_if_changed(jail: &VaultJail, rel_path: &str, content: &str) -> VaultResult<()> {
+    match jail.read_text(rel_path) {
+        Ok(existing) if existing.content == content => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.code == ErrorCode::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    jail.write_atomic(rel_path, content, false, None)?;
+    Ok(())
+}
+
+fn sync_store_projections(jail: &VaultJail, store: &VaultStore) -> VaultResult<()> {
+    let now_ms = now_epoch_ms();
+    let dashboard = render_dashboard_markdown(store, now_ms);
+    write_projection_if_changed(jail, "Spaces/_dashboard.md", &dashboard)?;
+
+    for project in store.footer().projects.values() {
+        if project.archived {
+            continue;
+        }
+        let Some(space) = store.footer().spaces.get(&project.space_id) else {
+            continue;
+        };
+        if space.archived {
+            continue;
+        }
+        let board_path = format!("Spaces/{}/{}/_board.md", space.slug, project.slug);
+        let board = render_project_board_markdown(store, space, project, now_ms);
+        write_projection_if_changed(jail, &board_path, &board)?;
+    }
+
+    Ok(())
 }
 
 fn is_binary_media_ext(lower_path: &str) -> bool {
@@ -1043,6 +1366,13 @@ fn parse_vault_document(
                 model_id,
             );
 
+            let is_generated = parsed
+                .frontmatter
+                .as_ref()
+                .and_then(|fm| fm.get("obsidian-mcp-generated"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+
             Ok(CachedParsedDoc {
                 rel_path: entry.rel_path.clone(),
                 kind,
@@ -1060,6 +1390,7 @@ fn parse_vault_document(
                 mtime_ns: entry.mtime_ns,
                 content_hash: content_hash.to_string(),
                 file_merkle,
+                is_generated,
             })
         }
         DocKind::Excalidraw => {
@@ -1202,6 +1533,7 @@ fn parse_vault_document(
                 mtime_ns: entry.mtime_ns,
                 content_hash: content_hash.to_string(),
                 file_merkle,
+                is_generated: false,
             })
         }
         DocKind::Canvas => {
@@ -1297,6 +1629,7 @@ fn parse_vault_document(
                 mtime_ns: entry.mtime_ns,
                 content_hash: content_hash.to_string(),
                 file_merkle,
+                is_generated: false,
             })
         }
         DocKind::Base => {
@@ -1372,6 +1705,7 @@ fn parse_vault_document(
                 mtime_ns: entry.mtime_ns,
                 content_hash: content_hash.to_string(),
                 file_merkle,
+                is_generated: false,
             })
         }
     }
@@ -1608,5 +1942,135 @@ mod tests {
                 .frontmatter
                 .is_some()
         );
+    }
+
+    #[test]
+    fn obsidian_mcp_generated_markdown_is_skipped_from_index() {
+        let tmp = TempDir::new().unwrap();
+        let cache_tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path();
+
+        write_vault_file(
+            vault_root,
+            "Notes/Regular.md",
+            "# Regular Note\nContains searchable knowledge.\n",
+        );
+        write_vault_file(
+            vault_root,
+            "Spaces/_dashboard.md",
+            "---\nobsidian-mcp-generated: true\n---\n# Generated Dashboard\nUniqueMarkerToken should not be indexed.\n",
+        );
+
+        let desc = test_descriptor(vault_root);
+        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicTestEmbedder::default());
+        let engine =
+            VaultEngine::open(&desc, false, false, Some(cache_tmp.path()), embedder, true).unwrap();
+
+        assert_eq!(engine.stats().note_count, 1);
+        assert!(engine.get_doc("Notes/Regular.md").is_some());
+        assert!(engine.get_doc("Spaces/_dashboard.md").is_none());
+
+        for mode in [SearchMode::Bm25, SearchMode::Exact] {
+            let resp = engine
+                .search(&SearchRequest {
+                    query: "UniqueMarkerToken".to_string(),
+                    mode,
+                    filters: SearchFilters::default(),
+                    limit: 10,
+                    cursor: None,
+                    max_matches_per_file: 5,
+                    include_snippets: true,
+                })
+                .unwrap();
+            assert!(resp.hits.is_empty());
+        }
+
+        // Subsequent refresh reuses the generated file via (size, mtime_ns) without re-parsing.
+        engine.refresh().unwrap();
+        let stats = engine.last_refresh_stats();
+        assert_eq!(stats.reused_files, 2);
+        assert_eq!(stats.reparsed_files, 0);
+        assert_eq!(engine.stats().note_count, 1);
+    }
+
+    #[test]
+    fn store_mutations_update_vault_hash_and_projections() {
+        use crate::store::TaskPriority;
+
+        let tmp = TempDir::new().unwrap();
+        let cache_tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path();
+
+        write_vault_file(
+            vault_root,
+            "Notes/Seed.md",
+            "# Seed\nBaseline vault note.\n",
+        );
+
+        let desc = test_descriptor(vault_root);
+        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicTestEmbedder::default());
+        let engine =
+            VaultEngine::open(&desc, false, false, Some(cache_tmp.path()), embedder, true).unwrap();
+
+        let initial_hash = engine.vault_hash();
+        let initial_note_count = engine.stats().note_count;
+        assert_eq!(initial_note_count, 1);
+
+        engine
+            .mutate_store(|store, _| {
+                let space = store.create_space("Work", None, Some("Work space".to_string()))?;
+                let project = store.create_project(
+                    &space.id,
+                    "Alpha",
+                    None,
+                    Some("Alpha project".to_string()),
+                    Vec::new(),
+                    Vec::new(),
+                )?;
+                let _task = store.create_task(
+                    "UniqueProjectionTaskToken",
+                    None,
+                    TaskPriority::High,
+                    Some(&space.id),
+                    Some(&project.id),
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let after_hash = engine.vault_hash();
+        assert_ne!(after_hash, initial_hash);
+        assert_eq!(after_hash.len(), 64);
+
+        assert!(engine.jail().exists("Spaces/_dashboard.md").unwrap());
+        assert!(engine.jail().exists("Spaces/work/alpha/_board.md").unwrap());
+        let board_text = engine
+            .jail()
+            .read_text("Spaces/work/alpha/_board.md")
+            .unwrap()
+            .content;
+        assert!(board_text.contains("UniqueProjectionTaskToken"));
+
+        engine.refresh().unwrap();
+        assert_eq!(engine.stats().note_count, initial_note_count);
+        assert_eq!(engine.vault_hash(), after_hash);
+
+        let resp = engine
+            .search(&SearchRequest {
+                query: "UniqueProjectionTaskToken".to_string(),
+                mode: SearchMode::Hybrid,
+                filters: SearchFilters::default(),
+                limit: 10,
+                cursor: None,
+                max_matches_per_file: 5,
+                include_snippets: true,
+            })
+            .unwrap();
+        assert!(resp.hits.is_empty());
     }
 }

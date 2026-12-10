@@ -7,3 +7,4 @@ pub mod index;
 pub mod mcp;
 pub mod parsers;
 pub mod security;
+pub mod store;

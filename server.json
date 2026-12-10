@@ -3,7 +3,7 @@
   "name": "io.github.pranayyelugam/obsidian-mcp",
   "title": "Obsidian MCP",
   "description": "Fast, secure, local-first Obsidian knowledgebase MCP server with hybrid RAG and Excalidraw support.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "repository": {
     "url": "https://github.com/pranayyelugam/obsidian-mcp",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "obsidian-mcp",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "transport": {
         "type": "stdio"
       },
@@ -29,6 +29,12 @@
           "name": "--read-only",
           "description": "Enforce read-only mode (write tools are omitted from tools/list and rejected).",
           "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--no-projections",
+          "description": "Disable writing human-readable Markdown workspace projections under .obsidian-mcp/.",
+          "isRequired": false
         }
       ],
       "environmentVariables": [
@@ -41,8 +47,8 @@
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/pranayyelugam/obsidian-mcp/releases/download/v0.1.0/obsidian-mcp-v0.1.0.mcpb",
-      "version": "0.1.0",
+      "identifier": "https://github.com/pranayyelugam/obsidian-mcp/releases/download/v0.2.0/obsidian-mcp-v0.2.0.mcpb",
+      "version": "0.2.0",
       "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "transport": {
         "type": "stdio"

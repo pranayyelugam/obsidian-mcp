@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
 
 use jiff::ZonedDateTime;
 use rmcp::{
@@ -11,7 +11,8 @@ use rmcp::{
         Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
         PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams,
         ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
-        Role, ServerCapabilities, ServerConfig,
+        ResourceUpdatedNotificationParam, Role, ServerCapabilities, ServerConfig,
+        SubscribeRequestParams, UnsubscribeRequestParams,
     },
     service::RequestContext,
     tool_handler,
@@ -20,9 +21,9 @@ use rmcp::{
 use crate::config::resolve_daily_note_path;
 use crate::error::{ErrorCode, VaultError, VaultResult};
 use crate::index::VaultEngine;
-use crate::mcp::types::VaultInfoDto;
+use crate::mcp::types::{ReminderDto, ReminderTriggerDto, VaultInfoDto};
 
-const SERVER_INSTRUCTIONS: &str = "Local-first Obsidian knowledgebase MCP server. Use progressive disclosure: start with vault_overview or search_vault, inspect note structure with read_note (outline or section mode), query .base views or graph neighborhoods as needed, and use inspect_visual for Excalidraw, Canvas, or image files.";
+const SERVER_INSTRUCTIONS: &str = "Local-first Obsidian knowledgebase MCP server. Use progressive disclosure: start with vault_overview or search_vault, inspect note structure with read_note (outline or section mode), query .base views or graph neighborhoods as needed, use inspect_visual for Excalidraw, Canvas, or image files, organize work via Spaces/Projects/Scratchpads (workspace_query, manage_workspace) and native Tasks/Reminders (tasks_and_reminders, manage_tasks, manage_reminders), and inspect due reminders via obsidian://reminders/due.";
 
 /// MCP server handler exposing indexed Obsidian vaults via tools, resources, and prompts.
 #[derive(Clone)]
@@ -31,6 +32,7 @@ pub struct ObsidianServer {
     pub(crate) default_vault: String,
     pub(crate) read_only: bool,
     pub(crate) tool_router: ToolRouter<Self>,
+    pub(crate) subscribed_uris: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl ObsidianServer {
@@ -61,7 +63,16 @@ impl ObsidianServer {
             default_vault,
             read_only,
             tool_router,
+            subscribed_uris: Arc::new(RwLock::new(BTreeSet::new())),
         })
+    }
+
+    /// Returns `(name, engine)` pairs for all configured vaults.
+    pub fn vault_engines(&self) -> Vec<(String, Arc<VaultEngine>)> {
+        self.vaults
+            .iter()
+            .map(|(name, engine)| (name.clone(), Arc::clone(engine)))
+            .collect()
     }
 
     /// Resolves a vault by optional name or id, defaulting to `self.default_vault`.
@@ -142,9 +153,12 @@ impl ObsidianServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ObsidianServer {
     fn get_info(&self) -> ServerConfig {
+        #[allow(deprecated)]
         let capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
+            .enable_resources_subscribe()
+            .enable_logging()
             .enable_prompts()
             .build();
 
@@ -187,6 +201,10 @@ impl ServerHandler for ObsidianServer {
             Resource::new("obsidian://vaults", "vaults")
                 .with_title("Configured Vaults")
                 .with_description("Metadata for all Obsidian vaults configured on this server.")
+                .with_mime_type("application/json"),
+            Resource::new("obsidian://reminders/due", "reminders-due")
+                .with_title("Due Reminders")
+                .with_description("Pending or snoozed reminders due now in the default vault.")
                 .with_mime_type("application/json"),
         ];
 
@@ -254,6 +272,27 @@ impl ServerHandler for ObsidianServer {
                 ])
                 .into())
             }
+            "obsidian://reminders/due" => {
+                let engine = self
+                    .resolve_vault(None)
+                    .map_err(|err| vault_err_to_mcp(err, None))?;
+                let now_ms = crate::store::models::now_epoch_ms();
+                let due: Vec<ReminderDto> = engine
+                    .due_reminders_snapshot(now_ms)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                let json = serde_json::to_string_pretty(&due).map_err(|err| {
+                    McpError::internal_error(
+                        format!("failed to serialize due reminders: {err}"),
+                        None,
+                    )
+                })?;
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(json, uri).with_mime_type("application/json"),
+                ])
+                .into())
+            }
             "obsidian://daily/today" => {
                 let engine = self
                     .resolve_vault(None)
@@ -301,6 +340,34 @@ impl ServerHandler for ObsidianServer {
                 .into())
             }
         }
+    }
+
+    #[allow(deprecated)]
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let mut guard = self
+            .subscribed_uris
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(request.uri);
+        Ok(())
+    }
+
+    #[allow(deprecated)]
+    async fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let mut guard = self
+            .subscribed_uris
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&request.uri);
+        Ok(())
     }
 
     async fn list_prompts(
@@ -483,4 +550,139 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+struct AbortGuard(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortGuard {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// Spawns a zero-polling background task that pushes MCP logging and resource-updated
+/// notifications when reminders become due across any configured vault.
+pub fn spawn_reminder_notifier(
+    server: ObsidianServer,
+    peer: rmcp::service::Peer<RoleServer>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let engines = server.vault_engines();
+        let mut forwarders = Vec::with_capacity(engines.len());
+        for (_, engine) in &engines {
+            let store_notify = engine.store_notify();
+            let wake_tx = Arc::clone(&wake);
+            forwarders.push(tokio::spawn(async move {
+                loop {
+                    store_notify.notified().await;
+                    wake_tx.notify_one();
+                }
+            }));
+        }
+        let _guard = AbortGuard(forwarders);
+
+        let mut readonly_fired: BTreeSet<(String, String, i64)> = BTreeSet::new();
+
+        'outer: loop {
+            let now_ms = crate::store::models::now_epoch_ms();
+            let mut any_fired = false;
+
+            for (vault_name, engine) in &engines {
+                let is_ro = engine.jail().is_read_only();
+                let due = engine.due_reminders_snapshot(now_ms);
+                if due.is_empty() {
+                    continue;
+                }
+
+                let mut fired_ids = Vec::new();
+                for r in due {
+                    if is_ro
+                        && readonly_fired.contains(&(
+                            vault_name.clone(),
+                            r.id.clone(),
+                            r.updated_at_ms,
+                        ))
+                    {
+                        continue;
+                    }
+
+                    let trigger = ReminderTriggerDto::from(r.trigger.clone());
+                    let payload = serde_json::json!({
+                        "event": "reminder_due",
+                        "vault": vault_name,
+                        "id": r.id,
+                        "message": r.message,
+                        "trigger": trigger,
+                        "space_id": r.space_id,
+                        "project_id": r.project_id,
+                        "note_ref": r.note_ref,
+                        "task_id": r.task_id,
+                        "fired_at_ms": now_ms,
+                    });
+
+                    #[allow(deprecated)]
+                    let res = peer
+                        .notify_logging_message(
+                            rmcp::model::LoggingMessageNotificationParam::new(
+                                rmcp::model::LoggingLevel::Info,
+                                payload,
+                            )
+                            .with_logger("obsidian-mcp.reminders"),
+                        )
+                        .await;
+                    if res.is_err() {
+                        if !is_ro && !fired_ids.is_empty() {
+                            let _ = engine.mark_reminders_fired(&fired_ids, now_ms);
+                        }
+                        break 'outer;
+                    }
+
+                    any_fired = true;
+                    if is_ro {
+                        readonly_fired.insert((vault_name.clone(), r.id, r.updated_at_ms));
+                    } else {
+                        fired_ids.push(r.id);
+                    }
+                }
+
+                if !is_ro && !fired_ids.is_empty() {
+                    let _ = engine.mark_reminders_fired(&fired_ids, now_ms);
+                }
+            }
+
+            if any_fired {
+                let _ = peer
+                    .notify_resource_updated(ResourceUpdatedNotificationParam::new(
+                        "obsidian://reminders/due",
+                    ))
+                    .await;
+            }
+
+            let min_due_ms: Option<i64> = engines
+                .iter()
+                .filter_map(|(_, engine)| {
+                    let next = engine.next_due_reminder_at_ms()?;
+                    if engine.jail().is_read_only() && next <= now_ms {
+                        None
+                    } else {
+                        Some(next)
+                    }
+                })
+                .min();
+
+            if let Some(next_at) = min_due_ms {
+                let wait_ms =
+                    (next_at - crate::store::models::now_epoch_ms()).clamp(5, 3_600_000) as u64;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {},
+                    _ = wake.notified() => {},
+                }
+            } else {
+                wake.notified().await;
+            }
+        }
+    })
 }

@@ -1,6 +1,6 @@
 [package]
 name = "obsidian-mcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Fast, secure, local-first Obsidian knowledgebase MCP server with Merkle trees, Bloom filters, hybrid SIMD RAG, and Excalidraw semantic/visual support"
@@ -16,7 +16,7 @@ rmcp = { version = "3.13.0", default-features = false, features = ["server", "ma
 schemars = "1.2.3"
 
 # Async runtime
-tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "io-std", "sync", "signal"] }
+tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "io-std", "sync", "signal", "time"] }
 
 # Capability-based filesystem sandbox (>=4.0.3 fixes RUSTSEC-2026-0482)
 cap-std = "4.0.3"

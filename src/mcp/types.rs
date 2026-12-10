@@ -5,11 +5,14 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::error::{VaultError, VaultResult};
 use crate::index::graph::{
-    DocKind, GraphBacklink, GraphNeighborhood, GraphOutlink, HubEntry, LinkSource, NeighborEdge,
-    NeighborNode, UnresolvedLink,
+    DocKind, GraphBacklink, GraphNeighborhood, GraphOutlink, HubEntry, LinkSource, LinkSuggestion,
+    NeighborEdge, NeighborNode, UnresolvedLink,
 };
-use crate::index::hybrid::{SearchHit, SearchMode, SearchResponse, TaskFilter};
+use crate::index::hybrid::{
+    SearchConfidence, SearchHit, SearchMode, SearchResponse, SearchSignals, TaskFilter,
+};
 use crate::index::merkle::{FileChunkDiff, MerkleDiffReport};
 use crate::index::{PropertySchemaEntry, RecentFileInfo, TagCount, VaultStats};
 use crate::parsers::base::BaseQueryRow;
@@ -22,7 +25,12 @@ use crate::parsers::excalidraw::{
     SemanticFrame, SemanticNode, SemanticText,
 };
 use crate::parsers::markdown::{BlockRefInfo, HeadingInfo, SectionOp};
-use crate::security::DirEntryInfo;
+use crate::security::{DirEntryInfo, TrashEntryInfo};
+use crate::store::{
+    ProjectBrief, ProjectRecord, ProjectStatus, ReminderRecord, ReminderRecurrence, ReminderStatus,
+    ReminderTrigger, ScratchpadBlob, ScratchpadKind, ScratchpadMeta, ScratchpadSearchHit,
+    SpaceRecord, StoreStats, TaskPriority, TaskRecord, TaskStatus, WorkInterval, now_epoch_ms,
+};
 
 // ---------------------------------------------------------------------------
 // Shared DTOs
@@ -168,7 +176,7 @@ pub struct VaultOverviewParams {
     pub tag_prefix: Option<String>,
     /// Maximum number of entries to return (default 50 for `tree`/`tags`/`properties`, 20 for `recent`, max 500).
     pub limit: Option<usize>,
-    /// Pagination cursor for `tree` mode (non-negative integer offset string).
+    /// Opaque pagination cursor for `tree` mode returned by a previous response.
     pub cursor: Option<String>,
 }
 
@@ -585,6 +593,9 @@ pub struct ReadNoteOutput {
     pub notes: Vec<ReadNoteItemDto>,
     /// Number of items in `notes` that reported a per-item error.
     pub error_count: usize,
+    /// Pending reminders triggered by reading these notes.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub triggered_reminders: Vec<ReminderDto>,
 }
 
 // ---------------------------------------------------------------------------
@@ -673,6 +684,52 @@ pub struct SearchVaultParams {
     pub include_snippets: Option<bool>,
 }
 
+/// Calibrated confidence bucket for a search hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchConfidenceDto {
+    High,
+    Medium,
+    Low,
+}
+
+impl From<SearchConfidence> for SearchConfidenceDto {
+    fn from(value: SearchConfidence) -> Self {
+        match value {
+            SearchConfidence::High => Self::High,
+            SearchConfidence::Medium => Self::Medium,
+            SearchConfidence::Low => Self::Low,
+        }
+    }
+}
+
+/// Per-signal rank and raw score breakdown for a search hit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SearchSignalsDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25_rank: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_rank: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_cosine: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_rank: Option<usize>,
+}
+
+impl From<SearchSignals> for SearchSignalsDto {
+    fn from(value: SearchSignals) -> Self {
+        Self {
+            bm25_rank: value.bm25_rank,
+            bm25_score: value.bm25_score,
+            semantic_rank: value.semantic_rank,
+            semantic_cosine: value.semantic_cosine,
+            graph_rank: value.graph_rank,
+        }
+    }
+}
+
 /// Single ranked search hit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SearchHitDto {
@@ -680,6 +737,8 @@ pub struct SearchHitDto {
     pub doc_kind: DocKindDto,
     pub title: String,
     pub score: f32,
+    pub confidence: SearchConfidenceDto,
+    pub signals: SearchSignalsDto,
     pub heading_path: String,
     pub snippet: String,
     pub tags: Vec<String>,
@@ -693,6 +752,8 @@ impl From<SearchHit> for SearchHitDto {
             doc_kind: value.doc_kind.into(),
             title: value.title,
             score: value.score,
+            confidence: value.confidence.into(),
+            signals: value.signals.into(),
             heading_path: value.heading_path,
             snippet: value.snippet,
             tags: value.tags,
@@ -896,13 +957,33 @@ impl From<HubEntry> for HubEntryDto {
     }
 }
 
+/// Candidate repair target for an unresolved wikilink.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkSuggestionDto {
+    pub rel_path: String,
+    pub reason: String,
+    pub score: f32,
+}
+
+impl From<LinkSuggestion> for LinkSuggestionDto {
+    fn from(value: LinkSuggestion) -> Self {
+        Self {
+            rel_path: value.rel_path,
+            reason: value.reason,
+            score: value.score,
+        }
+    }
+}
+
 /// Unresolved outgoing link entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UnresolvedLinkDto {
     pub source_path: String,
     pub target: String,
     pub line: usize,
     pub source: LinkSourceDto,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<LinkSuggestionDto>,
 }
 
 impl From<UnresolvedLink> for UnresolvedLinkDto {
@@ -912,12 +993,13 @@ impl From<UnresolvedLink> for UnresolvedLinkDto {
             target: value.target,
             line: value.line,
             source: value.source.into(),
+            suggestions: value.suggestions.into_iter().map(Into::into).collect(),
         }
     }
 }
 
 /// Structured response returned by `query_graph`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QueryGraphOutput {
     /// Executed graph query type.
     pub query: GraphQueryType,
@@ -1393,6 +1475,18 @@ pub struct CreateNoteOutput {
     pub size: u64,
     /// `true` if a new file was created; `false` if an existing file was overwritten.
     pub created: bool,
+    /// Compact unified diff when overwriting an existing file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Lines added when overwriting an existing file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_added: Option<usize>,
+    /// Lines removed when overwriting an existing file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_removed: Option<usize>,
+    /// True when the rendered `diff` was bounded by line/byte caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_truncated: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1487,6 +1581,18 @@ pub struct EditNoteOutput {
     /// Number of replacements applied (`mode == "replace"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacements: Option<usize>,
+    /// Compact unified diff showing what changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Number of added lines in this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_added: Option<usize>,
+    /// Number of removed lines in this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_removed: Option<usize>,
+    /// True when `diff` was truncated by line or byte caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_truncated: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1532,6 +1638,18 @@ pub struct UpdateFrontmatterOutput {
     pub tags: Vec<String>,
     /// Resulting frontmatter aliases.
     pub aliases: Vec<String>,
+    /// Compact unified diff showing what changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Number of added lines in this update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_added: Option<usize>,
+    /// Number of removed lines in this update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_removed: Option<usize>,
+    /// True when `diff` was truncated by line or byte caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_truncated: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1544,9 +1662,9 @@ pub struct UpdateFrontmatterOutput {
 pub struct MoveNoteParams {
     /// Target vault name or ID (defaults to active vault).
     pub vault: Option<String>,
-    /// Current vault-relative path of the note or asset to move/rename.
+    /// Current vault-relative path of the note, asset, or folder to move/rename.
     pub from_path: String,
-    /// Destination vault-relative path.
+    /// Destination vault-relative file or folder path.
     pub to_path: String,
     /// Overwrite `to_path` if it already exists (default `false`).
     pub overwrite: Option<bool>,
@@ -1554,7 +1672,7 @@ pub struct MoveNoteParams {
     pub update_links: Option<bool>,
     /// Preview the move and affected link rewrites without modifying disk (default `false`).
     pub dry_run: Option<bool>,
-    /// Expected short SHA-256 content hash of `from_path` for optimistic concurrency control.
+    /// Expected short SHA-256 content hash of `from_path` for optimistic concurrency control (single-file moves).
     pub expected_hash: Option<String>,
 }
 
@@ -1584,6 +1702,12 @@ pub struct MoveNoteOutput {
     pub content_hash: String,
     /// Vault Merkle root hash after the operation.
     pub vault_hash: String,
+    /// True when `from_path` resolved to a folder rather than a single file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_folder: Option<bool>,
+    /// Moved vault-relative file paths when moving a folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_files: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,7 +1764,7 @@ pub enum ExcalidrawEditAction {
 }
 
 /// Declarative node specification for creating an Excalidraw diagram.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExcalidrawNodeSpecDto {
     /// Optional stable element ID (auto-generated when omitted).
@@ -1655,6 +1779,34 @@ pub struct ExcalidrawNodeSpecDto {
     pub link: Option<String>,
     /// Optional stroke color hex string (e.g. `"#2563eb"`).
     pub color: Option<String>,
+    /// Optional explicit X coordinate on the canvas.
+    pub x: Option<f64>,
+    /// Optional explicit Y coordinate on the canvas.
+    pub y: Option<f64>,
+    /// Optional explicit shape width in pixels.
+    pub width: Option<f64>,
+    /// Optional explicit shape height in pixels.
+    pub height: Option<f64>,
+    /// Optional container/frame element ID or unique label to place this node inside.
+    pub inside: Option<String>,
+    /// Optional element ID or unique label to position this node below.
+    pub below: Option<String>,
+    /// Optional element ID or unique label to position this node to the right of.
+    pub right_of: Option<String>,
+    /// Optional background fill color hex string (e.g. `"#dbeafe"` or `"transparent"`).
+    pub background_color: Option<String>,
+    /// Optional stroke style (`"solid"`, `"dashed"`, or `"dotted"`).
+    pub stroke_style: Option<String>,
+    /// Optional fill style (`"solid"`, `"hachure"`, or `"cross-hatch"`).
+    pub fill_style: Option<String>,
+    /// Optional horizontal text alignment (`"left"`, `"center"`, or `"right"`).
+    pub text_align: Option<String>,
+    /// Optional vertical text alignment (`"top"`, `"middle"`, or `"bottom"`).
+    pub vertical_align: Option<String>,
+    /// Optional label font size in pixels.
+    pub font_size: Option<f64>,
+    /// Optional element opacity (`0`..=`100`).
+    pub opacity: Option<u8>,
 }
 
 impl From<ExcalidrawNodeSpecDto> for ExcalidrawNodeSpec {
@@ -1666,6 +1818,20 @@ impl From<ExcalidrawNodeSpecDto> for ExcalidrawNodeSpec {
             frame: value.frame,
             link: value.link,
             color: value.color,
+            x: value.x,
+            y: value.y,
+            width: value.width,
+            height: value.height,
+            inside: value.inside,
+            below: value.below,
+            right_of: value.right_of,
+            background_color: value.background_color,
+            stroke_style: value.stroke_style,
+            fill_style: value.fill_style,
+            text_align: value.text_align,
+            vertical_align: value.vertical_align,
+            font_size: value.font_size,
+            opacity: value.opacity,
         }
     }
 }
@@ -1696,7 +1862,8 @@ impl From<ExcalidrawEdgeSpecDto> for ExcalidrawEdgeSpec {
 }
 
 /// Incremental patch operation applied to an existing `.excalidraw.md` diagram.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExcalidrawPatchOpDto {
     /// Add a new frame container to the scene.
@@ -1718,6 +1885,34 @@ pub enum ExcalidrawPatchOpDto {
         link: Option<String>,
         /// Optional stroke color hex string.
         color: Option<String>,
+        /// Optional explicit X coordinate on the canvas.
+        x: Option<f64>,
+        /// Optional explicit Y coordinate on the canvas.
+        y: Option<f64>,
+        /// Optional explicit shape width in pixels.
+        width: Option<f64>,
+        /// Optional explicit shape height in pixels.
+        height: Option<f64>,
+        /// Optional container/frame element ID or unique label to place this node inside.
+        inside: Option<String>,
+        /// Optional element ID or unique label to position this node below.
+        below: Option<String>,
+        /// Optional element ID or unique label to position this node to the right of.
+        right_of: Option<String>,
+        /// Optional background fill color hex string.
+        background_color: Option<String>,
+        /// Optional stroke style (`"solid"`, `"dashed"`, or `"dotted"`).
+        stroke_style: Option<String>,
+        /// Optional fill style (`"solid"`, `"hachure"`, or `"cross-hatch"`).
+        fill_style: Option<String>,
+        /// Optional horizontal text alignment (`"left"`, `"center"`, or `"right"`).
+        text_align: Option<String>,
+        /// Optional vertical text alignment (`"top"`, `"middle"`, or `"bottom"`).
+        vertical_align: Option<String>,
+        /// Optional label font size in pixels.
+        font_size: Option<f64>,
+        /// Optional element opacity (`0`..=`100`).
+        opacity: Option<u8>,
     },
     /// Update the label of an existing frame, shape, arrow, or text element.
     UpdateLabel {
@@ -1737,6 +1932,45 @@ pub enum ExcalidrawPatchOpDto {
         /// Draw arrowheads on both ends when `true`.
         bidirectional: Option<bool>,
     },
+    /// Move an existing element to explicit `(x, y)` coordinates.
+    MoveElement {
+        /// Element ID or unique existing label/frame name.
+        target: String,
+        /// New X coordinate.
+        x: f64,
+        /// New Y coordinate.
+        y: f64,
+    },
+    /// Resize an existing element to explicit `(width, height)` dimensions.
+    ResizeElement {
+        /// Element ID or unique existing label/frame name.
+        target: String,
+        /// New width in pixels.
+        width: f64,
+        /// New height in pixels.
+        height: f64,
+    },
+    /// Update visual styling properties of an existing element.
+    UpdateStyle {
+        /// Element ID or unique existing label/frame name.
+        target: String,
+        /// Optional stroke color hex string.
+        color: Option<String>,
+        /// Optional background fill color hex string.
+        background_color: Option<String>,
+        /// Optional stroke style (`"solid"`, `"dashed"`, or `"dotted"`).
+        stroke_style: Option<String>,
+        /// Optional fill style (`"solid"`, `"hachure"`, or `"cross-hatch"`).
+        fill_style: Option<String>,
+        /// Optional horizontal text alignment (`"left"`, `"center"`, or `"right"`).
+        text_align: Option<String>,
+        /// Optional vertical text alignment (`"top"`, `"middle"`, or `"bottom"`).
+        vertical_align: Option<String>,
+        /// Optional label font size in pixels.
+        font_size: Option<f64>,
+        /// Optional element opacity (`0`..=`100`).
+        opacity: Option<u8>,
+    },
     /// Soft-delete an element (cascading to bound text and connected arrows).
     DeleteElement {
         /// Element ID or unique existing label/frame name.
@@ -1755,6 +1989,20 @@ impl From<ExcalidrawPatchOpDto> for ExcalidrawPatchOp {
                 frame,
                 link,
                 color,
+                x,
+                y,
+                width,
+                height,
+                inside,
+                below,
+                right_of,
+                background_color,
+                stroke_style,
+                fill_style,
+                text_align,
+                vertical_align,
+                font_size,
+                opacity,
             } => Self::AddNode(ExcalidrawNodeSpec {
                 id,
                 kind: kind.unwrap_or_else(|| "rectangle".to_string()),
@@ -1762,6 +2010,20 @@ impl From<ExcalidrawPatchOpDto> for ExcalidrawPatchOp {
                 frame,
                 link,
                 color,
+                x,
+                y,
+                width,
+                height,
+                inside,
+                below,
+                right_of,
+                background_color,
+                stroke_style,
+                fill_style,
+                text_align,
+                vertical_align,
+                font_size,
+                opacity,
             }),
             ExcalidrawPatchOpDto::UpdateLabel { target, new_label } => {
                 Self::UpdateLabel { target, new_label }
@@ -1777,13 +2039,46 @@ impl From<ExcalidrawPatchOpDto> for ExcalidrawPatchOp {
                 label,
                 bidirectional,
             }),
+            ExcalidrawPatchOpDto::MoveElement { target, x, y } => {
+                Self::MoveElement { target, x, y }
+            }
+            ExcalidrawPatchOpDto::ResizeElement {
+                target,
+                width,
+                height,
+            } => Self::ResizeElement {
+                target,
+                width,
+                height,
+            },
+            ExcalidrawPatchOpDto::UpdateStyle {
+                target,
+                color,
+                background_color,
+                stroke_style,
+                fill_style,
+                text_align,
+                vertical_align,
+                font_size,
+                opacity,
+            } => Self::UpdateStyle {
+                target,
+                color,
+                background_color,
+                stroke_style,
+                fill_style,
+                text_align,
+                vertical_align,
+                font_size,
+                opacity,
+            },
             ExcalidrawPatchOpDto::DeleteElement { target } => Self::DeleteElement { target },
         }
     }
 }
 
 /// Input parameters for `edit_excalidraw`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditExcalidrawParams {
     /// Target vault name or ID (defaults to active vault).
@@ -1996,4 +2291,1222 @@ pub struct EditCanvasOutput {
     pub node_count: usize,
     /// Total edges in the updated canvas.
     pub edge_count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// 15. manage_trash
+// ---------------------------------------------------------------------------
+
+/// Action mode for `manage_trash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ManageTrashAction {
+    /// List soft-deleted files currently in `.trash/`, newest first.
+    List,
+    /// Restore a file from `.trash/` back into the vault.
+    Restore,
+}
+
+/// Input parameters for `manage_trash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManageTrashParams {
+    /// Target vault name or ID (defaults to active vault).
+    pub vault: Option<String>,
+    /// Action: `list` or `restore`.
+    pub action: ManageTrashAction,
+    /// Trashed path to restore (`action == "restore"`), with or without `.trash/` prefix.
+    pub trash_path: Option<String>,
+    /// Optional alternate vault-relative destination path (`action == "restore"`).
+    pub restore_to: Option<String>,
+    /// Overwrite an existing file at destination (`action == "restore"`, default `false`).
+    pub overwrite: Option<bool>,
+    /// Maximum trashed entries to return (`action == "list"`, default 50, clamped 1..=500).
+    pub limit: Option<usize>,
+}
+
+/// Metadata entry for a file inside `.trash/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrashEntryDto {
+    pub trash_rel_path: String,
+    pub original_rel_path: String,
+    pub size: u64,
+    pub mtime_ns: i128,
+}
+
+impl From<TrashEntryInfo> for TrashEntryDto {
+    fn from(value: TrashEntryInfo) -> Self {
+        Self {
+            trash_rel_path: value.trash_rel_path,
+            original_rel_path: value.original_rel_path,
+            size: value.size,
+            mtime_ns: value.mtime_ns,
+        }
+    }
+}
+
+/// Details of a file restored from `.trash/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RestoredFileDto {
+    pub rel_path: String,
+    pub content_hash: String,
+    pub size: u64,
+}
+
+/// Structured response returned by `manage_trash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ManageTrashOutput {
+    pub action: ManageTrashAction,
+    pub vault_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_entries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<TrashEntryDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored: Option<RestoredFileDto>,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 Shared Store DTOs & Timestamp Helpers
+// ---------------------------------------------------------------------------
+
+/// Parse an absolute timestamp string (RFC 3339 or integer epoch milliseconds) to epoch ms.
+pub fn parse_timestamp_ms(input: &str) -> VaultResult<i64> {
+    parse_timestamp_inner(input, 0, false)
+}
+
+/// Parse a timestamp string that may be RFC 3339, integer epoch milliseconds, or a relative
+/// future offset from `now_ms` (e.g., `+10m`, `+2s`, `+1h`, `+3d`, `+1w`, `+500ms`).
+pub fn parse_timestamp_or_relative_ms(input: &str, now_ms: i64) -> VaultResult<i64> {
+    parse_timestamp_inner(input, now_ms, true)
+}
+
+fn parse_timestamp_inner(input: &str, now_ms: i64, allow_relative: bool) -> VaultResult<i64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::validation("timestamp cannot be empty"));
+    }
+
+    if allow_relative
+        && let Some(rest) = trimmed.strip_prefix('+')
+        && let Some(delta_ms) = parse_relative_duration_ms(rest)?
+    {
+        return now_ms.checked_add(delta_ms).ok_or_else(|| {
+            VaultError::validation("relative timestamp overflows i64 milliseconds")
+        });
+    }
+
+    if let Ok(ms) = trimmed.parse::<i64>() {
+        return Ok(ms);
+    }
+
+    if let Ok(ts) = trimmed.parse::<jiff::Timestamp>() {
+        return Ok(ts.as_millisecond());
+    }
+
+    let expected = if allow_relative {
+        "RFC 3339 (e.g. '2026-12-10T15:00:00Z'), epoch milliseconds, or relative offset (e.g. '+10m', '+2s', '+1h')"
+    } else {
+        "RFC 3339 (e.g. '2026-12-10T15:00:00Z') or epoch milliseconds"
+    };
+    Err(VaultError::validation(format!(
+        "invalid timestamp '{trimmed}': expected {expected}"
+    )))
+}
+
+fn parse_relative_duration_ms(rest: &str) -> VaultResult<Option<i64>> {
+    let lower = rest.to_ascii_lowercase();
+    let (num_str, unit_ms): (&str, i64) = if let Some(s) = lower.strip_suffix("ms") {
+        (s, 1)
+    } else if let Some(s) = lower.strip_suffix('s') {
+        (s, 1_000)
+    } else if let Some(s) = lower.strip_suffix('m') {
+        (s, 60_000)
+    } else if let Some(s) = lower.strip_suffix('h') {
+        (s, 3_600_000)
+    } else if let Some(s) = lower.strip_suffix('d') {
+        (s, 86_400_000)
+    } else if let Some(s) = lower.strip_suffix('w') {
+        (s, 604_800_000)
+    } else {
+        return Ok(None);
+    };
+
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VaultError::validation(format!(
+            "invalid relative timestamp '+{rest}'"
+        )));
+    }
+    let amount = num_str.parse::<i64>().map_err(|_| {
+        VaultError::validation(format!(
+            "relative timestamp '+{rest}' exceeds integer range"
+        ))
+    })?;
+    let delta = amount.checked_mul(unit_ms).ok_or_else(|| {
+        VaultError::validation(format!(
+            "relative timestamp '+{rest}' overflows i64 milliseconds"
+        ))
+    })?;
+    Ok(Some(delta))
+}
+
+/// Project lifecycle status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectStatusDto {
+    Active,
+    Paused,
+    Archived,
+}
+
+impl From<ProjectStatus> for ProjectStatusDto {
+    fn from(value: ProjectStatus) -> Self {
+        match value {
+            ProjectStatus::Active => Self::Active,
+            ProjectStatus::Paused => Self::Paused,
+            ProjectStatus::Archived => Self::Archived,
+        }
+    }
+}
+
+impl From<ProjectStatusDto> for ProjectStatus {
+    fn from(value: ProjectStatusDto) -> Self {
+        match value {
+            ProjectStatusDto::Active => Self::Active,
+            ProjectStatusDto::Paused => Self::Paused,
+            ProjectStatusDto::Archived => Self::Archived,
+        }
+    }
+}
+
+/// Scratchpad entry classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScratchpadKindDto {
+    DesignNote,
+    Investigation,
+    BugTrace,
+    Benchmark,
+    Decision,
+    Snippet,
+}
+
+impl From<ScratchpadKind> for ScratchpadKindDto {
+    fn from(value: ScratchpadKind) -> Self {
+        match value {
+            ScratchpadKind::DesignNote => Self::DesignNote,
+            ScratchpadKind::Investigation => Self::Investigation,
+            ScratchpadKind::BugTrace => Self::BugTrace,
+            ScratchpadKind::Benchmark => Self::Benchmark,
+            ScratchpadKind::Decision => Self::Decision,
+            ScratchpadKind::Snippet => Self::Snippet,
+        }
+    }
+}
+
+impl From<ScratchpadKindDto> for ScratchpadKind {
+    fn from(value: ScratchpadKindDto) -> Self {
+        match value {
+            ScratchpadKindDto::DesignNote => Self::DesignNote,
+            ScratchpadKindDto::Investigation => Self::Investigation,
+            ScratchpadKindDto::BugTrace => Self::BugTrace,
+            ScratchpadKindDto::Benchmark => Self::Benchmark,
+            ScratchpadKindDto::Decision => Self::Decision,
+            ScratchpadKindDto::Snippet => Self::Snippet,
+        }
+    }
+}
+
+/// Task workflow status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatusDto {
+    Todo,
+    InProgress,
+    Blocked,
+    Done,
+    Cancelled,
+}
+
+impl From<TaskStatus> for TaskStatusDto {
+    fn from(value: TaskStatus) -> Self {
+        match value {
+            TaskStatus::Todo => Self::Todo,
+            TaskStatus::InProgress => Self::InProgress,
+            TaskStatus::Blocked => Self::Blocked,
+            TaskStatus::Done => Self::Done,
+            TaskStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<TaskStatusDto> for TaskStatus {
+    fn from(value: TaskStatusDto) -> Self {
+        match value {
+            TaskStatusDto::Todo => Self::Todo,
+            TaskStatusDto::InProgress => Self::InProgress,
+            TaskStatusDto::Blocked => Self::Blocked,
+            TaskStatusDto::Done => Self::Done,
+            TaskStatusDto::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// Task priority level.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPriorityDto {
+    Low,
+    Medium,
+    High,
+    Urgent,
+}
+
+impl From<TaskPriority> for TaskPriorityDto {
+    fn from(value: TaskPriority) -> Self {
+        match value {
+            TaskPriority::Low => Self::Low,
+            TaskPriority::Medium => Self::Medium,
+            TaskPriority::High => Self::High,
+            TaskPriority::Urgent => Self::Urgent,
+        }
+    }
+}
+
+impl From<TaskPriorityDto> for TaskPriority {
+    fn from(value: TaskPriorityDto) -> Self {
+        match value {
+            TaskPriorityDto::Low => Self::Low,
+            TaskPriorityDto::Medium => Self::Medium,
+            TaskPriorityDto::High => Self::High,
+            TaskPriorityDto::Urgent => Self::Urgent,
+        }
+    }
+}
+
+/// Reminder delivery status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReminderStatusDto {
+    Pending,
+    Fired,
+    Snoozed,
+    Dismissed,
+}
+
+impl From<ReminderStatus> for ReminderStatusDto {
+    fn from(value: ReminderStatus) -> Self {
+        match value {
+            ReminderStatus::Pending => Self::Pending,
+            ReminderStatus::Fired => Self::Fired,
+            ReminderStatus::Snoozed => Self::Snoozed,
+            ReminderStatus::Dismissed => Self::Dismissed,
+        }
+    }
+}
+
+impl From<ReminderStatusDto> for ReminderStatus {
+    fn from(value: ReminderStatusDto) -> Self {
+        match value {
+            ReminderStatusDto::Pending => Self::Pending,
+            ReminderStatusDto::Fired => Self::Fired,
+            ReminderStatusDto::Snoozed => Self::Snoozed,
+            ReminderStatusDto::Dismissed => Self::Dismissed,
+        }
+    }
+}
+
+/// Reminder recurrence schedule kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReminderRecurrenceDto {
+    None,
+    Daily,
+    Weekly,
+    EveryHours,
+}
+
+impl ReminderRecurrenceDto {
+    /// Convert into `ReminderRecurrence`, requiring `every_hours` when `Self::EveryHours`.
+    pub fn into_model(self, every_hours: Option<u32>) -> VaultResult<ReminderRecurrence> {
+        match self {
+            Self::None => Ok(ReminderRecurrence::None),
+            Self::Daily => Ok(ReminderRecurrence::Daily),
+            Self::Weekly => Ok(ReminderRecurrence::Weekly),
+            Self::EveryHours => {
+                let hours = every_hours.ok_or_else(|| {
+                    VaultError::validation(
+                        "'every_hours' is required when recurrence is 'every_hours'",
+                    )
+                })?;
+                if hours == 0 {
+                    return Err(VaultError::validation("'every_hours' must be at least 1"));
+                }
+                Ok(ReminderRecurrence::EveryHours { hours })
+            }
+        }
+    }
+}
+
+impl From<ReminderRecurrence> for ReminderRecurrenceDto {
+    fn from(value: ReminderRecurrence) -> Self {
+        match value {
+            ReminderRecurrence::None => Self::None,
+            ReminderRecurrence::Daily => Self::Daily,
+            ReminderRecurrence::Weekly => Self::Weekly,
+            ReminderRecurrence::EveryHours { .. } => Self::EveryHours,
+        }
+    }
+}
+
+/// Trigger condition for a reminder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "trigger_type", rename_all = "snake_case")]
+pub enum ReminderTriggerDto {
+    At { fire_at_ms: i64 },
+    OnNoteRead { note_path: String },
+    OnProjectOpen { project_id: String },
+    OnTaskDue { task_id: String, lead_mins: i32 },
+}
+
+impl From<ReminderTrigger> for ReminderTriggerDto {
+    fn from(value: ReminderTrigger) -> Self {
+        match value {
+            ReminderTrigger::At { fire_at_ms } => Self::At { fire_at_ms },
+            ReminderTrigger::OnNoteRead { note_path } => Self::OnNoteRead { note_path },
+            ReminderTrigger::OnProjectOpen { project_id } => Self::OnProjectOpen { project_id },
+            ReminderTrigger::OnTaskDue { task_id, lead_mins } => {
+                Self::OnTaskDue { task_id, lead_mins }
+            }
+        }
+    }
+}
+
+impl From<ReminderTriggerDto> for ReminderTrigger {
+    fn from(value: ReminderTriggerDto) -> Self {
+        match value {
+            ReminderTriggerDto::At { fire_at_ms } => Self::At { fire_at_ms },
+            ReminderTriggerDto::OnNoteRead { note_path } => Self::OnNoteRead { note_path },
+            ReminderTriggerDto::OnProjectOpen { project_id } => Self::OnProjectOpen { project_id },
+            ReminderTriggerDto::OnTaskDue { task_id, lead_mins } => {
+                Self::OnTaskDue { task_id, lead_mins }
+            }
+        }
+    }
+}
+
+/// Workspace space metadata DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceDto {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub archived: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl From<SpaceRecord> for SpaceDto {
+    fn from(value: SpaceRecord) -> Self {
+        Self {
+            id: value.id,
+            slug: value.slug,
+            name: value.name,
+            description: value.description,
+            archived: value.archived,
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
+        }
+    }
+}
+
+/// Workspace project metadata DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectDto {
+    pub id: String,
+    pub space_id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub status: ProjectStatusDto,
+    pub primary_notes: Vec<String>,
+    pub tags: Vec<String>,
+    pub archived: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl From<ProjectRecord> for ProjectDto {
+    fn from(value: ProjectRecord) -> Self {
+        Self {
+            id: value.id,
+            space_id: value.space_id,
+            slug: value.slug,
+            name: value.name,
+            description: value.description,
+            status: value.status.into(),
+            primary_notes: value.primary_notes,
+            tags: value.tags,
+            archived: value.archived,
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
+        }
+    }
+}
+
+/// Recorded active work interval on a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkIntervalDto {
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+}
+
+impl From<WorkInterval> for WorkIntervalDto {
+    fn from(value: WorkInterval) -> Self {
+        Self {
+            started_at_ms: value.started_at_ms,
+            ended_at_ms: value.ended_at_ms,
+        }
+    }
+}
+
+/// Task record DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskDto {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub status: TaskStatusDto,
+    pub priority: TaskPriorityDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_ref: Option<String>,
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_mins: Option<u32>,
+    pub active_ms: u64,
+    pub active_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+    pub intervals: Vec<WorkIntervalDto>,
+    pub blocked_by: Vec<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub deleted: bool,
+}
+
+impl TaskDto {
+    /// Convert a `TaskRecord` into a `TaskDto` computing `active_secs` as of `now_ms`.
+    #[must_use]
+    pub fn from_record_at(value: TaskRecord, now_ms: i64) -> Self {
+        let active_secs = value.effective_active_secs(now_ms);
+        Self {
+            id: value.id,
+            title: value.title,
+            description: value.description,
+            status: value.status.into(),
+            priority: value.priority.into(),
+            space_id: value.space_id,
+            project_id: value.project_id,
+            note_ref: value.note_ref,
+            tags: value.tags,
+            due_at_ms: value.due_at_ms,
+            estimated_mins: value.estimated_mins,
+            active_ms: value.active_ms,
+            active_secs,
+            started_at_ms: value.started_at_ms,
+            completed_at_ms: value.completed_at_ms,
+            intervals: value.intervals.into_iter().map(Into::into).collect(),
+            blocked_by: value.blocked_by,
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
+            deleted: value.deleted,
+        }
+    }
+}
+
+impl From<TaskRecord> for TaskDto {
+    fn from(value: TaskRecord) -> Self {
+        Self::from_record_at(value, now_epoch_ms())
+    }
+}
+
+/// Reminder record DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReminderDto {
+    pub id: String,
+    pub message: String,
+    pub trigger: ReminderTriggerDto,
+    pub status: ReminderStatusDto,
+    pub recurrence: ReminderRecurrenceDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_fire_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fired_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub deleted: bool,
+}
+
+impl From<ReminderRecord> for ReminderDto {
+    fn from(value: ReminderRecord) -> Self {
+        let every_hours = match value.recurrence {
+            ReminderRecurrence::EveryHours { hours } => Some(hours),
+            _ => None,
+        };
+        Self {
+            id: value.id,
+            message: value.message,
+            trigger: value.trigger.into(),
+            status: value.status.into(),
+            recurrence: value.recurrence.into(),
+            every_hours,
+            next_fire_at_ms: value.next_fire_at_ms,
+            last_fired_at_ms: value.last_fired_at_ms,
+            snooze_until_ms: value.snooze_until_ms,
+            space_id: value.space_id,
+            project_id: value.project_id,
+            note_ref: value.note_ref,
+            task_id: value.task_id,
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
+            deleted: value.deleted,
+        }
+    }
+}
+
+/// Manifest-only summary of a scratchpad entry (never contains `body`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScratchpadSummaryDto {
+    pub id: String,
+    pub space_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub kind: ScratchpadKindDto,
+    pub tags: Vec<String>,
+    pub note_refs: Vec<String>,
+    pub pin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_to_note: Option<String>,
+    pub archived: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub byte_len: u32,
+    pub token_estimate: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+}
+
+impl From<ScratchpadMeta> for ScratchpadSummaryDto {
+    fn from(value: ScratchpadMeta) -> Self {
+        Self {
+            id: value.id,
+            space_id: value.space_id,
+            project_id: value.project_id,
+            title: value.title,
+            kind: value.kind.into(),
+            tags: value.tags,
+            note_refs: value.note_refs,
+            pin: value.pin,
+            superseded_by: value.superseded_by,
+            promoted_to_note: value.promoted_to_note,
+            archived: value.archived,
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
+            byte_len: value.byte_len,
+            token_estimate: value.token_estimate,
+            score: None,
+        }
+    }
+}
+
+impl From<ScratchpadSearchHit> for ScratchpadSummaryDto {
+    fn from(value: ScratchpadSearchHit) -> Self {
+        let mut dto = Self::from(value.meta);
+        dto.score = Some(value.score);
+        dto
+    }
+}
+
+/// Full scratchpad payload including manifest metadata, body, and key-value metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScratchpadFullDto {
+    pub meta: ScratchpadSummaryDto,
+    pub body: String,
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl From<(ScratchpadMeta, ScratchpadBlob)> for ScratchpadFullDto {
+    fn from((meta, blob): (ScratchpadMeta, ScratchpadBlob)) -> Self {
+        Self {
+            meta: meta.into(),
+            body: blob.body,
+            metadata: blob.metadata,
+        }
+    }
+}
+
+/// Binary store health and collection statistics DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreStatsDto {
+    pub spaces_count: usize,
+    pub projects_count: usize,
+    pub scratchpads_count: usize,
+    pub active_scratchpads_count: usize,
+    pub tasks_count: usize,
+    pub open_tasks_count: usize,
+    pub reminders_count: usize,
+    pub pending_reminders_count: usize,
+    pub dead_bytes: u64,
+    pub live_blob_bytes: u64,
+    pub merkle_hex: String,
+}
+
+impl From<StoreStats> for StoreStatsDto {
+    fn from(value: StoreStats) -> Self {
+        Self {
+            spaces_count: value.spaces_count,
+            projects_count: value.projects_count,
+            scratchpads_count: value.scratchpads_count,
+            active_scratchpads_count: value.active_scratchpads_count,
+            tasks_count: value.tasks_count,
+            open_tasks_count: value.open_tasks_count,
+            reminders_count: value.reminders_count,
+            pending_reminders_count: value.pending_reminders_count,
+            dead_bytes: value.dead_bytes,
+            live_blob_bytes: value.live_blob_bytes,
+            merkle_hex: value.merkle_hex,
+        }
+    }
+}
+
+/// Compact project context brief aggregating tasks, scratchpad summaries, and reminders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectBriefDto {
+    pub space: SpaceDto,
+    pub project: ProjectDto,
+    pub active_tasks: Vec<TaskDto>,
+    pub pinned_scratchpads: Vec<ScratchpadSummaryDto>,
+    pub recent_scratchpads: Vec<ScratchpadSummaryDto>,
+    pub triggered_reminders: Vec<ReminderDto>,
+    pub total_scratchpad_tokens: usize,
+    pub total_active_secs: u64,
+}
+
+impl From<ProjectBrief> for ProjectBriefDto {
+    fn from(value: ProjectBrief) -> Self {
+        let now_ms = now_epoch_ms();
+        let total_active_secs = value
+            .open_tasks
+            .iter()
+            .map(|t| t.effective_active_secs(now_ms))
+            .sum();
+        let total_scratchpad_tokens = value
+            .pinned_scratchpads
+            .iter()
+            .chain(value.recent_scratchpads.iter())
+            .map(|m| m.token_estimate)
+            .sum();
+        Self {
+            space: value.space.into(),
+            project: value.project.into(),
+            active_tasks: value
+                .open_tasks
+                .into_iter()
+                .map(|t| TaskDto::from_record_at(t, now_ms))
+                .collect(),
+            pinned_scratchpads: value
+                .pinned_scratchpads
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            recent_scratchpads: value
+                .recent_scratchpads
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            triggered_reminders: value
+                .pending_reminders
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            total_scratchpad_tokens,
+            total_active_secs,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. workspace_query
+// ---------------------------------------------------------------------------
+
+/// Action mode for `workspace_query`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceQueryAction {
+    ListSpaces,
+    ListProjects,
+    ProjectBrief,
+    ListScratchpads,
+    ReadScratchpad,
+    SearchScratchpads,
+    StoreStats,
+}
+
+/// Input parameters for `workspace_query`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceQueryParams {
+    /// Target vault name or ID (defaults to active vault).
+    pub vault: Option<String>,
+    /// Query action to execute.
+    pub action: WorkspaceQueryAction,
+    /// Space ID or slug filter / target.
+    pub space: Option<String>,
+    /// Project ID or slug filter / target.
+    pub project: Option<String>,
+    /// Scratchpad ID (`action == "read_scratchpad"`).
+    pub scratchpad_id: Option<String>,
+    /// Search query text (`action == "search_scratchpads"`).
+    pub query: Option<String>,
+    /// Scratchpad kind filter.
+    pub kind: Option<ScratchpadKindDto>,
+    /// Tag filters (scratchpad must match all listed tags).
+    pub tags: Option<Vec<String>>,
+    /// Include archived spaces/projects/scratchpads (default `false`).
+    pub include_archived: Option<bool>,
+    /// Include superseded scratchpads (default `false`).
+    pub include_superseded: Option<bool>,
+    /// Maximum items to return.
+    pub limit: Option<usize>,
+}
+
+/// Structured response returned by `workspace_query`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceQueryOutput {
+    pub action: WorkspaceQueryAction,
+    pub vault_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spaces: Option<Vec<SpaceDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<ProjectDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<ProjectBriefDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratchpads: Option<Vec<ScratchpadSummaryDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratchpad: Option<ScratchpadFullDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<StoreStatsDto>,
+}
+
+// ---------------------------------------------------------------------------
+// 17. tasks_and_reminders
+// ---------------------------------------------------------------------------
+
+/// Action mode for `tasks_and_reminders`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TasksRemindersAction {
+    ListTasks,
+    GetTask,
+    ActiveTimer,
+    ListReminders,
+    DueReminders,
+    DailyBriefing,
+}
+
+/// Input parameters for `tasks_and_reminders`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TasksAndRemindersParams {
+    /// Target vault name or ID (defaults to active vault).
+    pub vault: Option<String>,
+    /// Query action to execute.
+    pub action: TasksRemindersAction,
+    /// Task ID (`action == "get_task"`).
+    pub task_id: Option<String>,
+    /// Space ID or slug filter.
+    pub space: Option<String>,
+    /// Project ID or slug filter.
+    pub project: Option<String>,
+    /// Vault-relative note path filter.
+    pub note_ref: Option<String>,
+    /// Task status filter.
+    pub status: Option<TaskStatusDto>,
+    /// Task priority filter.
+    pub priority: Option<TaskPriorityDto>,
+    /// Tag filter.
+    pub tag: Option<String>,
+    /// Include soft-deleted tasks or reminders (default `false`).
+    pub include_deleted: Option<bool>,
+    /// Maximum items to return.
+    pub limit: Option<usize>,
+}
+
+/// Daily operational briefing combining active work, urgent/due tasks, due reminders, and recent scratchpads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DailyBriefingDto {
+    pub in_progress_tasks: Vec<TaskDto>,
+    pub urgent_or_due_tasks: Vec<TaskDto>,
+    pub due_reminders: Vec<ReminderDto>,
+    pub recent_scratchpads: Vec<ScratchpadSummaryDto>,
+}
+
+/// Structured response returned by `tasks_and_reminders`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TasksAndRemindersOutput {
+    pub action: TasksRemindersAction,
+    pub vault_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<Vec<TaskDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_task: Option<TaskDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminders: Option<Vec<ReminderDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_briefing: Option<DailyBriefingDto>,
+}
+
+// ---------------------------------------------------------------------------
+// 18. manage_workspace
+// ---------------------------------------------------------------------------
+
+/// Action mode for `manage_workspace`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ManageWorkspaceAction {
+    CreateSpace,
+    UpdateSpace,
+    CreateProject,
+    UpdateProject,
+    AppendScratchpad,
+    UpdateScratchpad,
+    SupersedeScratchpad,
+    PinScratchpad,
+    PromoteScratchpad,
+    CompactStore,
+}
+
+/// Input parameters for `manage_workspace`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManageWorkspaceParams {
+    /// Target vault name or ID (defaults to active vault).
+    pub vault: Option<String>,
+    /// Workspace mutation action to execute.
+    pub action: ManageWorkspaceAction,
+    /// Space ID or slug.
+    pub space: Option<String>,
+    /// Name for space or project creation/update.
+    pub name: Option<String>,
+    /// Description for space or project creation/update.
+    pub description: Option<String>,
+    /// Archive state flag for space or project update.
+    pub archived: Option<bool>,
+    /// Project ID or slug.
+    pub project: Option<String>,
+    /// Project status (`active`, `paused`, `archived`).
+    pub status: Option<ProjectStatusDto>,
+    /// Primary linked vault-relative note paths for a project.
+    pub primary_notes: Option<Vec<String>>,
+    /// Tags for project or scratchpad.
+    pub tags: Option<Vec<String>>,
+    /// Target scratchpad ID.
+    pub scratchpad_id: Option<String>,
+    /// Scratchpad title.
+    pub title: Option<String>,
+    /// Scratchpad kind.
+    pub kind: Option<ScratchpadKindDto>,
+    /// Scratchpad Markdown body.
+    pub body: Option<String>,
+    /// Linked vault-relative note paths for a scratchpad.
+    pub note_refs: Option<Vec<String>>,
+    /// Key-value metadata stored in the scratchpad blob.
+    pub metadata: Option<BTreeMap<String, String>>,
+    /// Pin state (`action == "pin_scratchpad"` or initial state for `append_scratchpad`).
+    pub pin: Option<bool>,
+    /// Destination vault-relative Markdown note path (`action == "promote_scratchpad"`).
+    pub dest_note_path: Option<String>,
+    /// Optional target heading/section inside `dest_note_path` (`action == "promote_scratchpad"`).
+    pub section: Option<String>,
+}
+
+/// Structured response returned by `manage_workspace`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ManageWorkspaceOutput {
+    pub action: ManageWorkspaceAction,
+    pub vault_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratchpad: Option<ScratchpadSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_note_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<StoreStatsDto>,
+}
+
+// ---------------------------------------------------------------------------
+// 19. manage_tasks
+// ---------------------------------------------------------------------------
+
+/// Action mode for `manage_tasks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ManageTasksAction {
+    CreateTask,
+    UpdateTask,
+    TransitionTask,
+    LogTime,
+    DeleteTask,
+}
+
+/// Input parameters for `manage_tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManageTasksParams {
+    /// Target vault name or ID (defaults to active vault).
+    pub vault: Option<String>,
+    /// Task mutation action to execute.
+    pub action: ManageTasksAction,
+    /// Target task ID (`update_task`, `transition_task`, `log_time`, `delete_task`).
+    pub task_id: Option<String>,
+    /// Task title.
+    pub title: Option<String>,
+    /// Task description.
+    pub description: Option<String>,
+    /// Task status (`todo`, `in_progress`, `blocked`, `done`, `cancelled`).
+    pub status: Option<TaskStatusDto>,
+    /// Task priority (`low`, `medium`, `high`, `urgent`).
+    pub priority: Option<TaskPriorityDto>,
+    /// Space ID or slug.
+    pub space: Option<String>,
+    /// Project ID or slug.
+    pub project: Option<String>,
+    /// Vault-relative linked note path.
+    pub note_ref: Option<String>,
+    /// Task tags.
+    pub tags: Option<Vec<String>>,
+    /// Due timestamp as RFC 3339 or epoch milliseconds string.
+    pub due_at: Option<String>,
+    /// Estimated effort in minutes.
+    pub estimated_mins: Option<u32>,
+    /// IDs of blocking tasks.
+    pub blocked_by: Option<Vec<String>>,
+    /// Seconds to log (`action == "log_time"`).
+    pub secs: Option<u64>,
+    /// Optional status transition note (`action == "transition_task"`).
+    pub transition_note: Option<String>,
+}
+
+/// Structured response returned by `manage_tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ManageTasksOutput {
+    pub action: ManageTasksAction,
+    pub vault_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_task_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 20. manage_reminders
+// ---------------------------------------------------------------------------
+
+/// Action mode for `manage_reminders`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ManageRemindersAction {
+    CreateReminder,
+    SnoozeReminder,
+    DismissReminder,
+    DeleteReminder,
+}
+
+/// Trigger type selector for creating a reminder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReminderTriggerTypeDto {
+    At,
+    OnNoteRead,
+    OnProjectOpen,
+    OnTaskDue,
+}
+
+/// Input parameters for `manage_reminders`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManageRemindersParams {
+    /// Target vault name or ID (defaults to active vault).
+    pub vault: Option<String>,
+    /// Reminder mutation action to execute.
+    pub action: ManageRemindersAction,
+    /// Target reminder ID (`snooze_reminder`, `dismiss_reminder`, `delete_reminder`).
+    pub reminder_id: Option<String>,
+    /// Reminder message (`action == "create_reminder"`).
+    pub message: Option<String>,
+    /// Trigger type (`at`, `on_note_read`, `on_project_open`, `on_task_due`).
+    pub trigger_type: Option<ReminderTriggerTypeDto>,
+    /// Fire time as RFC 3339, relative offset (`+10m`, `+2s`, `+1h`), or epoch ms (`trigger_type == "at"`).
+    pub fire_at: Option<String>,
+    /// Vault-relative note path (`trigger_type == "on_note_read"`).
+    pub note_path: Option<String>,
+    /// Space ID or slug context.
+    pub space: Option<String>,
+    /// Project ID or slug (`trigger_type == "on_project_open"`, or context).
+    pub project: Option<String>,
+    /// Task ID (`trigger_type == "on_task_due"`, or context).
+    pub task_id: Option<String>,
+    /// Lead time in minutes before task due time (`trigger_type == "on_task_due"`).
+    pub lead_mins: Option<i32>,
+    /// Recurrence schedule (`none`, `daily`, `weekly`, `every_hours`).
+    pub recurrence: Option<ReminderRecurrenceDto>,
+    /// Repeat interval in hours when `recurrence == "every_hours"`.
+    pub every_hours: Option<u32>,
+    /// Snooze target time as RFC 3339, relative offset (`+10m`), or epoch ms (`action == "snooze_reminder"`).
+    pub snooze_until: Option<String>,
+    /// Snooze duration in minutes from now (`action == "snooze_reminder"`).
+    pub snooze_mins: Option<u32>,
+}
+
+/// Structured response returned by `manage_reminders`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ManageRemindersOutput {
+    pub action: ManageRemindersAction,
+    pub vault_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<ReminderDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_reminder_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase2_tool_schemas_compile_and_serialize() {
+        let schemas = [
+            serde_json::to_value(schemars::schema_for!(WorkspaceQueryParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(WorkspaceQueryOutput)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(TasksAndRemindersParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(TasksAndRemindersOutput)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ManageWorkspaceParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ManageWorkspaceOutput)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ManageTasksParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ManageTasksOutput)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ManageRemindersParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ManageRemindersOutput)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ReadNoteOutput)).unwrap(),
+        ];
+
+        for schema in schemas {
+            assert!(schema.is_object());
+            assert!(
+                schema.get("properties").is_some()
+                    || schema.get("$defs").is_some()
+                    || schema.get("oneOf").is_some()
+                    || schema.get("anyOf").is_some(),
+                "unexpected schema shape: {schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_timestamp_helpers_handle_rfc3339_epoch_and_relative() {
+        assert_eq!(
+            parse_timestamp_ms("1735689600000").unwrap(),
+            1_735_689_600_000
+        );
+        assert_eq!(parse_timestamp_ms("-500").unwrap(), -500);
+        assert_eq!(
+            parse_timestamp_ms("2026-12-10T15:00:00Z").unwrap(),
+            "2026-12-10T15:00:00Z"
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+                .as_millisecond()
+        );
+        assert!(parse_timestamp_ms("+10m").is_err());
+
+        let now = 1_000_000;
+        assert_eq!(
+            parse_timestamp_or_relative_ms("+2s", now).unwrap(),
+            1_002_000
+        );
+        assert_eq!(
+            parse_timestamp_or_relative_ms("+10m", now).unwrap(),
+            1_600_000
+        );
+        assert_eq!(
+            parse_timestamp_or_relative_ms("+1h", now).unwrap(),
+            4_600_000
+        );
+        assert_eq!(
+            parse_timestamp_or_relative_ms("+500ms", now).unwrap(),
+            1_000_500
+        );
+        assert_eq!(
+            parse_timestamp_or_relative_ms("2026-12-10T15:00:00Z", now).unwrap(),
+            parse_timestamp_ms("2026-12-10T15:00:00Z").unwrap()
+        );
+        assert!(parse_timestamp_or_relative_ms("", now).is_err());
+        assert!(parse_timestamp_or_relative_ms("+abc", now).is_err());
+        assert!(parse_timestamp_or_relative_ms("not-a-timestamp", now).is_err());
+    }
+
+    #[test]
+    fn phase3_tool_schemas_compile_and_serialize() {
+        let schemas = [
+            serde_json::to_value(schemars::schema_for!(MoveNoteParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(MoveNoteOutput)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ExcalidrawNodeSpecDto)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ExcalidrawPatchOpDto)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(EditExcalidrawParams)).unwrap(),
+        ];
+
+        for schema in schemas {
+            assert!(schema.is_object());
+            assert!(
+                schema.get("properties").is_some()
+                    || schema.get("$defs").is_some()
+                    || schema.get("oneOf").is_some()
+                    || schema.get("anyOf").is_some(),
+                "unexpected schema shape: {schema}"
+            );
+        }
+    }
 }

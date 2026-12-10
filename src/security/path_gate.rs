@@ -146,6 +146,44 @@ impl PathGate {
             return Ok(ValidatedRelPath(dir.0));
         }
 
+        let (nfc_joined, last_nfkc_lower) = Self::normalize_rel_segments(raw)?;
+
+        if Self::is_secret_filename(&last_nfkc_lower) {
+            return Err(VaultError::policy_denied(
+                "access to secret or credential files is denied",
+            ));
+        }
+
+        match op {
+            PathOp::WriteText | PathOp::MoveDest => {
+                if !Self::has_allowed_extension(&last_nfkc_lower, WRITE_ALLOWED_EXTENSIONS) {
+                    return Err(VaultError::policy_denied(
+                        "file extension is not allowed for write or move destination",
+                    ));
+                }
+            }
+            PathOp::ReadBinary => {
+                if !Self::has_allowed_extension(&last_nfkc_lower, READ_BINARY_ALLOWED_EXTENSIONS) {
+                    return Err(VaultError::policy_denied(
+                        "file extension is not allowed for binary read",
+                    ));
+                }
+            }
+            PathOp::ReadText | PathOp::Delete | PathOp::MoveSource | PathOp::ListDir => {}
+        }
+
+        if self.is_ignored(&nfc_joined, false) {
+            return Err(VaultError::policy_denied(
+                "path is excluded by ignore policy",
+            ));
+        }
+
+        Ok(ValidatedRelPath(nfc_joined))
+    }
+
+    /// Validates and NFC-normalizes a relative file path without applying secret-file,
+    /// extension-allowlist, or ignore-pattern policies. Returns `(nfc_joined, last_nfkc_lower)`.
+    pub(crate) fn normalize_rel_segments(raw: &str) -> VaultResult<(String, String)> {
         if raw.is_empty() {
             return Err(VaultError::validation("path must not be empty"));
         }
@@ -179,37 +217,7 @@ impl PathGate {
             )));
         }
 
-        if Self::is_secret_filename(&last_nfkc_lower) {
-            return Err(VaultError::policy_denied(
-                "access to secret or credential files is denied",
-            ));
-        }
-
-        match op {
-            PathOp::WriteText | PathOp::MoveDest => {
-                if !Self::has_allowed_extension(&last_nfkc_lower, WRITE_ALLOWED_EXTENSIONS) {
-                    return Err(VaultError::policy_denied(
-                        "file extension is not allowed for write or move destination",
-                    ));
-                }
-            }
-            PathOp::ReadBinary => {
-                if !Self::has_allowed_extension(&last_nfkc_lower, READ_BINARY_ALLOWED_EXTENSIONS) {
-                    return Err(VaultError::policy_denied(
-                        "file extension is not allowed for binary read",
-                    ));
-                }
-            }
-            PathOp::ReadText | PathOp::Delete | PathOp::MoveSource | PathOp::ListDir => {}
-        }
-
-        if self.is_ignored(&nfc_joined, false) {
-            return Err(VaultError::policy_denied(
-                "path is excluded by ignore policy",
-            ));
-        }
-
-        Ok(ValidatedRelPath(nfc_joined))
+        Ok((nfc_joined, last_nfkc_lower))
     }
 
     /// Validates a vault-relative directory path. `""`, `"."`, and `"/"` resolve to root `""`.

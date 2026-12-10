@@ -1,5 +1,5 @@
 use crate::error::{VaultError, VaultResult};
-use crate::security::path_gate::{PathGate, PathOp, ValidatedRelPath};
+use crate::security::path_gate::{PathGate, PathOp, ValidatedDirPath, ValidatedRelPath};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, Metadata, OpenOptions};
 use jiff::Timestamp;
@@ -14,8 +14,11 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BINARY_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_OBSP_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_WALK_DEPTH: usize = 32;
 pub const MAX_WALK_FILES: usize = 100_000;
+pub const OBSIDIAN_MCP_DIR: &str = ".obsidian-mcp";
+pub const OBSP_STORE_FILENAME: &str = "store.obsp";
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_MCPIGNORE_BYTES: usize = 256 * 1024;
@@ -77,6 +80,21 @@ pub struct DirEntryInfo {
     pub is_dir: bool,
     pub size: u64,
     pub mtime_ns: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashEntryInfo {
+    pub trash_rel_path: String,
+    pub original_rel_path: String,
+    pub size: u64,
+    pub mtime_ns: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveDirResult {
+    pub from_rel: String,
+    pub to_rel: String,
+    pub moved_files: Vec<(String, String)>,
 }
 
 /// Capability-sandboxed filesystem jail rooted at the canonical Obsidian vault directory.
@@ -179,6 +197,169 @@ impl VaultJail {
             Some((text, _, _)) => Ok(Some(text)),
             None => Ok(None),
         }
+    }
+
+    /// Opens `.obsidian-mcp/store.obsp` read-only without following symlinks, returning `Ok(None)`
+    /// if the `.obsidian-mcp` directory or `store.obsp` file does not exist.
+    pub fn open_obsp_store_read(&self) -> VaultResult<Option<cap_std::fs::File>> {
+        let Some(dir) = self.open_obsp_dir_if_exists()? else {
+            return Ok(None);
+        };
+        let Some(meta) = Self::inspect_obsp_store_in_dir(&dir)? else {
+            return Ok(None);
+        };
+        let file = Self::open_checked_obsp_file(
+            &dir,
+            std::ffi::OsStr::new(OBSP_STORE_FILENAME),
+            &meta,
+            "store.obsp",
+        )?;
+        Ok(Some(file))
+    }
+
+    /// Returns the byte size of `.obsidian-mcp/store.obsp` without following symlinks,
+    /// or `Ok(None)` if the `.obsidian-mcp` directory or `store.obsp` file does not exist.
+    pub fn obsp_store_size(&self) -> VaultResult<Option<u64>> {
+        let Some(dir) = self.open_obsp_dir_if_exists()? else {
+            return Ok(None);
+        };
+        let Some(meta) = Self::inspect_obsp_store_in_dir(&dir)? else {
+            return Ok(None);
+        };
+        Ok(Some(meta.len()))
+    }
+
+    /// Atomically writes `.obsidian-mcp/store.obsp` inside the vault using a temporary file,
+    /// `sync_all`, and rename without following symlinks.
+    pub fn write_obsp_store_atomic(&self, bytes: &[u8]) -> VaultResult<()> {
+        if self.read_only {
+            return Err(VaultError::read_only("vault is open in read-only mode"));
+        }
+        if bytes.len() > MAX_OBSP_BYTES {
+            return Err(VaultError::limit_exceeded(format!(
+                "store.obsp payload exceeds maximum size of {MAX_OBSP_BYTES} bytes"
+            )));
+        }
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| VaultError::internal("write lock poisoned"))?;
+
+        let dir_existed = match self.root.symlink_metadata(OBSIDIAN_MCP_DIR) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(VaultError::policy_denied(
+                        ".obsidian-mcp must be a real non-symlink directory",
+                    ));
+                }
+                true
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(map_io_err("inspect .obsidian-mcp directory", e)),
+        };
+
+        let dir = Self::open_dir_no_symlink(&self.root, &[OBSIDIAN_MCP_DIR], true)?;
+        let root_dir_meta = self
+            .root
+            .symlink_metadata(OBSIDIAN_MCP_DIR)
+            .map_err(|e| map_io_err("verify .obsidian-mcp directory", e))?;
+        if root_dir_meta.file_type().is_symlink() || !root_dir_meta.is_dir() {
+            return Err(VaultError::policy_denied(
+                ".obsidian-mcp must be a real non-symlink directory",
+            ));
+        }
+
+        if !dir_existed {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms =
+                    cap_std::fs::Permissions::from_std(std::fs::Permissions::from_mode(0o700));
+                let _ = self.root.set_permissions(OBSIDIAN_MCP_DIR, perms);
+            }
+        }
+
+        match dir.symlink_metadata(OBSP_STORE_FILENAME) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(VaultError::policy_denied(
+                        "store.obsp must be a regular non-symlink file",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(map_io_err("inspect store.obsp", e)),
+        }
+
+        let tmp_name = next_tmp_filename();
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true).follow(FollowSymlinks::No);
+
+        let mut tmp_file = dir
+            .open_with(&tmp_name, &opts)
+            .map_err(|e| map_io_err("create atomic store temp file", e))?;
+
+        let write_res = (|| -> VaultResult<()> {
+            tmp_file
+                .write_all(bytes)
+                .map_err(|e| map_io_err("write atomic store temp file", e))?;
+            tmp_file
+                .sync_all()
+                .map_err(|e| map_io_err("sync atomic store temp file", e))?;
+            Ok(())
+        })();
+
+        drop(tmp_file);
+        if let Err(e) = write_res {
+            let _ = dir.remove_file(&tmp_name);
+            return Err(e);
+        }
+
+        if let Err(e) = dir.rename(&tmp_name, &dir, OBSP_STORE_FILENAME) {
+            let _ = dir.remove_file(&tmp_name);
+            return Err(map_io_err("commit atomic store rename", e));
+        }
+
+        let final_meta = dir
+            .symlink_metadata(OBSP_STORE_FILENAME)
+            .map_err(|e| map_io_err("stat written store.obsp", e))?;
+        if final_meta.file_type().is_symlink() || !final_meta.is_file() {
+            return Err(VaultError::policy_denied(
+                "written store.obsp unexpectedly became non-regular",
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Opens an external `.obsp` file read-only without following symlinks at the leaf.
+    pub fn open_external_obsp_read(path: &Path) -> VaultResult<cap_std::fs::File> {
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| VaultError::validation("external .obsp path must have a file name"))?;
+        let parent_path = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            Some(_) => Path::new("."),
+            None => {
+                return Err(VaultError::validation(
+                    "external .obsp path must have a parent directory",
+                ));
+            }
+        };
+
+        let parent = Dir::open_ambient_dir(parent_path, cap_std::ambient_authority())
+            .map_err(|e| map_io_err("open external .obsp parent directory", e))?;
+        let meta = parent
+            .symlink_metadata(file_name)
+            .map_err(|e| map_io_err("inspect external .obsp file", e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(VaultError::policy_denied(
+                "external .obsp file must be a regular non-symlink file",
+            ));
+        }
+
+        Self::open_checked_obsp_file(&parent, file_name, &meta, "external .obsp file")
     }
 
     pub fn read_text(&self, raw_path: &str) -> VaultResult<ReadTextFile> {
@@ -501,6 +682,73 @@ impl VaultJail {
         })
     }
 
+    /// Atomically moves/renames a non-root, non-symlink vault directory and all its nested
+    /// contents, refusing cycles, conflicts, and any symlinks inside the directory tree.
+    pub fn move_dir(&self, from_raw: &str, to_raw: &str) -> VaultResult<MoveDirResult> {
+        if self.read_only {
+            return Err(VaultError::read_only("vault is open in read-only mode"));
+        }
+
+        let from_val = self.path_gate.validate_dir(from_raw)?;
+        let to_val = self.path_gate.validate_dir(to_raw)?;
+        let from_rel = from_val.as_str().to_string();
+        let to_rel = to_val.as_str().to_string();
+
+        if from_val.is_root() || to_val.is_root() {
+            return Err(VaultError::validation(
+                "source and destination folders must not be empty or root",
+            ));
+        }
+        if from_rel == to_rel {
+            return Err(VaultError::validation(
+                "source and destination folders must differ",
+            ));
+        }
+        if to_rel.starts_with(&format!("{from_rel}/")) {
+            return Err(VaultError::validation("cannot move a folder inside itself"));
+        }
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| VaultError::internal("write lock poisoned"))?;
+
+        let (src_parent, src_name, src_dir) =
+            self.open_existing_dir_with_parent(&from_val, "source folder")?;
+
+        let mut sub_files = Vec::new();
+        Self::collect_dir_files_no_symlink(&src_dir, "", 0, &mut sub_files)?;
+        sub_files.sort();
+        drop(src_dir);
+
+        let moved_files = sub_files
+            .into_iter()
+            .map(|sub| (format!("{from_rel}/{sub}"), format!("{to_rel}/{sub}")))
+            .collect();
+
+        let dest_segs = to_val.segments();
+        let (&dest_name, dest_parent_segs) = dest_segs
+            .split_last()
+            .ok_or_else(|| VaultError::validation("destination folder must not be empty"))?;
+        let dest_parent = Self::open_dir_no_symlink(&self.root, dest_parent_segs, true)?;
+
+        match dest_parent.symlink_metadata(dest_name) {
+            Ok(_) => return Err(VaultError::conflict("destination already exists")),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(map_io_err("inspect move destination", e)),
+        }
+
+        src_parent
+            .rename(src_name, &dest_parent, dest_name)
+            .map_err(|e| map_io_err("move folder", e))?;
+
+        Ok(MoveDirResult {
+            from_rel,
+            to_rel,
+            moved_files,
+        })
+    }
+
     pub fn soft_delete(
         &self,
         raw_path: &str,
@@ -768,6 +1016,24 @@ impl VaultJail {
         Ok(results)
     }
 
+    /// Recursively lists indexed vault files inside `raw_dir` up to `MAX_WALK_DEPTH` levels
+    /// and `MAX_WALK_FILES` files, skipping symlinks, hidden/dot entries, and ignored paths.
+    pub fn list_dir_files_recursive(&self, raw_dir: &str) -> VaultResult<Vec<VaultFileEntry>> {
+        let validated = self.path_gate.validate_dir(raw_dir)?;
+        if validated.is_root() {
+            return Err(VaultError::validation(
+                "directory path must not be empty or root",
+            ));
+        }
+
+        let (_parent, _dir_name, dir) =
+            self.open_existing_dir_with_parent(&validated, "directory")?;
+        let mut results = Vec::new();
+        self.walk_dir_recursive(&dir, validated.as_str(), 0, &mut results)?;
+        results.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        Ok(results)
+    }
+
     /// Lists non-hidden, non-symlink entries in a validated vault directory.
     pub fn list_dir_entries(&self, rel_dir: &str) -> VaultResult<Vec<DirEntryInfo>> {
         let validated = self.path_gate.validate_dir(rel_dir)?;
@@ -845,6 +1111,234 @@ impl VaultJail {
 
         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
         Ok(entries)
+    }
+
+    /// Lists non-hidden, non-symlink files inside `.trash/`, sorted newest-first (`mtime_ns`
+    /// descending, tie-breaking by `original_rel_path` ascending).
+    pub fn list_trash(&self) -> VaultResult<Vec<TrashEntryInfo>> {
+        let Some(trash_dir) = self.open_trash_dir_if_exists()? else {
+            return Ok(Vec::new());
+        };
+
+        let mut results = Vec::new();
+        Self::walk_trash_recursive(&trash_dir, "", 0, &mut results)?;
+        results.sort_by(|a, b| {
+            b.mtime_ns
+                .cmp(&a.mtime_ns)
+                .then_with(|| a.original_rel_path.cmp(&b.original_rel_path))
+        });
+        Ok(results)
+    }
+
+    /// Restores a trashed file out of `.trash/` to its original relative path or `dest_override`.
+    pub fn restore_from_trash(
+        &self,
+        trash_rel_path: &str,
+        dest_override: Option<&str>,
+        overwrite: bool,
+    ) -> VaultResult<WriteResult> {
+        if self.read_only {
+            return Err(VaultError::read_only("vault is open in read-only mode"));
+        }
+
+        let stripped = trash_rel_path
+            .strip_prefix(".trash/")
+            .unwrap_or(trash_rel_path);
+        let (normalized_original_rel, _) = PathGate::normalize_rel_segments(stripped)?;
+        let full_trash_rel = format!(".trash/{normalized_original_rel}");
+
+        let dest_raw = match dest_override {
+            Some(s) if !s.trim().is_empty() => s.trim(),
+            _ => normalized_original_rel.as_str(),
+        };
+        let dest_val = self.path_gate.validate(dest_raw, PathOp::MoveDest)?;
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| VaultError::internal("write lock poisoned"))?;
+
+        let Some(trash_dir) = self.open_trash_dir_if_exists()? else {
+            return Err(VaultError::not_found(format!(
+                "trashed file not found: '{full_trash_rel}'"
+            )));
+        };
+
+        let trash_segs: Vec<&str> = normalized_original_rel.split('/').collect();
+        let (src_name, src_parent_segs) = trash_segs
+            .split_last()
+            .ok_or_else(|| VaultError::validation("trash path must not be empty"))?;
+
+        let src_parent = Self::open_dir_no_symlink(&trash_dir, src_parent_segs, false)
+            .map_err(|e| map_not_found(e, "trashed file", &full_trash_rel))?;
+        let src_meta = src_parent.symlink_metadata(src_name).map_err(|e| {
+            map_not_found(
+                map_io_err("inspect trashed file", e),
+                "trashed file",
+                &full_trash_rel,
+            )
+        })?;
+        if src_meta.file_type().is_symlink() {
+            return Err(VaultError::policy_denied(
+                "refusing to restore a symlink from .trash",
+            ));
+        }
+        if !src_meta.is_file() {
+            return Err(VaultError::validation(
+                "trashed source is not a regular file",
+            ));
+        }
+
+        let (dest_parent, dest_name) = self.open_validated_parent(&dest_val, true)?;
+        match dest_parent.symlink_metadata(dest_name) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(VaultError::policy_denied(
+                        "refusing to overwrite a symlink destination",
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(VaultError::validation(
+                        "restore destination exists and is not a regular file",
+                    ));
+                }
+                if !overwrite {
+                    return Err(VaultError::conflict("destination file already exists"));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(map_io_err("inspect restore destination", e)),
+        }
+
+        src_parent
+            .rename(src_name, &dest_parent, dest_name)
+            .map_err(|e| map_io_err("restore file from .trash", e))?;
+        drop(src_parent);
+
+        let (bytes, size, mtime_ns) =
+            Self::read_bounded_file_no_symlink(&dest_parent, dest_name, MAX_BINARY_BYTES)?;
+
+        // Best-effort cleanup of empty subdirectories inside `.trash` (never `.trash` itself).
+        for depth in (1..=src_parent_segs.len()).rev() {
+            let parent_segs = &src_parent_segs[..depth - 1];
+            let dir_name = src_parent_segs[depth - 1];
+            let Ok(parent_dir) = Self::open_dir_no_symlink(&trash_dir, parent_segs, false) else {
+                break;
+            };
+            let Ok(meta) = parent_dir.symlink_metadata(dir_name) else {
+                break;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                break;
+            }
+            if parent_dir.remove_dir(dir_name).is_err() {
+                break;
+            }
+        }
+
+        Ok(WriteResult {
+            rel_path: dest_val.as_str().to_string(),
+            content_hash: short_sha256(&bytes),
+            size,
+            mtime_ns,
+        })
+    }
+
+    fn open_trash_dir_if_exists(&self) -> VaultResult<Option<Dir>> {
+        let meta = match self.root.symlink_metadata(".trash") {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(map_io_err("inspect .trash directory", e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(VaultError::policy_denied(
+                ".trash must be a real non-symlink directory",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(VaultError::validation(".trash is not a directory"));
+        }
+        let dir = self
+            .root
+            .open_dir(".trash")
+            .map_err(|e| map_io_err("open .trash directory", e))?;
+        Ok(Some(dir))
+    }
+
+    fn walk_trash_recursive(
+        dir: &Dir,
+        prefix: &str,
+        depth: usize,
+        out: &mut Vec<TrashEntryInfo>,
+    ) -> VaultResult<()> {
+        if depth >= MAX_WALK_DEPTH {
+            return Ok(());
+        }
+
+        let dir_iter = dir
+            .entries()
+            .map_err(|e| map_io_err("walk .trash directory", e))?;
+
+        for entry_res in dir_iter {
+            let entry = entry_res.map_err(|e| map_io_err("read .trash entry", e))?;
+            let Ok(raw_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if PathGate::is_blocked_dir_segment(&raw_name) {
+                continue;
+            }
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+
+            let name_nfc: String = raw_name.nfc().collect();
+            let orig_rel = if prefix.is_empty() {
+                name_nfc
+            } else {
+                format!("{prefix}/{name_nfc}")
+            };
+
+            if ft.is_dir() {
+                if depth + 1 >= MAX_WALK_DEPTH {
+                    continue;
+                }
+                let Ok(sub_meta) = dir.symlink_metadata(&raw_name) else {
+                    continue;
+                };
+                if sub_meta.file_type().is_symlink() || !sub_meta.is_dir() {
+                    continue;
+                }
+                let Ok(sub_dir) = dir.open_dir(&raw_name) else {
+                    continue;
+                };
+                Self::walk_trash_recursive(&sub_dir, &orig_rel, depth + 1, out)?;
+            } else if ft.is_file() {
+                if out.len() >= MAX_WALK_FILES {
+                    return Err(VaultError::limit_exceeded(format!(
+                        "trash file count exceeds limit of {MAX_WALK_FILES}"
+                    )));
+                }
+                let Ok(meta) = dir.symlink_metadata(&raw_name) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let mtime_ns = metadata_mtime_ns(&meta)?;
+                out.push(TrashEntryInfo {
+                    trash_rel_path: format!(".trash/{orig_rel}"),
+                    original_rel_path: orig_rel,
+                    size: meta.len(),
+                    mtime_ns,
+                });
+            }
+        }
+
+        Ok(())
     }
 
     fn walk_dir_recursive(
@@ -927,6 +1421,102 @@ impl VaultJail {
         Ok(())
     }
 
+    fn open_existing_dir_with_parent<'a>(
+        &self,
+        validated: &'a ValidatedDirPath,
+        kind: &str,
+    ) -> VaultResult<(Dir, &'a str, Dir)> {
+        let segs = validated.segments();
+        let (&dir_name, parent_segs) = segs.split_last().ok_or_else(|| {
+            VaultError::validation(format!("{kind} path must not be empty or root"))
+        })?;
+        let parent = Self::open_dir_no_symlink(&self.root, parent_segs, false)
+            .map_err(|e| map_not_found(e, kind, validated.as_str()))?;
+        let meta = parent.symlink_metadata(dir_name).map_err(|e| {
+            map_not_found(
+                map_io_err(&format!("inspect {kind}"), e),
+                kind,
+                validated.as_str(),
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(VaultError::policy_denied(
+                "symlink directory component is forbidden",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(VaultError::validation(
+                "source path is a file, not a directory",
+            ));
+        }
+        let dir = parent
+            .open_dir(dir_name)
+            .map_err(|e| map_io_err(&format!("open {kind}"), e))?;
+        Ok((parent, dir_name, dir))
+    }
+
+    /// Recursively collects relative paths of all regular files inside `dir`,
+    /// refusing any symlink encountered and enforcing `MAX_WALK_DEPTH` and `MAX_WALK_FILES`.
+    fn collect_dir_files_no_symlink(
+        dir: &Dir,
+        sub_prefix: &str,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) -> VaultResult<()> {
+        if depth >= MAX_WALK_DEPTH {
+            return Err(VaultError::limit_exceeded(format!(
+                "folder nesting exceeds maximum depth of {MAX_WALK_DEPTH}"
+            )));
+        }
+
+        let dir_iter = dir
+            .entries()
+            .map_err(|e| map_io_err("walk folder contents", e))?;
+
+        for entry_res in dir_iter {
+            let entry = entry_res.map_err(|e| map_io_err("read folder entry", e))?;
+            let raw_name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| VaultError::validation("non-UTF-8 entry name inside folder"))?;
+            let meta = dir
+                .symlink_metadata(&raw_name)
+                .map_err(|e| map_io_err("inspect folder entry", e))?;
+            if meta.file_type().is_symlink() {
+                return Err(VaultError::policy_denied(
+                    "refusing to move folder containing a symlink",
+                ));
+            }
+
+            let name_nfc: String = raw_name.nfc().collect();
+            let sub_rel = if sub_prefix.is_empty() {
+                name_nfc
+            } else {
+                format!("{sub_prefix}/{name_nfc}")
+            };
+
+            if meta.is_dir() {
+                let sub_dir = dir
+                    .open_dir(&raw_name)
+                    .map_err(|e| map_io_err("open subfolder", e))?;
+                Self::collect_dir_files_no_symlink(&sub_dir, &sub_rel, depth + 1, out)?;
+            } else if meta.is_file() {
+                if out.len() >= MAX_WALK_FILES {
+                    return Err(VaultError::limit_exceeded(format!(
+                        "folder file count exceeds limit of {MAX_WALK_FILES}"
+                    )));
+                }
+                out.push(sub_rel);
+            } else {
+                return Err(VaultError::policy_denied(
+                    "refusing to move folder containing special file",
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     fn open_validated_parent<'a>(
         &self,
         validated: &'a ValidatedRelPath,
@@ -947,10 +1537,19 @@ impl VaultJail {
         segments: &[&str],
         create_missing: bool,
     ) -> VaultResult<Dir> {
-        let mut curr = self
-            .root
+        Self::open_dir_no_symlink(&self.root, segments, create_missing)
+    }
+
+    /// Traverses `segments` one component at a time from `base`, rejecting any
+    /// symlink component and optionally creating missing directories safely.
+    fn open_dir_no_symlink(
+        base: &Dir,
+        segments: &[&str],
+        create_missing: bool,
+    ) -> VaultResult<Dir> {
+        let mut curr = base
             .try_clone()
-            .map_err(|e| map_io_err("clone vault root handle", e))?;
+            .map_err(|e| map_io_err("clone directory handle", e))?;
 
         for &seg in segments {
             match curr.symlink_metadata(seg) {
@@ -1072,6 +1671,70 @@ impl VaultJail {
         }
 
         Ok((buf, size, mtime_ns))
+    }
+
+    fn open_obsp_dir_if_exists(&self) -> VaultResult<Option<Dir>> {
+        let meta = match self.root.symlink_metadata(OBSIDIAN_MCP_DIR) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(map_io_err("inspect .obsidian-mcp directory", e)),
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(VaultError::policy_denied(
+                ".obsidian-mcp must be a real non-symlink directory",
+            ));
+        }
+        let dir = Self::open_dir_no_symlink(&self.root, &[OBSIDIAN_MCP_DIR], false)?;
+        Ok(Some(dir))
+    }
+
+    fn inspect_obsp_store_in_dir(dir: &Dir) -> VaultResult<Option<Metadata>> {
+        let meta = match dir.symlink_metadata(OBSP_STORE_FILENAME) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(map_io_err("inspect store.obsp", e)),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(VaultError::policy_denied(
+                "store.obsp must be a regular non-symlink file",
+            ));
+        }
+        Ok(Some(meta))
+    }
+
+    fn open_checked_obsp_file(
+        dir: &Dir,
+        file_name: &std::ffi::OsStr,
+        meta: &Metadata,
+        label: &str,
+    ) -> VaultResult<cap_std::fs::File> {
+        if meta.len() > MAX_OBSP_BYTES as u64 {
+            return Err(VaultError::limit_exceeded(format!(
+                "{label} exceeds maximum allowed size of {MAX_OBSP_BYTES} bytes"
+            )));
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).follow(FollowSymlinks::No);
+        let file = dir
+            .open_with(file_name, &opts)
+            .map_err(|e| map_io_err(&format!("open {label}"), e))?;
+
+        let fstat = file
+            .metadata()
+            .map_err(|e| map_io_err(&format!("fstat {label}"), e))?;
+        if !fstat.is_file() {
+            return Err(VaultError::policy_denied(format!(
+                "opened {label} is not a regular file"
+            )));
+        }
+        if fstat.len() > MAX_OBSP_BYTES as u64 {
+            return Err(VaultError::limit_exceeded(format!(
+                "{label} exceeds maximum allowed size of {MAX_OBSP_BYTES} bytes"
+            )));
+        }
+
+        Ok(file)
     }
 }
 
@@ -1419,5 +2082,530 @@ mod tests {
         assert_eq!(removed_parents, vec!["folder/nested", "folder"]);
         assert!(!jail.is_dir("folder/nested").unwrap());
         assert!(!jail.is_dir("folder").unwrap());
+    }
+
+    #[test]
+    fn list_trash_handles_missing_and_populated_trash_safely() {
+        let (tmp, jail) = setup_vault();
+
+        // Missing .trash returns empty Vec
+        assert!(jail.list_trash().unwrap().is_empty());
+
+        // Populate files, soft delete them, and add hidden/symlink noise inside .trash
+        jail.write_atomic("Notes/Alpha.md", "alpha", true, None)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        jail.write_atomic("Beta.md", "beta-content", true, None)
+            .unwrap();
+        jail.soft_delete("Notes/Alpha.md", None).unwrap();
+        jail.soft_delete("Beta.md", None).unwrap();
+
+        let root_dir = ambient_dir(tmp.path());
+        let trash_dir = root_dir.open_dir(".trash").unwrap();
+        trash_dir.create_dir(".obsidian").unwrap();
+        trash_dir
+            .open_dir(".obsidian")
+            .unwrap()
+            .write("app.json", b"{}")
+            .unwrap();
+        trash_dir.write(".DS_Store", b"ignored").unwrap();
+        symlink(
+            tmp.path().join("Notes"),
+            tmp.path().join(".trash/symlink_dir"),
+        )
+        .unwrap();
+        let outside = TempDir::new().unwrap();
+        ambient_dir(outside.path())
+            .write("leak.md", b"secret")
+            .unwrap();
+        symlink(
+            outside.path().join("leak.md"),
+            tmp.path().join(".trash/leak.md"),
+        )
+        .unwrap();
+
+        let entries = jail.list_trash().unwrap();
+        assert_eq!(entries.len(), 2);
+        // Sorted newest-first (Beta.md was written after Notes/Alpha.md; tie-breaks ascending)
+        let orig_paths: Vec<&str> = entries
+            .iter()
+            .map(|e| e.original_rel_path.as_str())
+            .collect();
+        assert!(orig_paths.contains(&"Beta.md"));
+        assert!(orig_paths.contains(&"Notes/Alpha.md"));
+        for entry in &entries {
+            assert_eq!(
+                entry.trash_rel_path,
+                format!(".trash/{}", entry.original_rel_path)
+            );
+        }
+        assert!(
+            entries[0].mtime_ns > entries[1].mtime_ns
+                || (entries[0].mtime_ns == entries[1].mtime_ns
+                    && entries[0].original_rel_path <= entries[1].original_rel_path)
+        );
+    }
+
+    #[test]
+    fn restore_from_trash_restores_overrides_conflicts_and_prunes_empty_subdirs() {
+        let (tmp, jail) = setup_vault();
+
+        // Missing .trash returns NotFound
+        let missing_err = jail
+            .restore_from_trash(".trash/Notes/Missing.md", None, false)
+            .unwrap_err();
+        assert_eq!(missing_err.code, crate::error::ErrorCode::NotFound);
+        assert!(missing_err.message.starts_with("trashed file not found:"));
+
+        // Soft-delete nested file and restore using original path (without .trash/ prefix)
+        jail.write_atomic("Deep/Sub/Note.md", "original content", true, None)
+            .unwrap();
+        jail.soft_delete("Deep/Sub/Note.md", None).unwrap();
+        let restored = jail
+            .restore_from_trash("Deep/Sub/Note.md", None, false)
+            .unwrap();
+        assert_eq!(restored.rel_path, "Deep/Sub/Note.md");
+        assert_eq!(
+            jail.read_text("Deep/Sub/Note.md").unwrap().content,
+            "original content"
+        );
+
+        // Empty subdirs inside .trash should be pruned, while .trash itself remains
+        let root_dir = ambient_dir(tmp.path());
+        assert!(root_dir.symlink_metadata(".trash").unwrap().is_dir());
+        let trash_dir = root_dir.open_dir(".trash").unwrap();
+        assert!(trash_dir.symlink_metadata("Deep").is_err());
+
+        // Restore with .trash/ prefix and custom dest_override
+        jail.soft_delete("Deep/Sub/Note.md", None).unwrap();
+        let custom = jail
+            .restore_from_trash(
+                ".trash/Deep/Sub/Note.md",
+                Some("  Recovered/Item.md  "),
+                false,
+            )
+            .unwrap();
+        assert_eq!(custom.rel_path, "Recovered/Item.md");
+        assert_eq!(
+            jail.read_text("Recovered/Item.md").unwrap().content,
+            "original content"
+        );
+
+        // Conflict when destination exists and overwrite = false; succeeds with overwrite = true
+        jail.write_atomic("Deep/Sub/Note.md", "newer version", true, None)
+            .unwrap();
+        jail.soft_delete("Deep/Sub/Note.md", None).unwrap();
+        jail.write_atomic("Deep/Sub/Note.md", "blocking file", true, None)
+            .unwrap();
+
+        let conflict_err = jail
+            .restore_from_trash(".trash/Deep/Sub/Note.md", None, false)
+            .unwrap_err();
+        assert_eq!(conflict_err.code, crate::error::ErrorCode::Conflict);
+        assert_eq!(
+            jail.read_text("Deep/Sub/Note.md").unwrap().content,
+            "blocking file"
+        );
+
+        let overwritten = jail
+            .restore_from_trash(".trash/Deep/Sub/Note.md", None, true)
+            .unwrap();
+        assert_eq!(overwritten.rel_path, "Deep/Sub/Note.md");
+        assert_eq!(
+            jail.read_text("Deep/Sub/Note.md").unwrap().content,
+            "newer version"
+        );
+    }
+
+    #[test]
+    fn restore_from_trash_rejects_traversal_hidden_and_symlinks() {
+        let (tmp, jail) = setup_vault();
+        let root_dir = ambient_dir(tmp.path());
+        root_dir.create_dir(".trash").unwrap();
+        let trash_dir = root_dir.open_dir(".trash").unwrap();
+        trash_dir.create_dir(".obsidian").unwrap();
+        trash_dir
+            .open_dir(".obsidian")
+            .unwrap()
+            .write("app.json", b"{}")
+            .unwrap();
+
+        let outside = TempDir::new().unwrap();
+        ambient_dir(outside.path())
+            .write("secret.md", b"nope")
+            .unwrap();
+        symlink(
+            outside.path().join("secret.md"),
+            tmp.path().join(".trash/sym.md"),
+        )
+        .unwrap();
+
+        for bad in [
+            "",
+            ".trash/",
+            ".trash",
+            "../secret.md",
+            ".trash/../secret.md",
+            "a\\b.md",
+            "a\0b.md",
+            "a\nb.md",
+            ".obsidian/app.json",
+            ".trash/.obsidian/app.json",
+            ".hidden.md",
+        ] {
+            assert!(
+                jail.restore_from_trash(bad, None, false).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        let sym_err = jail
+            .restore_from_trash(".trash/sym.md", None, false)
+            .unwrap_err();
+        assert_eq!(sym_err.code, crate::error::ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn obsp_store_missing_returns_none() {
+        let (tmp, jail) = setup_vault();
+        assert!(jail.open_obsp_store_read().unwrap().is_none());
+        assert_eq!(jail.obsp_store_size().unwrap(), None);
+
+        // Directory exists without store.obsp -> still None
+        ambient_dir(tmp.path())
+            .create_dir(OBSIDIAN_MCP_DIR)
+            .unwrap();
+        assert!(jail.open_obsp_store_read().unwrap().is_none());
+        assert_eq!(jail.obsp_store_size().unwrap(), None);
+    }
+
+    #[test]
+    fn obsp_store_write_read_roundtrip_and_readonly_refusal() {
+        let (tmp, jail) = setup_vault();
+        let payload = b"OBSP\x01\x00test-store-payload";
+        jail.write_obsp_store_atomic(payload).unwrap();
+
+        assert_eq!(jail.obsp_store_size().unwrap(), Some(payload.len() as u64));
+
+        let mut file = jail.open_obsp_store_read().unwrap().unwrap();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, payload);
+
+        // Overwrite atomically
+        let updated = b"OBSP\x01\x00updated";
+        jail.write_obsp_store_atomic(updated).unwrap();
+        assert_eq!(jail.obsp_store_size().unwrap(), Some(updated.len() as u64));
+
+        let mut file2 = jail.open_obsp_store_read().unwrap().unwrap();
+        let mut buf2 = Vec::new();
+        file2.read_to_end(&mut buf2).unwrap();
+        assert_eq!(buf2, updated);
+
+        // Read-only jail refuses writes but allows reads
+        let ro_jail = VaultJail::open(tmp.path(), PathGate::default(), true, false).unwrap();
+        let ro_err = ro_jail.write_obsp_store_atomic(b"nope").unwrap_err();
+        assert_eq!(ro_err.code, crate::error::ErrorCode::ReadOnly);
+        assert_eq!(
+            ro_jail.obsp_store_size().unwrap(),
+            Some(updated.len() as u64)
+        );
+        assert!(ro_jail.open_obsp_store_read().unwrap().is_some());
+    }
+
+    #[test]
+    fn obsp_store_rejects_symlinks_and_non_regular_entries() {
+        // 1. Symlinked .obsidian-mcp directory is rejected on read, size, and write
+        let (tmp, jail) = setup_vault();
+        let outside = TempDir::new().unwrap();
+        symlink(outside.path(), tmp.path().join(OBSIDIAN_MCP_DIR)).unwrap();
+
+        let err_read = jail.open_obsp_store_read().unwrap_err();
+        assert_eq!(err_read.code, crate::error::ErrorCode::PolicyDenied);
+        let err_size = jail.obsp_store_size().unwrap_err();
+        assert_eq!(err_size.code, crate::error::ErrorCode::PolicyDenied);
+        let err_write = jail.write_obsp_store_atomic(b"data").unwrap_err();
+        assert_eq!(err_write.code, crate::error::ErrorCode::PolicyDenied);
+
+        // 2. Symlinked store.obsp file is rejected on read, size, and write
+        let (tmp2, jail2) = setup_vault();
+        let outside2 = TempDir::new().unwrap();
+        ambient_dir(outside2.path())
+            .write("evil.obsp", b"evil")
+            .unwrap();
+        ambient_dir(tmp2.path())
+            .create_dir(OBSIDIAN_MCP_DIR)
+            .unwrap();
+        symlink(
+            outside2.path().join("evil.obsp"),
+            tmp2.path().join(OBSIDIAN_MCP_DIR).join(OBSP_STORE_FILENAME),
+        )
+        .unwrap();
+
+        let err_read2 = jail2.open_obsp_store_read().unwrap_err();
+        assert_eq!(err_read2.code, crate::error::ErrorCode::PolicyDenied);
+        let err_size2 = jail2.obsp_store_size().unwrap_err();
+        assert_eq!(err_size2.code, crate::error::ErrorCode::PolicyDenied);
+        let err_write2 = jail2.write_obsp_store_atomic(b"data").unwrap_err();
+        assert_eq!(err_write2.code, crate::error::ErrorCode::PolicyDenied);
+
+        // 3. External .obsp read works for regular file and rejects symlink
+        let mut ext_file =
+            VaultJail::open_external_obsp_read(&outside2.path().join("evil.obsp")).unwrap();
+        let mut ext_buf = Vec::new();
+        ext_file.read_to_end(&mut ext_buf).unwrap();
+        assert_eq!(ext_buf, b"evil");
+
+        symlink(
+            outside2.path().join("evil.obsp"),
+            outside2.path().join("link.obsp"),
+        )
+        .unwrap();
+        let ext_sym_err =
+            VaultJail::open_external_obsp_read(&outside2.path().join("link.obsp")).unwrap_err();
+        assert_eq!(ext_sym_err.code, crate::error::ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn path_gate_still_rejects_direct_agent_access_to_obsp_store() {
+        let (_tmp, jail) = setup_vault();
+        jail.write_obsp_store_atomic(b"OBSP").unwrap();
+
+        let rel = format!("{OBSIDIAN_MCP_DIR}/{OBSP_STORE_FILENAME}");
+        for op in [
+            PathOp::ReadText,
+            PathOp::ReadBinary,
+            PathOp::WriteText,
+            PathOp::Delete,
+            PathOp::MoveSource,
+            PathOp::MoveDest,
+        ] {
+            let err = jail.path_gate().validate(&rel, op).unwrap_err();
+            assert_eq!(err.code, crate::error::ErrorCode::PolicyDenied);
+        }
+
+        assert_eq!(
+            jail.read_binary(&rel).unwrap_err().code,
+            crate::error::ErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            jail.write_atomic(&rel, "hack", true, None)
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::PolicyDenied
+        );
+        assert!(jail.walk_vault_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn move_dir_moves_nested_files_and_rejects_cycles_conflicts_and_symlinks() {
+        let (tmp, jail) = setup_vault();
+
+        // Populate nested files inside Projects/Alpha and sibling Projects/Beta
+        jail.write_atomic("Projects/Alpha/README.md", "# Alpha", true, None)
+            .unwrap();
+        jail.write_atomic("Projects/Alpha/Sub/Task.md", "- [ ] Do it", true, None)
+            .unwrap();
+        ambient_dir(tmp.path())
+            .write("Projects/Alpha/Sub/pic.png", b"PNG")
+            .unwrap();
+        jail.write_atomic("Projects/Beta/Other.md", "# Beta", true, None)
+            .unwrap();
+
+        // Scoped recursive listing on Projects/Alpha excludes Projects/Beta
+        let listed = jail.list_dir_files_recursive("Projects/Alpha/").unwrap();
+        let listed_paths: Vec<&str> = listed.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            listed_paths,
+            vec![
+                "Projects/Alpha/README.md",
+                "Projects/Alpha/Sub/Task.md",
+                "Projects/Alpha/Sub/pic.png",
+            ]
+        );
+
+        // list_dir_files_recursive rejects root/empty, missing dirs, and regular files
+        for root_arg in ["", ".", "/"] {
+            assert_eq!(
+                jail.list_dir_files_recursive(root_arg).unwrap_err().code,
+                crate::error::ErrorCode::ValidationError
+            );
+        }
+        assert_eq!(
+            jail.list_dir_files_recursive("Projects/Missing")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::NotFound
+        );
+        assert_eq!(
+            jail.list_dir_files_recursive("Projects/Beta/Other.md")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::ValidationError
+        );
+
+        // Move Projects/Alpha -> Archive/2026/Alpha (creating Archive/2026)
+        let moved = jail
+            .move_dir("Projects/Alpha", "Archive/2026/Alpha")
+            .unwrap();
+        assert_eq!(moved.from_rel, "Projects/Alpha");
+        assert_eq!(moved.to_rel, "Archive/2026/Alpha");
+        assert_eq!(
+            moved.moved_files,
+            vec![
+                (
+                    "Projects/Alpha/README.md".to_string(),
+                    "Archive/2026/Alpha/README.md".to_string()
+                ),
+                (
+                    "Projects/Alpha/Sub/Task.md".to_string(),
+                    "Archive/2026/Alpha/Sub/Task.md".to_string()
+                ),
+                (
+                    "Projects/Alpha/Sub/pic.png".to_string(),
+                    "Archive/2026/Alpha/Sub/pic.png".to_string()
+                ),
+            ]
+        );
+
+        assert!(!jail.is_dir("Projects/Alpha").unwrap());
+        assert!(jail.is_dir("Archive/2026/Alpha").unwrap());
+        let moved_listed: Vec<String> = jail
+            .list_dir_files_recursive("Archive/2026/Alpha")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.rel_path)
+            .collect();
+        assert_eq!(
+            moved_listed,
+            vec![
+                "Archive/2026/Alpha/README.md",
+                "Archive/2026/Alpha/Sub/Task.md",
+                "Archive/2026/Alpha/Sub/pic.png",
+            ]
+        );
+        assert_eq!(
+            jail.list_dir_files_recursive("Projects/Alpha")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::NotFound
+        );
+
+        // Rejects empty/root, same path, self-descendant cycle, missing source, and file source
+        assert_eq!(
+            jail.move_dir("", "Archive/Dest").unwrap_err().code,
+            crate::error::ErrorCode::ValidationError
+        );
+        assert_eq!(
+            jail.move_dir("Archive/2026/Alpha", "").unwrap_err().code,
+            crate::error::ErrorCode::ValidationError
+        );
+        assert_eq!(
+            jail.move_dir("Archive/2026/Alpha", "Archive/2026/Alpha")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::ValidationError
+        );
+        assert_eq!(
+            jail.move_dir("Archive/2026/Alpha", "Archive/2026/Alpha/Sub/Nested")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::ValidationError
+        );
+        assert_eq!(
+            jail.move_dir("Projects/DoesNotExist", "Archive/Dest")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::NotFound
+        );
+        assert_eq!(
+            jail.move_dir("Projects/Beta/Other.md", "Archive/FileAsDir")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::ValidationError
+        );
+
+        // Rejects conflicts against existing directory or existing file
+        assert_eq!(
+            jail.move_dir("Projects/Beta", "Archive/2026/Alpha")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::Conflict
+        );
+        assert_eq!(
+            jail.move_dir("Projects/Beta", "Archive/2026/Alpha/README.md")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::Conflict
+        );
+
+        // Rejects symlinks: file inside source folder, dir inside source folder, symlink source, symlink dest parent
+        let outside = TempDir::new().unwrap();
+        ambient_dir(outside.path())
+            .write("secret.md", "top secret")
+            .unwrap();
+        symlink(
+            outside.path().join("secret.md"),
+            tmp.path().join("Projects/Beta/leak.md"),
+        )
+        .unwrap();
+        assert_eq!(
+            jail.move_dir("Projects/Beta", "Archive/BetaMoved")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::PolicyDenied
+        );
+        assert!(jail.is_dir("Projects/Beta").unwrap());
+        assert!(!jail.is_dir("Archive/BetaMoved").unwrap());
+
+        jail.write_atomic("Projects/Gamma/Note.md", "# Gamma", true, None)
+            .unwrap();
+        symlink(outside.path(), tmp.path().join("Projects/Gamma/link_dir")).unwrap();
+        assert_eq!(
+            jail.move_dir("Projects/Gamma", "Archive/GammaMoved")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::PolicyDenied
+        );
+        assert!(jail.is_dir("Projects/Gamma").unwrap());
+        assert!(!jail.is_dir("Archive/GammaMoved").unwrap());
+
+        symlink(outside.path(), tmp.path().join("SymlinkFolder")).unwrap();
+        assert_eq!(
+            jail.list_dir_files_recursive("SymlinkFolder")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            jail.move_dir("SymlinkFolder", "Archive/SymMoved")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            jail.move_dir("Projects/Alpha", "SymlinkFolder/Dest")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::NotFound
+        );
+        jail.write_atomic("Projects/Clean/Item.md", "# Clean", true, None)
+            .unwrap();
+        assert_eq!(
+            jail.move_dir("Projects/Clean", "SymlinkFolder/Dest")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::PolicyDenied
+        );
+
+        // Read-only vault rejects move_dir
+        let ro_jail = VaultJail::open(tmp.path(), PathGate::default(), true, false).unwrap();
+        assert_eq!(
+            ro_jail
+                .move_dir("Projects/Clean", "Archive/Clean")
+                .unwrap_err()
+                .code,
+            crate::error::ErrorCode::ReadOnly
+        );
     }
 }

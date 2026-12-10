@@ -97,13 +97,22 @@ pub struct GraphNeighborhood {
     pub edges: Vec<NeighborEdge>,
 }
 
+/// Suggested repair target for an [`UnresolvedLink`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkSuggestion {
+    pub rel_path: String,
+    pub reason: String,
+    pub score: f32,
+}
+
 /// Unresolved outgoing link in the vault.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnresolvedLink {
     pub source_path: String,
     pub target: String,
     pub line: usize,
     pub source: LinkSource,
+    pub suggestions: Vec<LinkSuggestion>,
 }
 
 /// Degree summary entry returned by [`VaultGraph::hubs`].
@@ -199,6 +208,13 @@ impl VaultGraph {
             }
         }
 
+        let candidate_entries: Vec<CandidateSuggestionEntry> = graph
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(idx, rel_path)| build_candidate_suggestion_entry(rel_path, &graph.aliases[idx]))
+            .collect();
+
         for (src_idx, doc_opt) in doc_inputs_by_id.iter().enumerate() {
             let Some(doc) = doc_opt else {
                 continue;
@@ -250,11 +266,18 @@ impl VaultGraph {
                         }
                     }
                     None => {
+                        let suggestions = suggest_link_targets(
+                            src_idx,
+                            target_trimmed,
+                            &graph.paths,
+                            &candidate_entries,
+                        );
                         graph.unresolved_links.push(UnresolvedLink {
                             source_path: doc.rel_path.clone(),
                             target: raw.target.clone(),
                             line: raw.line,
                             source: raw.source.clone(),
+                            suggestions,
                         });
                     }
                 }
@@ -908,6 +931,207 @@ fn normalize_doc_tags(raw_tags: &[String]) -> Vec<String> {
     out
 }
 
+const MIN_LINK_SUGGESTION_SCORE: f32 = 0.55;
+const MAX_LINK_SUGGESTIONS: usize = 3;
+
+struct CandidateSuggestionEntry {
+    stem_slug: String,
+    path_segments: Vec<String>,
+    stem_tokens: FxHashSet<String>,
+    alias_slugs: Vec<String>,
+}
+
+fn strip_markdown_ext(s: &str) -> &str {
+    if let Some((prefix, ext)) = s.rsplit_once('.')
+        && ext.eq_ignore_ascii_case("md")
+    {
+        if let Some((inner, excal)) = prefix.rsplit_once('.')
+            && excal.eq_ignore_ascii_case("excalidraw")
+        {
+            return inner;
+        }
+        return prefix;
+    }
+    s
+}
+
+fn normalize_slug(s: &str) -> String {
+    strip_markdown_ext(s.trim())
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-'))
+        .collect()
+}
+
+fn alnum_lower_tokens(s: &str) -> FxHashSet<String> {
+    strip_markdown_ext(s)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_lowercase())
+        .collect()
+}
+
+fn normalized_path_segments(path: &str) -> Vec<String> {
+    let clean = strip_markdown_ext(path.trim()).replace('\\', "/");
+    clean
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .map(normalize_slug)
+        .filter(|seg| !seg.is_empty())
+        .collect()
+}
+
+fn build_candidate_suggestion_entry(
+    rel_path: &str,
+    aliases: &[String],
+) -> CandidateSuggestionEntry {
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let stem_slug = normalize_slug(file_name);
+    let stem_tokens = alnum_lower_tokens(file_name);
+    let path_segments = normalized_path_segments(rel_path);
+    let alias_slugs = aliases
+        .iter()
+        .map(|a| normalize_slug(a))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    CandidateSuggestionEntry {
+        stem_slug,
+        path_segments,
+        stem_tokens,
+        alias_slugs,
+    }
+}
+
+fn levenshtein_similarity(a: &str, b: &str) -> f32 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let m = a_chars.len();
+    let n = b_chars.len();
+    let max_len = m.max(n);
+    if max_len == 0 {
+        return 0.0;
+    }
+
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr: Vec<usize> = vec![0; n + 1];
+
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    let dist = prev[n];
+    1.0 - (dist as f32 / max_len as f32)
+}
+
+fn jaccard_similarity(a: &FxHashSet<String>, b: &FxHashSet<String>) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let intersection = a.iter().filter(|t| b.contains(*t)).count();
+    if intersection == 0 {
+        return 0.0;
+    }
+    let union = a.len() + b.len() - intersection;
+    intersection as f32 / union as f32
+}
+
+fn suggest_link_targets(
+    src_idx: usize,
+    raw_target: &str,
+    paths: &[String],
+    candidates: &[CandidateSuggestionEntry],
+) -> Vec<LinkSuggestion> {
+    let stripped = raw_target
+        .split_once('#')
+        .map_or(raw_target, |(left, _)| left)
+        .trim()
+        .replace('\\', "/");
+    if stripped.is_empty() {
+        return Vec::new();
+    }
+
+    let target_file = stripped.rsplit('/').next().unwrap_or(&stripped);
+    let target_stem_slug = normalize_slug(target_file);
+    let target_tokens = alnum_lower_tokens(target_file);
+    let target_segments = normalized_path_segments(&stripped);
+    let target_path_joined = target_segments.join("/");
+
+    if target_stem_slug.is_empty() && target_path_joined.is_empty() {
+        return Vec::new();
+    }
+
+    let mut scored: Vec<LinkSuggestion> = Vec::new();
+
+    for (cand_idx, cand) in candidates.iter().enumerate() {
+        if cand_idx == src_idx {
+            continue;
+        }
+
+        let mut best: Option<(&'static str, f32)> = None;
+
+        if !target_stem_slug.is_empty()
+            && !cand.stem_slug.is_empty()
+            && target_stem_slug == cand.stem_slug
+        {
+            best = Some(("normalized_slug", 0.98));
+        } else if !target_stem_slug.is_empty() && cand.alias_slugs.contains(&target_stem_slug) {
+            best = Some(("alias", 0.95));
+        } else {
+            let stem_lev = if !target_stem_slug.is_empty() && !cand.stem_slug.is_empty() {
+                levenshtein_similarity(&target_stem_slug, &cand.stem_slug)
+            } else {
+                0.0
+            };
+
+            let path_lev = if target_segments.len() >= 2
+                && cand.path_segments.len() >= target_segments.len()
+            {
+                let start = cand.path_segments.len() - target_segments.len();
+                let cand_suffix = cand.path_segments[start..].join("/");
+                levenshtein_similarity(&target_path_joined, &cand_suffix)
+            } else {
+                0.0
+            };
+
+            let best_lev = stem_lev.max(path_lev);
+            let jaccard = jaccard_similarity(&target_tokens, &cand.stem_tokens);
+            let fuzzy_score = (0.65 * best_lev + 0.35 * jaccard)
+                .max(best_lev * 0.85)
+                .max(jaccard * 0.80)
+                .min(0.92);
+
+            if fuzzy_score >= MIN_LINK_SUGGESTION_SCORE {
+                best = Some(("fuzzy_title", fuzzy_score));
+            }
+        }
+
+        if let Some((reason, score)) = best {
+            scored.push(LinkSuggestion {
+                rel_path: paths[cand_idx].clone(),
+                reason: reason.to_string(),
+                score,
+            });
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    scored.truncate(MAX_LINK_SUGGESTIONS);
+    scored
+}
+
 fn build_csr_unweighted(adj: &mut [Vec<u32>]) -> (Vec<usize>, Vec<u32>) {
     let n = adj.len();
     let mut row_ptr = Vec::with_capacity(n + 1);
@@ -1097,6 +1321,7 @@ mod tests {
         let unresolved = graph.unresolved();
         assert_eq!(unresolved.len(), 1);
         assert_eq!(unresolved[0].target, "missing");
+        assert!(unresolved[0].suggestions.is_empty());
 
         let nh = graph.neighborhood("alpha.md", 1, 10).expect("neighborhood");
         assert_eq!(nh.nodes.len(), 3);
@@ -1166,5 +1391,62 @@ mod tests {
             restored.personalized_pagerank(&[(seed_id, 1.0)], 20, 0.85),
             restored.personalized_pagerank(&[(seed_id, 1.0)], 20, 0.85)
         );
+    }
+
+    #[test]
+    fn unresolved_links_suggest_normalized_slug_alias_and_fuzzy_repairs() {
+        let mut kv_doc = doc("Concepts/KV_Cache.md", DocKind::Markdown, &[], vec![]);
+        kv_doc.aliases = vec!["Key Value Cache".to_string()];
+
+        let mut attn_doc = doc("ML/Flash_Attention.md", DocKind::Markdown, &[], vec![]);
+        attn_doc.aliases = vec!["IO-Aware Attention".to_string()];
+
+        let docs = vec![
+            doc(
+                "index.md",
+                DocKind::Markdown,
+                &[],
+                vec![
+                    raw_link("KV Cache", 2, LinkSource::Body),
+                    raw_link("IO Aware Attention", 3, LinkSource::Body),
+                    raw_link("KV Cach", 4, LinkSource::Body),
+                    raw_link("CompletelyUnrelatedTargetName", 5, LinkSource::Body),
+                ],
+            ),
+            kv_doc,
+            attn_doc,
+            doc("Concepts/Prefix_Caching.md", DocKind::Markdown, &[], vec![]),
+        ];
+
+        let graph = VaultGraph::build(&docs);
+        let unresolved = graph.unresolved();
+        assert_eq!(unresolved.len(), 4);
+
+        // Line 2: [[KV Cache]] -> Concepts/KV_Cache.md with normalized_slug (0.98)
+        let kv_slug = &unresolved[0];
+        assert_eq!(kv_slug.target, "KV Cache");
+        assert!(!kv_slug.suggestions.is_empty());
+        assert_eq!(kv_slug.suggestions[0].rel_path, "Concepts/KV_Cache.md");
+        assert_eq!(kv_slug.suggestions[0].reason, "normalized_slug");
+        assert!((kv_slug.suggestions[0].score - 0.98).abs() < 1e-6);
+
+        // Line 3: [[IO Aware Attention]] -> ML/Flash_Attention.md with alias (0.95)
+        let alias_match = &unresolved[1];
+        assert_eq!(alias_match.target, "IO Aware Attention");
+        assert!(!alias_match.suggestions.is_empty());
+        assert_eq!(alias_match.suggestions[0].rel_path, "ML/Flash_Attention.md");
+        assert_eq!(alias_match.suggestions[0].reason, "alias");
+        assert!((alias_match.suggestions[0].score - 0.95).abs() < 1e-6);
+
+        // Line 4: [[KV Cach]] -> Concepts/KV_Cache.md with fuzzy_title in 0.55..=0.92
+        let fuzzy = &unresolved[2];
+        assert_eq!(fuzzy.target, "KV Cach");
+        assert!(!fuzzy.suggestions.is_empty());
+        assert_eq!(fuzzy.suggestions[0].rel_path, "Concepts/KV_Cache.md");
+        assert_eq!(fuzzy.suggestions[0].reason, "fuzzy_title");
+        assert!(fuzzy.suggestions[0].score >= 0.55 && fuzzy.suggestions[0].score <= 0.92);
+
+        // Line 5: completely unrelated target has no suggestions
+        assert!(unresolved[3].suggestions.is_empty());
     }
 }

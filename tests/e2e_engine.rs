@@ -90,6 +90,7 @@ Closing checklist for production rollout and rollback procedures.
                 frame: Some("Authentication Mesh".into()),
                 link: Some("[[AuthGateway]]".into()),
                 color: None,
+                ..Default::default()
             },
             ExcalidrawNodeSpec {
                 id: Some("signer".into()),
@@ -98,6 +99,7 @@ Closing checklist for production rollout and rollback procedures.
                 frame: Some("Authentication Mesh".into()),
                 link: None,
                 color: None,
+                ..Default::default()
             },
         ],
         &[ExcalidrawEdgeSpec {

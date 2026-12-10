@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -21,11 +21,68 @@ pub const MAX_MODEL_SAFETENSORS_BYTES: usize = 64 * 1024 * 1024;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const MODEL_FILES: [(&str, usize); 3] = [
-    ("config.json", MAX_CONFIG_JSON_BYTES),
-    ("tokenizer.json", MAX_TOKENIZER_JSON_BYTES),
-    ("model.safetensors", MAX_MODEL_SAFETENSORS_BYTES),
-];
+const fn model_files_for_preset(preset: ModelPreset) -> [(&'static str, usize); 3] {
+    [
+        ("config.json", MAX_CONFIG_JSON_BYTES),
+        ("tokenizer.json", MAX_TOKENIZER_JSON_BYTES),
+        ("model.safetensors", preset.max_safetensors_bytes()),
+    ]
+}
+
+/// Supported local embedding model presets from `minishlab`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ModelPreset {
+    #[default]
+    #[value(name = "potion-base-8m")]
+    PotionBase8M,
+    #[value(name = "potion-retrieval-32m")]
+    PotionRetrieval32M,
+}
+
+impl ModelPreset {
+    /// Hugging Face repository identifier for this model preset.
+    pub const fn model_id(self) -> &'static str {
+        match self {
+            Self::PotionBase8M => "minishlab/potion-base-8M",
+            Self::PotionRetrieval32M => "minishlab/potion-retrieval-32M",
+        }
+    }
+
+    /// Cache directory slug for this model preset.
+    pub const fn dir_slug(self) -> &'static str {
+        match self {
+            Self::PotionBase8M => "potion-base-8M",
+            Self::PotionRetrieval32M => "potion-retrieval-32M",
+        }
+    }
+
+    /// Base Hugging Face resolve URL for downloading this model preset.
+    pub const fn base_url(self) -> &'static str {
+        match self {
+            Self::PotionBase8M => "https://huggingface.co/minishlab/potion-base-8M/resolve/main",
+            Self::PotionRetrieval32M => {
+                "https://huggingface.co/minishlab/potion-retrieval-32M/resolve/main"
+            }
+        }
+    }
+
+    /// Maximum allowed byte size for `model.safetensors` for this model preset.
+    pub const fn max_safetensors_bytes(self) -> usize {
+        match self {
+            Self::PotionBase8M => 64 * 1024 * 1024,
+            Self::PotionRetrieval32M => 256 * 1024 * 1024,
+        }
+    }
+
+    /// Default OS cache directory for this model preset.
+    pub fn default_dir(self) -> PathBuf {
+        dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("obsidian-mcp")
+            .join("models")
+            .join(self.dir_slug())
+    }
+}
 
 /// CLI arguments for `obsidian-mcp model`.
 #[derive(Debug, Clone, Args)]
@@ -42,12 +99,18 @@ pub enum ModelCommand {
         /// Custom model directory to inspect (defaults to OS cache directory).
         #[arg(long, value_name = "DIR")]
         model_dir: Option<PathBuf>,
+        /// Model preset to inspect.
+        #[arg(long, value_enum, default_value_t = ModelPreset::PotionBase8M)]
+        model: ModelPreset,
     },
-    /// Download `minishlab/potion-base-8M` from Hugging Face into the local cache directory.
+    /// Download a local embedding model from Hugging Face into the local cache directory.
     Download {
         /// Custom target directory for downloaded model files (defaults to OS cache directory).
         #[arg(long, value_name = "DIR")]
         model_dir: Option<PathBuf>,
+        /// Model preset to download.
+        #[arg(long, value_enum, default_value_t = ModelPreset::PotionBase8M)]
+        model: ModelPreset,
     },
 }
 
@@ -73,20 +136,24 @@ pub struct ModelStatus {
 
 /// Default OS cache directory for `minishlab/potion-base-8M`.
 pub fn default_model_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("obsidian-mcp")
-        .join("models")
-        .join("potion-base-8M")
+    ModelPreset::PotionBase8M.default_dir()
 }
 
 /// Inspect `dir` for required model files (`config.json`, `tokenizer.json`, `model.safetensors`),
 /// their byte sizes and SHA-256 digests, and verify whether [`PotionLocalEmbedder::load_from_dir`] succeeds.
 pub fn model_status(dir: &Path) -> ModelStatus {
-    let mut files = Vec::with_capacity(MODEL_FILES.len());
+    model_status_for_preset(dir, ModelPreset::PotionBase8M)
+}
+
+/// Inspect `dir` for a specific [`ModelPreset`]'s required model files, byte sizes, SHA-256 digests,
+/// and verify whether [`PotionLocalEmbedder::load_from_dir`] succeeds.
+pub fn model_status_for_preset(dir: &Path, preset: ModelPreset) -> ModelStatus {
+    let model_files = model_files_for_preset(preset);
+    let model_id = preset.model_id();
+    let mut files = Vec::with_capacity(model_files.len());
     let mut all_present = true;
 
-    for &(name, max_bytes) in &MODEL_FILES {
+    for &(name, max_bytes) in &model_files {
         let path = dir.join(name);
         match inspect_model_file(&path, max_bytes) {
             Some((size_bytes, sha256)) => files.push(ModelFileInfo {
@@ -115,7 +182,7 @@ pub fn model_status(dir: &Path) -> ModelStatus {
             .collect();
         return ModelStatus {
             model_dir: dir.to_path_buf(),
-            model_id: DEFAULT_MODEL_ID.to_string(),
+            model_id: model_id.to_string(),
             ready: false,
             embedder_dim: None,
             load_error: Some(format!("missing model file(s): {}", missing.join(", "))),
@@ -123,10 +190,10 @@ pub fn model_status(dir: &Path) -> ModelStatus {
         };
     }
 
-    match PotionLocalEmbedder::load_from_dir(dir, DEFAULT_MODEL_ID) {
+    match PotionLocalEmbedder::load_from_dir(dir, model_id) {
         Ok(embedder) => ModelStatus {
             model_dir: dir.to_path_buf(),
-            model_id: DEFAULT_MODEL_ID.to_string(),
+            model_id: model_id.to_string(),
             ready: true,
             embedder_dim: Some(embedder.dim()),
             load_error: None,
@@ -134,7 +201,7 @@ pub fn model_status(dir: &Path) -> ModelStatus {
         },
         Err(err) => ModelStatus {
             model_dir: dir.to_path_buf(),
-            model_id: DEFAULT_MODEL_ID.to_string(),
+            model_id: model_id.to_string(),
             ready: false,
             embedder_dim: None,
             load_error: Some(err.to_string()),
@@ -166,7 +233,17 @@ pub fn download_potion_base_8m(
     target_dir: &Path,
     base_url_override: Option<&str>,
 ) -> VaultResult<ModelStatus> {
-    let raw_base = base_url_override.unwrap_or(DEFAULT_MODEL_BASE_URL);
+    download_model_preset(target_dir, ModelPreset::PotionBase8M, base_url_override)
+}
+
+/// Download files for the requested [`ModelPreset`] into a private staging directory, verify
+/// bounded sizes and [`PotionLocalEmbedder::load_from_dir`], and atomically commit to `target_dir`.
+pub fn download_model_preset(
+    target_dir: &Path,
+    preset: ModelPreset,
+    base_url_override: Option<&str>,
+) -> VaultResult<ModelStatus> {
+    let raw_base = base_url_override.unwrap_or_else(|| preset.base_url());
     let (base_url, https_only) = validate_base_url(raw_base)?;
 
     let parent = target_dir.parent().ok_or_else(|| {
@@ -177,32 +254,37 @@ pub fn download_potion_base_8m(
     })?;
     ensure_parent_dirs(parent)?;
 
-    let staging_dir = create_staging_dir(parent)?;
-    let result = download_into_staging(&staging_dir, &base_url, https_only);
+    let staging_dir = create_staging_dir(parent, preset.dir_slug())?;
+    let result = download_into_staging(&staging_dir, &base_url, https_only, preset);
     if let Err(err) = result {
         remove_dir_best_effort(&staging_dir);
         return Err(err);
     }
 
-    if let Err(err) = PotionLocalEmbedder::load_from_dir(&staging_dir, DEFAULT_MODEL_ID) {
+    if let Err(err) = PotionLocalEmbedder::load_from_dir(&staging_dir, preset.model_id()) {
         remove_dir_best_effort(&staging_dir);
         return Err(VaultError::validation(format!(
             "Downloaded model files failed local verification: {err}"
         )));
     }
 
-    commit_staging_dir(&staging_dir, target_dir)?;
-    Ok(model_status(target_dir))
+    commit_staging_dir(&staging_dir, target_dir, preset.dir_slug())?;
+    Ok(model_status_for_preset(target_dir, preset))
 }
 
-fn download_into_staging(staging_dir: &Path, base_url: &str, https_only: bool) -> VaultResult<()> {
+fn download_into_staging(
+    staging_dir: &Path,
+    base_url: &str,
+    https_only: bool,
+    preset: ModelPreset,
+) -> VaultResult<()> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .https_only(https_only)
         .build();
     let agent: ureq::Agent = config.into();
 
-    for &(filename, max_bytes) in &MODEL_FILES {
+    for &(filename, max_bytes) in &model_files_for_preset(preset) {
         let url = format!("{base_url}/{filename}");
         let mut response = agent
             .get(&url)
@@ -314,11 +396,11 @@ fn ensure_parent_dirs(parent: &Path) -> VaultResult<()> {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn create_staging_dir(parent: &Path) -> VaultResult<PathBuf> {
+fn create_staging_dir(parent: &Path, slug: &str) -> VaultResult<PathBuf> {
     let pid = std::process::id();
     for _ in 0..16 {
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staging = parent.join(format!(".staging-potion-base-8M-{pid}-{seq}"));
+        let staging = parent.join(format!(".staging-{slug}-{pid}-{seq}"));
         match std::fs::create_dir(&staging) {
             Ok(()) => {
                 #[cfg(unix)]
@@ -390,11 +472,11 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> VaultResult<()> {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn commit_staging_dir(staging_dir: &Path, target_dir: &Path) -> VaultResult<()> {
+fn commit_staging_dir(staging_dir: &Path, target_dir: &Path, slug: &str) -> VaultResult<()> {
     let parent = target_dir.parent().unwrap_or_else(|| Path::new("."));
     let pid = std::process::id();
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let backup_dir = parent.join(format!(".backup-potion-base-8M-{pid}-{seq}"));
+    let backup_dir = parent.join(format!(".backup-{slug}-{pid}-{seq}"));
 
     let had_existing = std::fs::symlink_metadata(target_dir).is_ok();
     if had_existing {
@@ -438,9 +520,9 @@ fn remove_dir_best_effort(dir: &Path) {
 /// Execute `obsidian-mcp model <status|download>`.
 pub fn run_model(args: ModelArgs) -> VaultResult<()> {
     match args.command {
-        ModelCommand::Status { model_dir } => {
-            let dir = model_dir.unwrap_or_else(default_model_dir);
-            let status = model_status(&dir);
+        ModelCommand::Status { model_dir, model } => {
+            let dir = model_dir.unwrap_or_else(|| model.default_dir());
+            let status = model_status_for_preset(&dir, model);
             println!("Model ID:  {}", status.model_id);
             println!("Model Dir: {}", status.model_dir.display());
             println!("Ready:     {}", status.ready);
@@ -459,10 +541,10 @@ pub fn run_model(args: ModelArgs) -> VaultResult<()> {
             }
             Ok(())
         }
-        ModelCommand::Download { model_dir } => {
-            let dir = model_dir.unwrap_or_else(default_model_dir);
-            println!("Downloading {} into {}...", DEFAULT_MODEL_ID, dir.display());
-            let status = download_potion_base_8m(&dir, None)?;
+        ModelCommand::Download { model_dir, model } => {
+            let dir = model_dir.unwrap_or_else(|| model.default_dir());
+            println!("Downloading {} into {}...", model.model_id(), dir.display());
+            let status = download_model_preset(&dir, model, None)?;
             println!(
                 "Model ready: {} (dim={})",
                 status.model_dir.display(),
@@ -486,9 +568,54 @@ mod tests {
     }
 
     #[test]
+    fn model_preset_metadata_and_default_dirs_are_distinct() {
+        assert_eq!(
+            ModelPreset::PotionBase8M.model_id(),
+            "minishlab/potion-base-8M"
+        );
+        assert_eq!(ModelPreset::PotionBase8M.dir_slug(), "potion-base-8M");
+        assert_eq!(
+            ModelPreset::PotionBase8M.base_url(),
+            "https://huggingface.co/minishlab/potion-base-8M/resolve/main"
+        );
+        assert_eq!(
+            ModelPreset::PotionBase8M.max_safetensors_bytes(),
+            64 * 1024 * 1024
+        );
+        assert!(
+            ModelPreset::PotionBase8M
+                .default_dir()
+                .ends_with(Path::new("obsidian-mcp/models/potion-base-8M"))
+        );
+
+        assert_eq!(
+            ModelPreset::PotionRetrieval32M.model_id(),
+            "minishlab/potion-retrieval-32M"
+        );
+        assert_eq!(
+            ModelPreset::PotionRetrieval32M.dir_slug(),
+            "potion-retrieval-32M"
+        );
+        assert_eq!(
+            ModelPreset::PotionRetrieval32M.base_url(),
+            "https://huggingface.co/minishlab/potion-retrieval-32M/resolve/main"
+        );
+        assert_eq!(
+            ModelPreset::PotionRetrieval32M.max_safetensors_bytes(),
+            256 * 1024 * 1024
+        );
+        assert!(
+            ModelPreset::PotionRetrieval32M
+                .default_dir()
+                .ends_with(Path::new("obsidian-mcp/models/potion-retrieval-32M"))
+        );
+    }
+
+    #[test]
     fn model_status_reports_missing_files_on_empty_dir() {
         let dir = TempDir::new().unwrap();
         let status = model_status(dir.path());
+        assert_eq!(status.model_id, "minishlab/potion-base-8M");
         assert!(!status.ready);
         assert!(status.embedder_dim.is_none());
         assert!(
@@ -500,6 +627,11 @@ mod tests {
         );
         assert_eq!(status.files.len(), 3);
         assert!(status.files.iter().all(|f| !f.present));
+
+        let status_32m = model_status_for_preset(dir.path(), ModelPreset::PotionRetrieval32M);
+        assert_eq!(status_32m.model_id, "minishlab/potion-retrieval-32M");
+        assert!(!status_32m.ready);
+        assert!(status_32m.embedder_dim.is_none());
     }
 
     #[test]
@@ -536,11 +668,13 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     fn staging_and_private_file_set_restricted_unix_permissions() {
         let dir = TempDir::new().unwrap();
-        let staging = create_staging_dir(dir.path()).expect("create staging");
+        let staging = create_staging_dir(dir.path(), ModelPreset::PotionBase8M.dir_slug())
+            .expect("create staging");
         let file_path = staging.join("config.json");
         write_private_file(&file_path, b"{}").expect("write private file");
         let target = dir.path().join("potion-base-8M");
-        commit_staging_dir(&staging, &target).expect("commit staging");
+        commit_staging_dir(&staging, &target, ModelPreset::PotionBase8M.dir_slug())
+            .expect("commit staging");
 
         assert!(target.join("config.json").is_file());
         #[cfg(unix)]

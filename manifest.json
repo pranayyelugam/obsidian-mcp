@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "obsidian-mcp",
   "display_name": "Obsidian MCP",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Fast, secure, local-first Obsidian knowledgebase MCP server with Merkle trees, Bloom filters, hybrid SIMD RAG, and Excalidraw semantic/visual support.",
   "author": {
     "name": "obsidian-mcp contributors"
@@ -81,6 +81,14 @@
       "description": "Parse and evaluate an Obsidian Bases (.base) YAML view query over indexed vault notes with filtering, sorting, column projection, and pagination."
     },
     {
+      "name": "workspace_query",
+      "description": "Query spaces, projects, project briefs, scratchpads (list, read, or search), and binary store statistics."
+    },
+    {
+      "name": "tasks_and_reminders",
+      "description": "Query native tasks, active work timers, reminders, due reminders, and daily operational briefings."
+    },
+    {
       "name": "create_note",
       "description": "Create a note or daily note with optional template substitution ({{date}}, {{time}}, {{title}}), frontmatter properties, and optimistic concurrency overwrite protection."
     },
@@ -94,7 +102,7 @@
     },
     {
       "name": "move_note",
-      "description": "Move or rename a note and rewrite incoming links across Markdown, Excalidraw, and Canvas files honoring Obsidian link settings, with optional dry_run preview."
+      "description": "Move or rename a note, asset, or folder and rewrite incoming links across Markdown, Excalidraw, Canvas files, and workspace references honoring Obsidian link settings, with optional dry_run preview."
     },
     {
       "name": "delete_note",
@@ -107,6 +115,22 @@
     {
       "name": "edit_canvas",
       "description": "Create or mutate an Obsidian JSON Canvas (.canvas) file with add_node, add_edge, update_node, remove_node, and remove_edge operations and non-overlapping auto-layout."
+    },
+    {
+      "name": "manage_trash",
+      "description": "List files in .trash/ (newest first) or restore a soft-deleted file back to its original path or a custom destination."
+    },
+    {
+      "name": "manage_workspace",
+      "description": "Create or update spaces and projects, append/update/supersede/pin/promote scratchpads, or compact the binary store."
+    },
+    {
+      "name": "manage_tasks",
+      "description": "Create, update, transition status (with active timer tracking), log time, or soft-delete native tasks."
+    },
+    {
+      "name": "manage_reminders",
+      "description": "Create, snooze, dismiss, or soft-delete reminders triggered by time, note reads, project opens, or task due dates."
     }
   ]
 }

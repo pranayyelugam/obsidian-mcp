@@ -36,10 +36,10 @@ fn e2e_mcp_write_lifecycle_link_rewrites_excalidraw_canvas_and_merkle_diff() {
     let init = client.initialize();
     assert!(init.get("result").is_some());
 
-    // 1. tools/list has all 14 tools (7 read + 7 write) with truthful annotations
+    // 1. tools/list has all 20 tools (9 read + 11 write) with truthful annotations
     let tools_resp = client.list_tools();
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14, "expected 14 tools in read-write mode");
+    assert_eq!(tools.len(), 20, "expected 20 tools in read-write mode");
 
     let mut read_count = 0usize;
     let mut write_count = 0usize;
@@ -56,8 +56,8 @@ fn e2e_mcp_write_lifecycle_link_rewrites_excalidraw_canvas_and_merkle_diff() {
             assert_eq!(ann["destructiveHint"].as_bool(), Some(expected_destructive));
         }
     }
-    assert_eq!(read_count, 7);
-    assert_eq!(write_count, 7);
+    assert_eq!(read_count, 9);
+    assert_eq!(write_count, 11);
 
     // Record initial vault_hash for Merkle diff at the end
     let initial_stats = client.call_tool("vault_overview", json!({ "mode": "stats" }));
@@ -146,6 +146,12 @@ fn e2e_mcp_write_lifecycle_link_rewrites_excalidraw_canvas_and_merkle_diff() {
         Some(true),
         "{replaced}"
     );
+    let repl_sc = &replaced["result"]["structuredContent"];
+    let repl_diff = repl_sc["diff"].as_str().unwrap();
+    assert!(repl_diff.contains("-Initial notes."));
+    assert!(repl_diff.contains("+Updated notes referencing [[TargetNote]]."));
+    assert_eq!(repl_sc["lines_added"].as_u64(), Some(1));
+    assert_eq!(repl_sc["lines_removed"].as_u64(), Some(1));
 
     // 4. update_frontmatter: set, delete, add_tags, remove_tags, add_aliases
     let fm_up = client.call_tool(
@@ -162,6 +168,7 @@ fn e2e_mcp_write_lifecycle_link_rewrites_excalidraw_canvas_and_merkle_diff() {
     let fm_sc = &fm_up["result"]["structuredContent"];
     assert_eq!(fm_sc["frontmatter"]["status"].as_str(), Some("active"));
     assert!(fm_sc["frontmatter"].get("owner").is_none());
+    assert!(fm_sc["diff"].as_str().unwrap().contains("-owner: alice"));
 
     // 5. edit_excalidraw: create + patch -> searchable in search_vault & renderable via inspect_visual
     let ex_create = client.call_tool(
@@ -492,6 +499,49 @@ fn e2e_mcp_write_lifecycle_link_rewrites_excalidraw_canvas_and_merkle_diff() {
     );
     assert!(vault.root_path().join(".trash/Inbox/Beta.md").exists());
 
+    // manage_trash: list soft-deleted files and restore Inbox/Beta.md -> Restored/BetaCopy.md -> delete again for Merkle check
+    let trash_list = client.call_tool("manage_trash", json!({ "action": "list" }));
+    assert_ne!(
+        trash_list["result"]["isError"].as_bool(),
+        Some(true),
+        "{trash_list}"
+    );
+    let entries = trash_list["result"]["structuredContent"]["entries"]
+        .as_array()
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["original_rel_path"].as_str() == Some("Inbox/Beta.md")),
+        "missing Inbox/Beta.md in trash list: {entries:?}"
+    );
+
+    let restored = client.call_tool(
+        "manage_trash",
+        json!({
+            "action": "restore",
+            "trash_path": "Inbox/Beta.md",
+            "restore_to": "Restored/BetaCopy.md"
+        }),
+    );
+    assert_ne!(
+        restored["result"]["isError"].as_bool(),
+        Some(true),
+        "{restored}"
+    );
+    assert_eq!(
+        restored["result"]["structuredContent"]["restored"]["rel_path"].as_str(),
+        Some("Restored/BetaCopy.md")
+    );
+    assert!(vault.root_path().join("Restored/BetaCopy.md").exists());
+    assert!(!vault.root_path().join(".trash/Inbox/Beta.md").exists());
+
+    let re_del = client.call_tool(
+        "delete_note",
+        json!({ "path": "Restored/BetaCopy.md", "cleanup_empty_parents": true }),
+    );
+    assert_ne!(re_del["result"]["isError"].as_bool(), Some(true));
+
     // 9. vault_overview(changes) Merkle diff from initial_hash reflects all changes
     let changes = client.call_tool(
         "vault_overview",
@@ -546,9 +596,12 @@ fn e2e_mcp_read_only_and_live_adversarial_attacks_are_blocked() {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 9);
         assert!(!names.contains(&"create_note"));
         assert!(!names.contains(&"delete_note"));
+        assert!(!names.contains(&"manage_workspace"));
+        assert!(!names.contains(&"manage_tasks"));
+        assert!(!names.contains(&"manage_reminders"));
 
         let call_create = ro_client.call_tool(
             "create_note",
@@ -640,4 +693,195 @@ fn e2e_mcp_read_only_and_live_adversarial_attacks_are_blocked() {
     );
 
     rw_client.shutdown();
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn e2e_mcp_folder_move_and_rich_excalidraw_authoring() {
+    let no_model_dir = TempDir::new().expect("temp dir");
+    let vault = TestVault::new()
+        .create_obsidian_config(
+            Some(r#"{"newFileLocation":"root","newLinkFormat":"shortest","useMarkdownLinks":false,"trashOption":"local"}"#),
+            None,
+        )
+        .write_file("Docs/Alpha.md", "# Alpha\nCore design linking [[Beta]].\n")
+        .write_file("Docs/Sub/Beta.md", "# Beta\nNested leaf.\n")
+        .write_file(
+            "Index.md",
+            "# Vault Index\nLinks [[Docs/Alpha]] and [[Docs/Sub/Beta|Beta Leaf]].\n",
+        )
+        .write_file(
+            "Maps/Overview.canvas",
+            r#"{"nodes":[{"id":"n1","type":"file","file":"Docs/Sub/Beta.md","x":0,"y":0,"width":220,"height":100}],"edges":[]}"#,
+        );
+
+    let mut client = McpStdioClient::spawn(&[
+        "--vault",
+        vault.root_path().to_str().unwrap(),
+        "--no-cache",
+        "--model-dir",
+        no_model_dir.path().to_str().unwrap(),
+    ]);
+    client.initialize();
+
+    // 1. Author rich nested Excalidraw diagram referencing Docs/Alpha + inspect visual
+    let ex_create = client.call_tool(
+        "edit_excalidraw",
+        json!({
+            "path": "Diagrams/Stack.excalidraw.md",
+            "action": "create",
+            "title": "Layered Stack",
+            "nodes": [
+                {
+                    "id": "outer",
+                    "kind": "rectangle",
+                    "label": "Transport Layer",
+                    "background_color": "#f1f5f9",
+                    "stroke_style": "solid",
+                    "fill_style": "solid",
+                    "vertical_align": "top",
+                    "font_size": 18.0
+                },
+                {
+                    "id": "inner",
+                    "kind": "rectangle",
+                    "label": "Alpha Service",
+                    "inside": "outer",
+                    "link": "[[Docs/Alpha]]",
+                    "color": "#2563eb",
+                    "background_color": "#dbeafe",
+                    "stroke_style": "dashed"
+                }
+            ],
+            "edges": []
+        }),
+    );
+    assert_ne!(
+        ex_create["result"]["isError"].as_bool(),
+        Some(true),
+        "{ex_create:?}"
+    );
+
+    let ex_patch = client.call_tool(
+        "edit_excalidraw",
+        json!({
+            "path": "Diagrams/Stack.excalidraw.md",
+            "action": "patch",
+            "ops": [
+                { "op": "move_element", "target": "inner", "x": 140.0, "y": 130.0 },
+                { "op": "resize_element", "target": "inner", "width": 240.0, "height": 90.0 },
+                { "op": "update_style", "target": "inner", "stroke_style": "dotted", "opacity": 85 }
+            ]
+        }),
+    );
+    assert_ne!(
+        ex_patch["result"]["isError"].as_bool(),
+        Some(true),
+        "{ex_patch:?}"
+    );
+
+    let vis = client.call_tool(
+        "inspect_visual",
+        json!({ "path": "Diagrams/Stack.excalidraw.md", "include_image": true }),
+    );
+    assert_ne!(vis["result"]["isError"].as_bool(), Some(true), "{vis:?}");
+    let content_blocks = vis["result"]["content"].as_array().unwrap();
+    assert!(content_blocks.iter().any(|b| b["type"] == "image"));
+
+    // 2. Wire Space/Project/Task/Reminder referencing Docs/ folder files
+    let sp = client.call_tool(
+        "manage_workspace",
+        json!({ "action": "create_space", "name": "Architecture" }),
+    );
+    assert_ne!(sp["result"]["isError"].as_bool(), Some(true));
+    let pr = client.call_tool(
+        "manage_workspace",
+        json!({
+            "action": "create_project",
+            "space": "architecture",
+            "name": "Core Specs",
+            "primary_notes": ["Docs/Alpha.md"]
+        }),
+    );
+    assert_ne!(pr["result"]["isError"].as_bool(), Some(true));
+    let t = client.call_tool(
+        "manage_tasks",
+        json!({
+            "action": "create_task",
+            "title": "Review Beta",
+            "space": "architecture",
+            "project": "core-specs",
+            "note_ref": "Docs/Sub/Beta.md"
+        }),
+    );
+    assert_ne!(t["result"]["isError"].as_bool(), Some(true));
+    let task_id = t["result"]["structuredContent"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Dry-run folder move Docs -> Knowledge/Core
+    let dry = client.call_tool(
+        "move_note",
+        json!({ "from_path": "Docs", "to_path": "Knowledge/Core", "dry_run": true }),
+    );
+    assert_ne!(dry["result"]["isError"].as_bool(), Some(true), "{dry:?}");
+    assert_eq!(
+        dry["result"]["structuredContent"]["is_folder"].as_bool(),
+        Some(true)
+    );
+    let dry_moved = dry["result"]["structuredContent"]["moved_files"]
+        .as_array()
+        .unwrap();
+    assert_eq!(dry_moved.len(), 2);
+    assert!(vault.root_path().join("Docs/Alpha.md").exists());
+
+    // 4. Execute live folder move Docs -> Knowledge/Core
+    let live = client.call_tool(
+        "move_note",
+        json!({ "from_path": "Docs", "to_path": "Knowledge/Core" }),
+    );
+    assert_ne!(live["result"]["isError"].as_bool(), Some(true), "{live:?}");
+    assert_eq!(
+        live["result"]["structuredContent"]["is_folder"].as_bool(),
+        Some(true)
+    );
+    assert!(!vault.root_path().join("Docs").exists());
+    assert!(vault.root_path().join("Knowledge/Core/Alpha.md").is_file());
+    assert!(
+        vault
+            .root_path()
+            .join("Knowledge/Core/Sub/Beta.md")
+            .is_file()
+    );
+
+    // Verify Markdown, Canvas, Excalidraw, and .obsp refs all updated cleanly
+    let idx_md = std::fs::read_to_string(vault.root_path().join("Index.md")).unwrap();
+    assert!(idx_md.contains("[[Alpha]]") || idx_md.contains("Knowledge/Core/Alpha"));
+    let canvas_raw =
+        std::fs::read_to_string(vault.root_path().join("Maps/Overview.canvas")).unwrap();
+    assert!(
+        canvas_raw.contains("Knowledge/Core/Sub/Beta.md"),
+        "{canvas_raw}"
+    );
+    let brief = client.call_tool(
+        "workspace_query",
+        json!({ "action": "project_brief", "project": "core-specs" }),
+    );
+    assert_eq!(
+        brief["result"]["structuredContent"]["brief"]["project"]["primary_notes"]
+            .as_array()
+            .unwrap(),
+        &[json!("Knowledge/Core/Alpha.md")]
+    );
+    let task_after = client.call_tool(
+        "tasks_and_reminders",
+        json!({ "action": "get_task", "task_id": task_id }),
+    );
+    assert_eq!(
+        task_after["result"]["structuredContent"]["task"]["note_ref"].as_str(),
+        Some("Knowledge/Core/Sub/Beta.md")
+    );
+
+    client.shutdown();
 }

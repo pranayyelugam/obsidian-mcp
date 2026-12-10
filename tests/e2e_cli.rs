@@ -183,6 +183,18 @@ fn e2e_cli_model_status_and_packaging_manifests_are_valid() {
             || stdout.contains("missing")
     );
 
+    let out_32m = run_cli(&[
+        "model",
+        "status",
+        "--model",
+        "potion-retrieval-32m",
+        "--model-dir",
+        tmp.path().to_str().unwrap(),
+    ]);
+    assert!(out_32m.status.success());
+    let stdout_32m = String::from_utf8_lossy(&out_32m.stdout);
+    assert!(stdout_32m.contains("minishlab/potion-retrieval-32M"));
+
     // Validate manifest.json (.mcpb) and server.json (MCP Registry)
     let manifest_raw = std::fs::read_to_string("manifest.json").unwrap();
     let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
@@ -192,7 +204,7 @@ fn e2e_cli_model_status_and_packaging_manifests_are_valid() {
     assert!(manifest["server"]["mcp_config"]["platform_overrides"]["darwin"].is_object());
     assert!(manifest["server"]["mcp_config"]["platform_overrides"]["linux"].is_object());
     assert!(manifest["server"]["mcp_config"]["platform_overrides"]["win32"].is_object());
-    assert_eq!(manifest["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(manifest["tools"].as_array().unwrap().len(), 20);
 
     let server_raw = std::fs::read_to_string("server.json").unwrap();
     let server: Value = serde_json::from_str(&server_raw).unwrap();
@@ -202,6 +214,6 @@ fn e2e_cli_model_status_and_packaging_manifests_are_valid() {
             .unwrap()
             .contains("server.schema.json")
     );
-    assert_eq!(server["version"].as_str(), Some("0.1.0"));
+    assert_eq!(server["version"].as_str(), Some("0.2.0"));
     assert!(!server["packages"].as_array().unwrap().is_empty());
 }

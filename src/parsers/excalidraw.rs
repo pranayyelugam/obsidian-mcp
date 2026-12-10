@@ -410,7 +410,7 @@ pub struct ExcalidrawSemanticGraph {
 }
 
 /// Declarative node specification for creating or patching Excalidraw diagrams.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ExcalidrawNodeSpec {
     pub id: Option<String>,
     pub kind: String,
@@ -418,6 +418,34 @@ pub struct ExcalidrawNodeSpec {
     pub frame: Option<String>,
     pub link: Option<String>,
     pub color: Option<String>,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub width: Option<f64>,
+    #[serde(default)]
+    pub height: Option<f64>,
+    #[serde(default)]
+    pub inside: Option<String>,
+    #[serde(default)]
+    pub below: Option<String>,
+    #[serde(default)]
+    pub right_of: Option<String>,
+    #[serde(default)]
+    pub background_color: Option<String>,
+    #[serde(default)]
+    pub stroke_style: Option<String>,
+    #[serde(default)]
+    pub fill_style: Option<String>,
+    #[serde(default)]
+    pub text_align: Option<String>,
+    #[serde(default)]
+    pub vertical_align: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<f64>,
+    #[serde(default)]
+    pub opacity: Option<u8>,
 }
 
 /// Declarative edge specification for creating or patching Excalidraw diagrams.
@@ -430,13 +458,42 @@ pub struct ExcalidrawEdgeSpec {
 }
 
 /// Patch operations applicable to an existing `.excalidraw.md` diagram.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ExcalidrawPatchOp {
-    AddFrame { name: String },
+    AddFrame {
+        name: String,
+    },
     AddNode(ExcalidrawNodeSpec),
-    UpdateLabel { target: String, new_label: String },
+    UpdateLabel {
+        target: String,
+        new_label: String,
+    },
     AddEdge(ExcalidrawEdgeSpec),
-    DeleteElement { target: String },
+    DeleteElement {
+        target: String,
+    },
+    MoveElement {
+        target: String,
+        x: f64,
+        y: f64,
+    },
+    ResizeElement {
+        target: String,
+        width: f64,
+        height: f64,
+    },
+    UpdateStyle {
+        target: String,
+        color: Option<String>,
+        background_color: Option<String>,
+        stroke_style: Option<String>,
+        fill_style: Option<String>,
+        text_align: Option<String>,
+        vertical_align: Option<String>,
+        font_size: Option<f64>,
+        opacity: Option<u8>,
+    },
 }
 
 fn now_ms() -> i64 {
@@ -1703,8 +1760,218 @@ fn estimate_text_size(text: &str, font_size: f64) -> (f64, f64) {
     (w, h)
 }
 
+const NEST_PAD_X: f64 = 32.0;
+const NEST_PAD_TOP: f64 = 48.0;
+const NEST_PAD_BOTTOM: f64 = 28.0;
+const SIBLING_GAP: f64 = 36.0;
+
+#[derive(Debug, Clone)]
+struct ValidatedStyle {
+    color: Option<String>,
+    background_color: Option<String>,
+    stroke_style: Option<String>,
+    fill_style: Option<String>,
+    text_align: Option<String>,
+    vertical_align: Option<String>,
+    font_size: Option<f64>,
+    opacity: Option<u8>,
+}
+
+fn validate_finite_opt(val: Option<f64>, name: &str, positive: bool) -> VaultResult<Option<f64>> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if !v.is_finite() || (positive && v <= 0.0) {
+        let msg = if positive {
+            format!("{name} must be finite and > 0")
+        } else {
+            format!("{name} must be finite")
+        };
+        return Err(VaultError::validation(msg));
+    }
+    Ok(Some(v))
+}
+
+fn validate_enum_opt(
+    val: Option<&str>,
+    name: &str,
+    allowed: &[&str],
+) -> VaultResult<Option<String>> {
+    let Some(raw) = val else {
+        return Ok(None);
+    };
+    let norm = raw.trim().to_ascii_lowercase();
+    if allowed.contains(&norm.as_str()) {
+        Ok(Some(norm))
+    } else {
+        Err(VaultError::validation(format!(
+            "invalid {name} '{raw}'; expected one of: {}",
+            allowed.join(", ")
+        )))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_style_fields(
+    color: Option<&str>,
+    background_color: Option<&str>,
+    stroke_style: Option<&str>,
+    fill_style: Option<&str>,
+    text_align: Option<&str>,
+    vertical_align: Option<&str>,
+    font_size: Option<f64>,
+    opacity: Option<u8>,
+    reject_empty_colors: bool,
+) -> VaultResult<ValidatedStyle> {
+    let normalize_color = |raw: Option<&str>, field: &str| -> VaultResult<Option<String>> {
+        let Some(s) = raw else {
+            return Ok(None);
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            if reject_empty_colors {
+                return Err(VaultError::validation(format!("{field} cannot be empty")));
+            }
+            return Ok(None);
+        }
+        Ok(Some(trimmed.to_string()))
+    };
+
+    if let Some(op) = opacity
+        && op > 100
+    {
+        return Err(VaultError::validation("opacity must be between 0 and 100"));
+    }
+
+    Ok(ValidatedStyle {
+        color: normalize_color(color, "color")?,
+        background_color: normalize_color(background_color, "background_color")?,
+        stroke_style: validate_enum_opt(
+            stroke_style,
+            "stroke_style",
+            &["solid", "dashed", "dotted"],
+        )?,
+        fill_style: validate_enum_opt(
+            fill_style,
+            "fill_style",
+            &["hachure", "cross-hatch", "solid"],
+        )?,
+        text_align: validate_enum_opt(text_align, "text_align", &["left", "center", "right"])?,
+        vertical_align: validate_enum_opt(vertical_align, "vertical_align", &["top", "middle"])?,
+        font_size: validate_finite_opt(font_size, "font_size", true)?,
+        opacity,
+    })
+}
+
+fn validate_node_spec(spec: &ExcalidrawNodeSpec) -> VaultResult<ValidatedStyle> {
+    validate_finite_opt(spec.x, "x", false)?;
+    validate_finite_opt(spec.y, "y", false)?;
+    validate_finite_opt(spec.width, "width", true)?;
+    validate_finite_opt(spec.height, "height", true)?;
+    for (field, val) in [
+        ("inside", spec.inside.as_deref()),
+        ("below", spec.below.as_deref()),
+        ("right_of", spec.right_of.as_deref()),
+    ] {
+        if let Some(s) = val
+            && s.trim().is_empty()
+        {
+            return Err(VaultError::validation(format!(
+                "{field} target cannot be empty"
+            )));
+        }
+    }
+    validate_style_fields(
+        spec.color.as_deref(),
+        spec.background_color.as_deref(),
+        spec.stroke_style.as_deref(),
+        spec.fill_style.as_deref(),
+        spec.text_align.as_deref(),
+        spec.vertical_align.as_deref(),
+        spec.font_size,
+        spec.opacity,
+        false,
+    )
+}
+
+fn position_bound_text_in_shape(
+    shape: Rect,
+    text_w: f64,
+    text_h: f64,
+    text_align: Option<&str>,
+    vertical_align: Option<&str>,
+) -> (f64, f64) {
+    let pad_x = 12.0_f64.min(shape.w * 0.25);
+    let pad_y = 10.0_f64.min(shape.h * 0.25);
+    let tx = match text_align
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("left") => shape.x + pad_x,
+        Some("right") => shape.x + shape.w - pad_x - text_w,
+        _ => shape.x + (shape.w - text_w) * 0.5,
+    };
+    let ty = match vertical_align
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("top") => shape.y + pad_y,
+        _ => shape.y + (shape.h - text_h) * 0.5,
+    };
+    (tx, ty)
+}
+
+fn touch_element(el: &mut ExcalidrawElement, now: i64) {
+    el.version += 1;
+    el.version_nonce = next_nonce();
+    el.updated = Some(now);
+}
+
+fn find_bound_text_indices(elements: &[ExcalidrawElement], target_idx: usize) -> Vec<usize> {
+    let target = &elements[target_idx];
+    let target_id = target.id.as_str();
+    let bound_text_ids: Vec<&str> = target
+        .bound_elements
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|b| b.element_type == "text")
+        .map(|b| b.id.as_str())
+        .collect();
+    elements
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, el)| {
+            if !el.is_deleted
+                && el.element_type == "text"
+                && (el.container_id.as_deref() == Some(target_id)
+                    || bound_text_ids.contains(&el.id.as_str()))
+            {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn calc_parent_top_pad(label: &str, font_size: f64) -> f64 {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        NEST_PAD_TOP
+    } else {
+        let (_, th) = estimate_text_size(trimmed, font_size);
+        NEST_PAD_TOP.max(th + 24.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn make_shape_and_text(
     spec: &ExcalidrawNodeSpec,
+    style: &ValidatedStyle,
+    default_vertical_align: &str,
     id: String,
     bounds: Rect,
     frame_id: Option<String>,
@@ -1718,13 +1985,17 @@ fn make_shape_and_text(
     } else {
         spec.kind.trim().to_string()
     };
-    let stroke_color = spec
-        .color
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("#1e1e1e")
-        .to_string();
+    let stroke_color = style.color.clone().unwrap_or_else(default_stroke_color);
+    let background_color = style
+        .background_color
+        .clone()
+        .unwrap_or_else(default_bg_color);
+    let stroke_style = style
+        .stroke_style
+        .clone()
+        .unwrap_or_else(default_stroke_style);
+    let fill_style = style.fill_style.clone().unwrap_or_else(default_fill_style);
+    let opacity = style.opacity.map(f64::from).unwrap_or_else(default_opacity);
 
     let roundness = match kind.as_str() {
         "rectangle" => Some(serde_json::json!({ "type": 3 })),
@@ -1740,16 +2011,27 @@ fn make_shape_and_text(
             id: tid.clone(),
             element_type: "text".to_string(),
         });
-        let font_size = 18.0;
+        let font_size = style.font_size.unwrap_or(18.0);
+        let text_align = style
+            .text_align
+            .clone()
+            .unwrap_or_else(|| "center".to_string());
+        let vertical_align = style
+            .vertical_align
+            .clone()
+            .unwrap_or_else(|| default_vertical_align.to_string());
         let (tw, th) = estimate_text_size(trimmed_label, font_size);
+        let (tx, ty) =
+            position_bound_text_in_shape(bounds, tw, th, Some(&text_align), Some(&vertical_align));
         Some(ExcalidrawElement {
             id: tid,
             element_type: "text".to_string(),
-            x: x + (w - tw) * 0.5,
-            y: y + (h - th) * 0.5,
+            x: tx,
+            y: ty,
             width: tw,
             height: th,
             stroke_color: stroke_color.clone(),
+            opacity,
             frame_id: frame_id.clone(),
             index: text_index,
             seed: next_nonce(),
@@ -1760,8 +2042,8 @@ fn make_shape_and_text(
             original_text: Some(trimmed_label.to_string()),
             font_size: Some(font_size),
             font_family: Some(1),
-            text_align: Some("center".to_string()),
-            vertical_align: Some("middle".to_string()),
+            text_align: Some(text_align),
+            vertical_align: Some(vertical_align),
             container_id: Some(id.clone()),
             line_height: Some(1.25),
             auto_resize: Some(true),
@@ -1779,6 +2061,10 @@ fn make_shape_and_text(
         width: w,
         height: h,
         stroke_color,
+        background_color,
+        fill_style,
+        stroke_style,
+        opacity,
         frame_id,
         index: Some(shape_index),
         roundness,
@@ -2190,9 +2476,308 @@ fn resolve_patch_target(
     }
 }
 
+fn resolve_layout_anchor(
+    target: &str,
+    field: &str,
+    self_idx: usize,
+    id_to_pos: &HashMap<String, usize>,
+    label_to_positions: &HashMap<String, Vec<usize>>,
+) -> VaultResult<usize> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::validation(format!(
+            "{field} anchor cannot be empty"
+        )));
+    }
+    let resolved = if let Some(&idx) = id_to_pos.get(trimmed) {
+        idx
+    } else if let Some(list) = label_to_positions.get(trimmed) {
+        match list.len() {
+            1 => list[0],
+            _ => {
+                return Err(VaultError::validation(format!(
+                    "{field} anchor '{target}' matches multiple nodes"
+                )));
+            }
+        }
+    } else {
+        return Err(VaultError::validation(format!(
+            "{field} anchor '{target}' not found"
+        )));
+    };
+    if resolved == self_idx {
+        return Err(VaultError::validation(format!(
+            "node cannot reference itself in {field}"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn compute_kahn_layers(n: usize, out_adj: &[Vec<usize>], in_deg: &[usize]) -> Vec<usize> {
+    let mut layer = vec![0usize; n];
+    let mut q: VecDeque<usize> = VecDeque::new();
+    let mut rem_in = in_deg.to_vec();
+    for (i, &deg) in rem_in.iter().enumerate() {
+        if deg == 0 {
+            q.push_back(i);
+        }
+    }
+    let mut visited_count = 0usize;
+    while let Some(u) = q.pop_front() {
+        visited_count += 1;
+        for &v in &out_adj[u] {
+            layer[v] = layer[v].max(layer[u] + 1);
+            rem_in[v] -= 1;
+            if rem_in[v] == 0 {
+                q.push_back(v);
+            }
+        }
+    }
+    if visited_count < n {
+        for i in 0..n {
+            if rem_in[i] > 0 {
+                for &v in &out_adj[i] {
+                    if rem_in[v] > 0 {
+                        layer[v] = layer[v].max(layer[i] + 1);
+                    }
+                }
+            }
+        }
+    }
+    layer
+}
+
+fn check_dag_acyclic(n: usize, edges: &[(usize, usize)], err_msg: &str) -> VaultResult<()> {
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg = vec![0usize; n];
+    for &(u, v) in edges {
+        if u == v {
+            return Err(VaultError::validation(err_msg));
+        }
+        adj[u].push(v);
+        in_deg[v] += 1;
+    }
+    let mut q: VecDeque<usize> = in_deg
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (d == 0).then_some(i))
+        .collect();
+    let mut seen = 0usize;
+    while let Some(u) = q.pop_front() {
+        seen += 1;
+        for &v in &adj[u] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                q.push_back(v);
+            }
+        }
+    }
+    if seen < n {
+        return Err(VaultError::validation(err_msg));
+    }
+    Ok(())
+}
+
+fn is_ancestor(parent_of: &[Option<usize>], ancestor: usize, mut node: usize) -> bool {
+    while let Some(p) = parent_of[node] {
+        if p == ancestor {
+            return true;
+        }
+        node = p;
+    }
+    false
+}
+
+fn collect_tree_orders(
+    children_of: &[Vec<usize>],
+    parent_of: &[Option<usize>],
+) -> (Vec<usize>, Vec<usize>) {
+    fn visit(u: usize, children_of: &[Vec<usize>], pre: &mut Vec<usize>, post: &mut Vec<usize>) {
+        pre.push(u);
+        for &c in &children_of[u] {
+            visit(c, children_of, pre, post);
+        }
+        post.push(u);
+    }
+    let mut pre = Vec::with_capacity(parent_of.len());
+    let mut post = Vec::with_capacity(parent_of.len());
+    for (i, p) in parent_of.iter().enumerate() {
+        if p.is_none() {
+            visit(i, children_of, &mut pre, &mut post);
+        }
+    }
+    (pre, post)
+}
+
+fn propagate_subtree_coords(
+    root: usize,
+    children_of: &[Vec<usize>],
+    local_offsets: &[Option<(f64, f64)>],
+    explicit_abs_xy: &[Option<(f64, f64)>],
+    coords: &mut [(f64, f64)],
+    placed: &mut [bool],
+) {
+    for &c in &children_of[root] {
+        if let Some((cx, cy)) = explicit_abs_xy[c] {
+            coords[c] = (cx, cy);
+            placed[c] = true;
+        } else if let Some((dx, dy)) = local_offsets[c] {
+            coords[c] = (coords[root].0 + dx, coords[root].1 + dy);
+            placed[c] = true;
+        }
+        if placed[c] {
+            propagate_subtree_coords(
+                c,
+                children_of,
+                local_offsets,
+                explicit_abs_xy,
+                coords,
+                placed,
+            );
+        }
+    }
+}
+
+fn layout_sibling_group(
+    local_kids: &[usize],
+    node_sizes: &[(f64, f64)],
+    below_of: &[Option<usize>],
+    right_of: &[Option<usize>],
+    resolved_edges: &[(usize, usize)],
+) -> HashMap<usize, (f64, f64)> {
+    let kid_set: HashSet<usize> = local_kids.iter().copied().collect();
+    let has_rel = local_kids.iter().any(|&k| {
+        below_of[k].is_some_and(|a| kid_set.contains(&a))
+            || right_of[k].is_some_and(|a| kid_set.contains(&a))
+    });
+
+    let mut pos: HashMap<usize, (f64, f64)> = HashMap::new();
+    if !has_rel {
+        // Check for internal edges among siblings
+        let mut kid_pos_map: HashMap<usize, usize> = HashMap::new();
+        for (idx, &k) in local_kids.iter().enumerate() {
+            kid_pos_map.insert(k, idx);
+        }
+        let mut out_adj = vec![Vec::new(); local_kids.len()];
+        let mut in_deg = vec![0usize; local_kids.len()];
+        let mut has_internal_edges = false;
+        for &(u, v) in resolved_edges {
+            if let (Some(&ui), Some(&vi)) = (kid_pos_map.get(&u), kid_pos_map.get(&v))
+                && ui != vi
+            {
+                out_adj[ui].push(vi);
+                in_deg[vi] += 1;
+                has_internal_edges = true;
+            }
+        }
+        let mut rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        if has_internal_edges {
+            let layers = compute_kahn_layers(local_kids.len(), &out_adj, &in_deg);
+            for (idx, &k) in local_kids.iter().enumerate() {
+                rows.entry(layers[idx]).or_default().push(k);
+            }
+        } else {
+            let cols = (local_kids.len() as f64).sqrt().ceil().max(1.0) as usize;
+            for (idx, &k) in local_kids.iter().enumerate() {
+                rows.entry(idx / cols).or_default().push(k);
+            }
+        }
+        let max_row_w = rows
+            .values()
+            .map(|r| {
+                r.iter().map(|&k| node_sizes[k].0).sum::<f64>()
+                    + (r.len().saturating_sub(1) as f64) * SIBLING_GAP
+            })
+            .fold(0.0_f64, f64::max);
+        let mut y = 0.0;
+        for r in rows.values() {
+            let row_w = r.iter().map(|&k| node_sizes[k].0).sum::<f64>()
+                + (r.len().saturating_sub(1) as f64) * SIBLING_GAP;
+            let mut x = (max_row_w - row_w) * 0.5;
+            let mut row_h = 0.0_f64;
+            for &k in r {
+                pos.insert(k, (x, y));
+                x += node_sizes[k].0 + SIBLING_GAP;
+                row_h = row_h.max(node_sizes[k].1);
+            }
+            y += row_h + SIBLING_GAP;
+        }
+        return pos;
+    }
+
+    // Topological order preserving input order on ties
+    let mut kid_to_local: HashMap<usize, usize> = HashMap::new();
+    for (idx, &k) in local_kids.iter().enumerate() {
+        kid_to_local.insert(k, idx);
+    }
+    let mut adj = vec![Vec::new(); local_kids.len()];
+    let mut in_deg = vec![0usize; local_kids.len()];
+    for (idx, &k) in local_kids.iter().enumerate() {
+        for anchor in [below_of[k], right_of[k]].into_iter().flatten() {
+            if let Some(&a_idx) = kid_to_local.get(&anchor) {
+                adj[a_idx].push(idx);
+                in_deg[idx] += 1;
+            }
+        }
+    }
+    let mut ready: BTreeMap<usize, ()> = BTreeMap::new();
+    for (idx, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            ready.insert(idx, ());
+        }
+    }
+    let mut placed_bottom = 0.0_f64;
+    let mut any_placed = false;
+    while let Some((&idx, _)) = ready.iter().next() {
+        ready.remove(&idx);
+        let k = local_kids[idx];
+        let b_anchor = below_of[k].filter(|a| kid_set.contains(a));
+        let r_anchor = right_of[k].filter(|a| kid_set.contains(a));
+        let (lx, ly) = match (b_anchor, r_anchor) {
+            (Some(ba), Some(ra)) => {
+                let (bx, by) = pos[&ba];
+                let (rx, _) = pos[&ra];
+                let (_, bh) = node_sizes[ba];
+                let (rw, _) = node_sizes[ra];
+                let _ = bx;
+                (rx + rw + SIBLING_GAP, by + bh + SIBLING_GAP)
+            }
+            (Some(ba), None) => {
+                let (bx, by) = pos[&ba];
+                let (_, bh) = node_sizes[ba];
+                (bx, by + bh + SIBLING_GAP)
+            }
+            (None, Some(ra)) => {
+                let (rx, ry) = pos[&ra];
+                let (rw, _) = node_sizes[ra];
+                (rx + rw + SIBLING_GAP, ry)
+            }
+            (None, None) => {
+                let y = if any_placed {
+                    placed_bottom + SIBLING_GAP
+                } else {
+                    0.0
+                };
+                (0.0, y)
+            }
+        };
+        pos.insert(k, (lx, ly));
+        placed_bottom = placed_bottom.max(ly + node_sizes[k].1);
+        any_placed = true;
+
+        for &next in &adj[idx] {
+            in_deg[next] -= 1;
+            if in_deg[next] == 0 {
+                ready.insert(next, ());
+            }
+        }
+    }
+    pos
+}
+
 /// Creates a complete `.excalidraw.md` document from declarative frames, nodes, and edges
-/// with automatic layered/grid layout, bidirectional bindings, fractional indexing, and
-/// synced Obsidian Markdown sections.
+/// with automatic layered/grid layout, nested containers, relative anchors, bidirectional
+/// bindings, fractional indexing, and synced Obsidian Markdown sections.
 pub fn create_excalidraw_md(
     title: &str,
     nodes: &[ExcalidrawNodeSpec],
@@ -2210,28 +2795,13 @@ pub fn create_excalidraw_md(
         );
     }
 
-    // Collect frame names (including any frame referenced on nodes that wasn't listed explicitly)
-    let mut frame_names: Vec<String> = Vec::new();
-    let mut frame_id_by_name: HashMap<String, String> = HashMap::new();
-    for fname in frames {
-        let trimmed = fname.trim();
-        if !trimmed.is_empty() && !frame_id_by_name.contains_key(trimmed) {
-            let fid = next_id("frm");
-            frame_id_by_name.insert(trimmed.to_string(), fid);
-            frame_names.push(trimmed.to_string());
-        }
-    }
-    for n in nodes {
-        if let Some(fname) = n.frame.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && !frame_id_by_name.contains_key(fname)
-        {
-            let fid = next_id("frm");
-            frame_id_by_name.insert(fname.to_string(), fid);
-            frame_names.push(fname.to_string());
-        }
+    // Validate all node specs upfront and collect styles
+    let mut node_styles: Vec<ValidatedStyle> = Vec::with_capacity(nodes.len());
+    for spec in nodes {
+        node_styles.push(validate_node_spec(spec)?);
     }
 
-    // Assign IDs and sizes for nodes
+    // Assign IDs and base sizes for nodes
     let mut node_ids: Vec<String> = Vec::with_capacity(nodes.len());
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut node_sizes: Vec<(f64, f64)> = Vec::with_capacity(nodes.len());
@@ -2262,11 +2832,134 @@ pub fn create_excalidraw_md(
                 .or_default()
                 .push(i);
         }
-        node_sizes.push(estimate_node_size(&spec.kind, &spec.label));
+        let (est_w, est_h) = estimate_node_size(&spec.kind, &spec.label);
+        node_sizes.push((spec.width.unwrap_or(est_w), spec.height.unwrap_or(est_h)));
         node_ids.push(nid);
     }
 
-    // Resolve edges to node indices so we can compute layered layout
+    // Resolve inside / below / right_of anchors
+    let mut parent_of: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut below_of: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut right_of: Vec<Option<usize>> = vec![None; nodes.len()];
+    for (i, spec) in nodes.iter().enumerate() {
+        if let Some(target) = spec.inside.as_deref() {
+            parent_of[i] = Some(resolve_layout_anchor(
+                target,
+                "inside",
+                i,
+                &id_to_pos,
+                &label_to_positions,
+            )?);
+        }
+        if let Some(target) = spec.below.as_deref() {
+            below_of[i] = Some(resolve_layout_anchor(
+                target,
+                "below",
+                i,
+                &id_to_pos,
+                &label_to_positions,
+            )?);
+        }
+        if let Some(target) = spec.right_of.as_deref() {
+            right_of[i] = Some(resolve_layout_anchor(
+                target,
+                "right_of",
+                i,
+                &id_to_pos,
+                &label_to_positions,
+            )?);
+        }
+    }
+
+    // Detect cycles in `inside`
+    let inside_edges: Vec<(usize, usize)> = parent_of
+        .iter()
+        .enumerate()
+        .filter_map(|(c, p)| p.map(|parent| (parent, c)))
+        .collect();
+    check_dag_acyclic(
+        nodes.len(),
+        &inside_edges,
+        "cycle detected in 'inside' nesting hierarchy",
+    )?;
+
+    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (c, p_opt) in parent_of.iter().enumerate() {
+        if let Some(p) = *p_opt {
+            children_of[p].push(c);
+        }
+    }
+
+    let mut root_of: Vec<usize> = (0..nodes.len()).collect();
+    for (i, r) in root_of.iter_mut().enumerate() {
+        let mut cur = i;
+        while let Some(p) = parent_of[cur] {
+            cur = p;
+        }
+        *r = cur;
+    }
+
+    // Reject ancestor/descendant relative anchors and cycles in relative layout
+    let mut direct_rel_edges: Vec<(usize, usize)> = Vec::new();
+    let mut lifted_root_edges: Vec<(usize, usize)> = Vec::new();
+    for i in 0..nodes.len() {
+        for anchor in [below_of[i], right_of[i]].into_iter().flatten() {
+            if is_ancestor(&parent_of, anchor, i) || is_ancestor(&parent_of, i, anchor) {
+                return Err(VaultError::validation(
+                    "relative layout anchor cannot reference an ancestor or descendant",
+                ));
+            }
+            direct_rel_edges.push((anchor, i));
+            if root_of[anchor] != root_of[i] {
+                lifted_root_edges.push((root_of[anchor], root_of[i]));
+            }
+        }
+    }
+    check_dag_acyclic(
+        nodes.len(),
+        &direct_rel_edges,
+        "cycle detected in 'below'/'right_of' layout anchors",
+    )?;
+    check_dag_acyclic(
+        nodes.len(),
+        &lifted_root_edges,
+        "cycle detected across nested/relative layout anchors",
+    )?;
+
+    let (pre_order, post_order) = collect_tree_orders(&children_of, &parent_of);
+
+    // Collect frame names (inheriting parent frame when child omits frame)
+    let mut effective_frame: Vec<Option<String>> = vec![None; nodes.len()];
+    for &i in &pre_order {
+        let explicit_f = nodes[i]
+            .frame
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        effective_frame[i] =
+            explicit_f.or_else(|| parent_of[i].and_then(|p| effective_frame[p].clone()));
+    }
+
+    let mut frame_names: Vec<String> = Vec::new();
+    let mut frame_id_by_name: HashMap<String, String> = HashMap::new();
+    for fname in frames {
+        let trimmed = fname.trim();
+        if !trimmed.is_empty() && !frame_id_by_name.contains_key(trimmed) {
+            let fid = next_id("frm");
+            frame_id_by_name.insert(trimmed.to_string(), fid);
+            frame_names.push(trimmed.to_string());
+        }
+    }
+    for fname in effective_frame.iter().flatten() {
+        if !frame_id_by_name.contains_key(fname) {
+            let fid = next_id("frm");
+            frame_id_by_name.insert(fname.clone(), fid);
+            frame_names.push(fname.clone());
+        }
+    }
+
+    // Resolve edges to node indices
     let resolve_ref = |target: &str| -> VaultResult<usize> {
         if let Some(&idx) = id_to_pos.get(target) {
             return Ok(idx);
@@ -2291,62 +2984,122 @@ pub fn create_excalidraw_md(
         let u = resolve_ref(&e.from)?;
         let v = resolve_ref(&e.to)?;
         resolved_edges.push((u, v));
-        if u != v {
-            out_adj[u].push(v);
-            in_deg[v] += 1;
+        let ru = root_of[u];
+        let rv = root_of[v];
+        if ru != rv {
+            out_adj[ru].push(rv);
+            in_deg[rv] += 1;
         }
     }
+    let layer = compute_kahn_layers(nodes.len(), &out_adj, &in_deg);
 
-    // Compute topological layer per node (Kahn's algorithm with cycle fallback)
-    let mut layer: Vec<usize> = vec![0; nodes.len()];
-    let mut q: VecDeque<usize> = VecDeque::new();
-    let mut rem_in = in_deg.clone();
-    for (i, &deg) in rem_in.iter().enumerate() {
-        if deg == 0 {
-            q.push_back(i);
+    // Bottom-up pass: compute nested container sizes & local child offsets
+    let mut local_offsets: Vec<Option<(f64, f64)>> = vec![None; nodes.len()];
+    let mut explicit_abs_xy: Vec<Option<(f64, f64)>> = nodes
+        .iter()
+        .map(|s| match (s.x, s.y) {
+            (Some(x), Some(y)) if s.below.is_none() && s.right_of.is_none() => Some((x, y)),
+            _ => None,
+        })
+        .collect();
+
+    for &u in &post_order {
+        if children_of[u].is_empty() {
+            continue;
         }
-    }
-    let mut visited_count = 0usize;
-    while let Some(u) = q.pop_front() {
-        visited_count += 1;
-        for &v in &out_adj[u] {
-            layer[v] = layer[v].max(layer[u] + 1);
-            rem_in[v] -= 1;
-            if rem_in[v] == 0 {
-                q.push_back(v);
+        let kids = &children_of[u];
+        let kid_set: HashSet<usize> = kids.iter().copied().collect();
+        let top_pad =
+            calc_parent_top_pad(&nodes[u].label, node_styles[u].font_size.unwrap_or(18.0));
+
+        let mut local_kids: Vec<usize> = Vec::new();
+        let mut explicit_kids: Vec<usize> = Vec::new();
+        for &c in kids {
+            if explicit_abs_xy[c].is_some() {
+                explicit_kids.push(c);
+            } else if below_of[c].is_some_and(|a| !kid_set.contains(&a))
+                || right_of[c].is_some_and(|a| !kid_set.contains(&a))
+            {
+                // Cross-container anchored child will be placed after external anchor
+            } else {
+                local_kids.push(c);
+            }
+        }
+
+        if !local_kids.is_empty() {
+            let local_pos = layout_sibling_group(
+                &local_kids,
+                &node_sizes,
+                &below_of,
+                &right_of,
+                &resolved_edges,
+            );
+            let mut min_lx = f64::MAX;
+            let mut min_ly = f64::MAX;
+            let mut max_lx = f64::MIN;
+            let mut max_ly = f64::MIN;
+            for &k in &local_kids {
+                let (lx, ly) = local_pos[&k];
+                let (kw, kh) = node_sizes[k];
+                min_lx = min_lx.min(lx);
+                min_ly = min_ly.min(ly);
+                max_lx = max_lx.max(lx + kw);
+                max_ly = max_ly.max(ly + kh);
+            }
+            let shift_x = if min_lx < 0.0 { -min_lx } else { 0.0 };
+            let shift_y = if min_ly < 0.0 { -min_ly } else { 0.0 };
+            for &k in &local_kids {
+                let (lx, ly) = local_pos[&k];
+                local_offsets[k] = Some((NEST_PAD_X + lx + shift_x, top_pad + ly + shift_y));
+            }
+            let content_w = (max_lx + shift_x).max(0.0);
+            let content_h = (max_ly + shift_y).max(0.0);
+            node_sizes[u].0 = node_sizes[u].0.max(content_w + NEST_PAD_X * 2.0);
+            node_sizes[u].1 = node_sizes[u].1.max(content_h + top_pad + NEST_PAD_BOTTOM);
+        }
+
+        if !explicit_kids.is_empty() {
+            let mut min_cx = f64::MAX;
+            let mut min_cy = f64::MAX;
+            let mut max_cx = f64::MIN;
+            let mut max_cy = f64::MIN;
+            for &c in &explicit_kids {
+                let (cx, cy) = explicit_abs_xy[c].unwrap();
+                let (cw, ch) = node_sizes[c];
+                min_cx = min_cx.min(cx);
+                min_cy = min_cy.min(cy);
+                max_cx = max_cx.max(cx + cw);
+                max_cy = max_cy.max(cy + ch);
+            }
+            if explicit_abs_xy[u].is_none()
+                && nodes[u].below.is_none()
+                && nodes[u].right_of.is_none()
+            {
+                let ux = nodes[u].x.unwrap_or(min_cx - NEST_PAD_X);
+                let uy = nodes[u].y.unwrap_or(min_cy - top_pad);
+                explicit_abs_xy[u] = Some((ux, uy));
+            }
+            if let Some((ux, uy)) = explicit_abs_xy[u] {
+                node_sizes[u].0 = node_sizes[u].0.max((max_cx + NEST_PAD_X) - ux);
+                node_sizes[u].1 = node_sizes[u].1.max((max_cy + NEST_PAD_BOTTOM) - uy);
             }
         }
     }
-    if visited_count < nodes.len() {
-        // Cycle fallback: place remaining nodes incrementally
-        for i in 0..nodes.len() {
-            if rem_in[i] > 0 {
-                for &v in &out_adj[i] {
-                    if rem_in[v] > 0 {
-                        layer[v] = layer[v].max(layer[i] + 1);
-                    }
-                }
-            }
-        }
-    }
 
-    // Position nodes grouped by frame (or unframed block)
+    // Position root nodes grouped by frame (or unframed block)
     let mut coords: Vec<(f64, f64)> = vec![(0.0, 0.0); nodes.len()];
+    let mut placed: Vec<bool> = vec![false; nodes.len()];
     let mut buckets: Vec<(Option<String>, Vec<usize>)> = Vec::new();
     for fname in &frame_names {
         let members: Vec<usize> = (0..nodes.len())
-            .filter(|&i| nodes[i].frame.as_deref().map(str::trim) == Some(fname.as_str()))
+            .filter(|&i| {
+                parent_of[i].is_none() && effective_frame[i].as_deref() == Some(fname.as_str())
+            })
             .collect();
         buckets.push((Some(fname.clone()), members));
     }
     let unframed: Vec<usize> = (0..nodes.len())
-        .filter(|&i| {
-            nodes[i]
-                .frame
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty)
-        })
+        .filter(|&i| parent_of[i].is_none() && effective_frame[i].is_none())
         .collect();
     if !unframed.is_empty() {
         buckets.push((None, unframed));
@@ -2358,6 +3111,34 @@ pub fn create_excalidraw_md(
     let h_gap = 100.0;
     let v_gap = 100.0;
 
+    let place_rel_node = |idx: usize,
+                          coords: &[(f64, f64)],
+                          node_sizes: &[(f64, f64)],
+                          fallback_x: f64|
+     -> (f64, f64) {
+        let b_a = below_of[idx];
+        let r_a = right_of[idx];
+        let x = if let Some(ra) = r_a {
+            coords[ra].0 + node_sizes[ra].0 + SIBLING_GAP
+        } else if let Some(ex) = nodes[idx].x {
+            ex
+        } else if let Some(ba) = b_a {
+            coords[ba].0
+        } else {
+            fallback_x
+        };
+        let y = if let Some(ba) = b_a {
+            coords[ba].1 + node_sizes[ba].1 + SIBLING_GAP
+        } else if let Some(ey) = nodes[idx].y {
+            ey
+        } else if let Some(ra) = r_a {
+            coords[ra].1
+        } else {
+            base_y
+        };
+        (x, y)
+    };
+
     for (bucket_frame, members) in buckets {
         if members.is_empty() {
             if let Some(fname) = bucket_frame {
@@ -2368,62 +3149,230 @@ pub fn create_excalidraw_md(
             continue;
         }
 
-        // Group bucket members by layer (if edges exist) or clean grid
-        let has_internal_layers = members.iter().any(|&i| layer[i] > 0) && !edges.is_empty();
-        let mut rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        if has_internal_layers {
-            for &m in &members {
-                rows.entry(layer[m]).or_default().push(m);
-            }
-        } else {
-            let cols = (members.len() as f64).sqrt().ceil().max(1.0) as usize;
-            for (pos, &m) in members.iter().enumerate() {
-                rows.entry(pos / cols).or_default().push(m);
-            }
-        }
+        let auto_members: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&i| {
+                explicit_abs_xy[i].is_none() && below_of[i].is_none() && right_of[i].is_none()
+            })
+            .collect();
+        let explicit_members: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&i| explicit_abs_xy[i].is_some())
+            .collect();
+        let mut rel_members: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&i| below_of[i].is_some() || right_of[i].is_some())
+            .collect();
 
-        let mut max_row_width = 0.0_f64;
-        for row_members in rows.values() {
-            let row_w: f64 = row_members.iter().map(|&m| node_sizes[m].0).sum::<f64>()
-                + (row_members.len().saturating_sub(1) as f64) * h_gap;
-            max_row_width = max_row_width.max(row_w);
-        }
-
-        let mut y = base_y + if bucket_frame.is_some() { 50.0 } else { 0.0 };
         let mut min_x = f64::MAX;
         let mut min_y = f64::MAX;
         let mut max_x = f64::MIN;
         let mut max_y = f64::MIN;
 
-        for row_members in rows.values() {
-            let row_w: f64 = row_members.iter().map(|&m| node_sizes[m].0).sum::<f64>()
-                + (row_members.len().saturating_sub(1) as f64) * h_gap;
-            let mut x = cursor_x + (max_row_width - row_w) * 0.5;
-            let mut row_h = 0.0_f64;
-            for &m in row_members {
-                let (w, h) = node_sizes[m];
-                coords[m] = (x, y);
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x + w);
-                max_y = max_y.max(y + h);
-                x += w + h_gap;
-                row_h = row_h.max(h);
+        if !auto_members.is_empty() {
+            let has_internal_layers =
+                auto_members.iter().any(|&i| layer[i] > 0) && !edges.is_empty();
+            let mut rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            if has_internal_layers {
+                for &m in &auto_members {
+                    rows.entry(layer[m]).or_default().push(m);
+                }
+            } else {
+                let cols = (auto_members.len() as f64).sqrt().ceil().max(1.0) as usize;
+                for (pos, &m) in auto_members.iter().enumerate() {
+                    rows.entry(pos / cols).or_default().push(m);
+                }
             }
-            y += row_h + v_gap;
+
+            let mut max_row_width = 0.0_f64;
+            for row_members in rows.values() {
+                let row_w: f64 = row_members.iter().map(|&m| node_sizes[m].0).sum::<f64>()
+                    + (row_members.len().saturating_sub(1) as f64) * h_gap;
+                max_row_width = max_row_width.max(row_w);
+            }
+
+            let mut y = base_y + if bucket_frame.is_some() { 50.0 } else { 0.0 };
+            for row_members in rows.values() {
+                let row_w: f64 = row_members.iter().map(|&m| node_sizes[m].0).sum::<f64>()
+                    + (row_members.len().saturating_sub(1) as f64) * h_gap;
+                let mut x = cursor_x + (max_row_width - row_w) * 0.5;
+                let mut row_h = 0.0_f64;
+                for &m in row_members {
+                    let (w, h) = node_sizes[m];
+                    let fx = nodes[m].x.unwrap_or(x);
+                    let fy = nodes[m].y.unwrap_or(y);
+                    coords[m] = (fx, fy);
+                    placed[m] = true;
+                    propagate_subtree_coords(
+                        m,
+                        &children_of,
+                        &local_offsets,
+                        &explicit_abs_xy,
+                        &mut coords,
+                        &mut placed,
+                    );
+                    min_x = min_x.min(fx);
+                    min_y = min_y.min(fy);
+                    max_x = max_x.max(fx + w);
+                    max_y = max_y.max(fy + h);
+                    x += w + h_gap;
+                    row_h = row_h.max(h);
+                }
+                y += row_h + v_gap;
+            }
         }
 
-        if let Some(fname) = bucket_frame {
+        for &m in &explicit_members {
+            let (fx, fy) = explicit_abs_xy[m].unwrap();
+            let (w, h) = node_sizes[m];
+            coords[m] = (fx, fy);
+            placed[m] = true;
+            propagate_subtree_coords(
+                m,
+                &children_of,
+                &local_offsets,
+                &explicit_abs_xy,
+                &mut coords,
+                &mut placed,
+            );
+            min_x = min_x.min(fx);
+            min_y = min_y.min(fy);
+            max_x = max_x.max(fx + w);
+            max_y = max_y.max(fy + h);
+        }
+
+        // Place relative root members in this bucket whose anchors are already placed
+        loop {
+            let mut progressed = false;
+            let mut remaining = Vec::new();
+            for &m in &rel_members {
+                let ready =
+                    below_of[m].is_none_or(|a| placed[a]) && right_of[m].is_none_or(|a| placed[a]);
+                if ready {
+                    let (fx, fy) = place_rel_node(m, &coords, &node_sizes, cursor_x);
+                    let (w, h) = node_sizes[m];
+                    coords[m] = (fx, fy);
+                    placed[m] = true;
+                    propagate_subtree_coords(
+                        m,
+                        &children_of,
+                        &local_offsets,
+                        &explicit_abs_xy,
+                        &mut coords,
+                        &mut placed,
+                    );
+                    min_x = min_x.min(fx);
+                    min_y = min_y.min(fy);
+                    max_x = max_x.max(fx + w);
+                    max_y = max_y.max(fy + h);
+                    progressed = true;
+                } else {
+                    remaining.push(m);
+                }
+            }
+            rel_members = remaining;
+            if !progressed {
+                break;
+            }
+        }
+
+        if min_x < f64::MAX {
+            if let Some(fname) = bucket_frame {
+                let pad = 40.0;
+                let fx = min_x - pad;
+                let fy = min_y - 52.0;
+                let fw = (max_x - min_x) + pad * 2.0;
+                let fh = (max_y - min_y) + 52.0 + pad;
+                frame_boxes.insert(fname, (fx, fy, fw, fh));
+                // Reserve 180px open corridor between adjacent frame borders (next frame shifts left by `pad`).
+                cursor_x = cursor_x.max(fx + fw + 180.0 + pad);
+            } else {
+                cursor_x = cursor_x.max(max_x + 180.0);
+            }
+        } else if let Some(fname) = bucket_frame {
             let pad = 40.0;
-            let fx = min_x - pad;
-            let fy = min_y - 52.0;
-            let fw = (max_x - min_x) + pad * 2.0;
-            let fh = (max_y - min_y) + 52.0 + pad;
-            frame_boxes.insert(fname, (fx, fy, fw, fh));
-            // Reserve 180px open corridor between adjacent frame borders (next frame shifts left by `pad`).
-            cursor_x = fx + fw + 180.0 + pad;
-        } else {
-            cursor_x += max_row_width + 180.0;
+            frame_boxes.insert(fname, (cursor_x - pad, base_y, 280.0, 200.0));
+            cursor_x += 280.0 + 180.0;
+        }
+    }
+
+    // Resolve any remaining cross-bucket relative roots or cross-container anchored children
+    loop {
+        let mut progressed = false;
+        for i in 0..nodes.len() {
+            if placed[i] {
+                continue;
+            }
+            let anchor_ready =
+                below_of[i].is_none_or(|a| placed[a]) && right_of[i].is_none_or(|a| placed[a]);
+            let parent_ready = parent_of[i].is_none_or(|p| placed[p]);
+            if anchor_ready && parent_ready {
+                let (fx, fy) = if below_of[i].is_some() || right_of[i].is_some() {
+                    place_rel_node(i, &coords, &node_sizes, cursor_x)
+                } else if let Some((cx, cy)) = explicit_abs_xy[i] {
+                    (cx, cy)
+                } else if let Some(p) = parent_of[i]
+                    && let Some((dx, dy)) = local_offsets[i]
+                {
+                    (coords[p].0 + dx, coords[p].1 + dy)
+                } else {
+                    (cursor_x, base_y)
+                };
+                coords[i] = (fx, fy);
+                placed[i] = true;
+                propagate_subtree_coords(
+                    i,
+                    &children_of,
+                    &local_offsets,
+                    &explicit_abs_xy,
+                    &mut coords,
+                    &mut placed,
+                );
+                // Expand ancestors if a cross-container relative child sits outside them
+                let (w, h) = node_sizes[i];
+                let mut cur = parent_of[i];
+                while let Some(p) = cur {
+                    let top_pad = calc_parent_top_pad(
+                        &nodes[p].label,
+                        node_styles[p].font_size.unwrap_or(18.0),
+                    );
+                    if fx < coords[p].0 + NEST_PAD_X {
+                        let shift = (coords[p].0 + NEST_PAD_X) - fx;
+                        coords[p].0 -= shift;
+                        node_sizes[p].0 += shift;
+                    }
+                    if fy < coords[p].1 + top_pad {
+                        let shift = (coords[p].1 + top_pad) - fy;
+                        coords[p].1 -= shift;
+                        node_sizes[p].1 += shift;
+                    }
+                    node_sizes[p].0 = node_sizes[p].0.max((fx + w + NEST_PAD_X) - coords[p].0);
+                    node_sizes[p].1 = node_sizes[p]
+                        .1
+                        .max((fy + h + NEST_PAD_BOTTOM) - coords[p].1);
+                    cur = parent_of[p];
+                }
+                if let Some(fname) = effective_frame[i].as_deref()
+                    && let Some(fb) = frame_boxes.get_mut(fname)
+                {
+                    let pad = 40.0;
+                    let r_x = coords[root_of[i]].0;
+                    let r_y = coords[root_of[i]].1;
+                    let (rw, rh) = node_sizes[root_of[i]];
+                    let min_x = fb.0.min(r_x - pad);
+                    let min_y = fb.1.min(r_y - 52.0);
+                    let max_x = (fb.0 + fb.2).max(r_x + rw + pad);
+                    let max_y = (fb.1 + fb.3).max(r_y + rh + pad);
+                    *fb = (min_x, min_y, max_x - min_x, max_y - min_y);
+                }
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
         }
     }
 
@@ -2458,15 +3407,14 @@ pub fn create_excalidraw_md(
         });
     }
 
-    // Create shape + bound text elements
-    let mut shape_element_indices: Vec<usize> = Vec::with_capacity(nodes.len());
-    for (i, spec) in nodes.iter().enumerate() {
+    // Create shape + bound text elements in top-down pre-order (parents BEFORE children for Z-order)
+    let mut shape_element_indices: Vec<usize> = vec![0; nodes.len()];
+    for &i in &pre_order {
+        let spec = &nodes[i];
         let (x, y) = coords[i];
         let (w, h) = node_sizes[i];
-        let fid = spec
-            .frame
+        let fid = effective_frame[i]
             .as_deref()
-            .map(str::trim)
             .and_then(|f| frame_id_by_name.get(f))
             .cloned();
         let shape_idx = next_seq_idx();
@@ -2475,8 +3423,15 @@ pub fn create_excalidraw_md(
         } else {
             Some(next_seq_idx())
         };
+        let default_va = if children_of[i].is_empty() {
+            "middle"
+        } else {
+            "top"
+        };
         let (shape, maybe_text) = make_shape_and_text(
             spec,
+            &node_styles[i],
+            default_va,
             node_ids[i].clone(),
             Rect { x, y, w, h },
             fid,
@@ -2486,7 +3441,7 @@ pub fn create_excalidraw_md(
         );
         let vec_idx = scene.elements.len();
         scene.elements.push(shape);
-        shape_element_indices.push(vec_idx);
+        shape_element_indices[i] = vec_idx;
         if let Some(t) = maybe_text {
             scene.elements.push(t);
         }
@@ -2564,6 +3519,84 @@ pub fn create_excalidraw_md(
         &scene,
         compress,
     )
+}
+
+fn resolve_scene_shape_anchor(
+    target: &str,
+    field: &str,
+    new_node_id: &str,
+    id_to_idx: &HashMap<String, usize>,
+    elements: &[ExcalidrawElement],
+    bound_labels: &HashMap<String, String>,
+) -> VaultResult<usize> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::validation(format!(
+            "{field} anchor cannot be empty"
+        )));
+    }
+    if trimmed == new_node_id {
+        return Err(VaultError::validation(format!(
+            "node cannot reference itself in {field}"
+        )));
+    }
+    if let Some(&idx) = id_to_idx.get(trimmed) {
+        if !elements[idx].is_deleted && is_shape_node_type(&elements[idx].element_type) {
+            return Ok(idx);
+        }
+        return Err(VaultError::validation(format!(
+            "{field} anchor '{target}' is deleted or not a shape"
+        )));
+    }
+    let mut matches: Vec<usize> = Vec::new();
+    for (idx, el) in elements.iter().enumerate() {
+        if el.is_deleted || !is_shape_node_type(&el.element_type) {
+            continue;
+        }
+        if bound_labels.get(&el.id).is_some_and(|l| l == trimmed)
+            || el.name.as_deref().map(str::trim) == Some(trimmed)
+        {
+            matches.push(idx);
+        }
+    }
+    match matches.len() {
+        0 => Err(VaultError::validation(format!(
+            "{field} anchor '{target}' not found in Excalidraw scene"
+        ))),
+        1 => Ok(matches[0]),
+        _ => Err(VaultError::validation(format!(
+            "{field} anchor '{target}' matches multiple Excalidraw shapes"
+        ))),
+    }
+}
+
+fn expand_frame_to_enclose(
+    elements: &mut [ExcalidrawElement],
+    frame_id: &str,
+    rect: Rect,
+    now: i64,
+) {
+    if let Some(frame_el) = elements.iter_mut().find(|e| {
+        !e.is_deleted
+            && e.id == frame_id
+            && (e.element_type == "frame" || e.element_type == "magicframe")
+    }) {
+        let pad = 40.0;
+        let req_w = (rect.x + rect.w + pad) - frame_el.x;
+        let req_h = (rect.y + rect.h + pad) - frame_el.y;
+        let mut changed = false;
+        if req_w > frame_el.width {
+            frame_el.width = req_w;
+            changed = true;
+        }
+        if req_h > frame_el.height {
+            frame_el.height = req_h;
+            changed = true;
+        }
+        if changed {
+            touch_element(frame_el, now);
+        }
+    }
 }
 
 /// Patches an existing `.excalidraw.md` document with declarative operations,
@@ -2691,6 +3724,7 @@ pub fn patch_excalidraw_md(
                 });
             }
             ExcalidrawPatchOp::AddNode(spec) => {
+                let style = validate_node_spec(spec)?;
                 let nid = if let Some(custom) = &spec.id {
                     let trimmed = custom.trim();
                     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
@@ -2711,47 +3745,228 @@ pub fn patch_excalidraw_md(
                     next_id("node")
                 };
 
-                let (w, h) = estimate_node_size(&spec.kind, &spec.label);
-                let mut frame_id: Option<String> = None;
-                let (pos_x, pos_y) = if let Some(fname) = spec
+                let (est_w, est_h) = estimate_node_size(&spec.kind, &spec.label);
+                let w = spec.width.unwrap_or(est_w);
+                let h = spec.height.unwrap_or(est_h);
+
+                let inside_idx = match spec.inside.as_deref() {
+                    Some(t) => Some(resolve_scene_shape_anchor(
+                        t,
+                        "inside",
+                        &nid,
+                        &id_to_idx,
+                        &parsed.scene.elements,
+                        &bound_labels,
+                    )?),
+                    None => None,
+                };
+                let below_idx = match spec.below.as_deref() {
+                    Some(t) => Some(resolve_scene_shape_anchor(
+                        t,
+                        "below",
+                        &nid,
+                        &id_to_idx,
+                        &parsed.scene.elements,
+                        &bound_labels,
+                    )?),
+                    None => None,
+                };
+                let right_of_idx = match spec.right_of.as_deref() {
+                    Some(t) => Some(resolve_scene_shape_anchor(
+                        t,
+                        "right_of",
+                        &nid,
+                        &id_to_idx,
+                        &parsed.scene.elements,
+                        &bound_labels,
+                    )?),
+                    None => None,
+                };
+
+                if let Some(p_idx) = inside_idx
+                    && (below_idx == Some(p_idx) || right_of_idx == Some(p_idx))
+                {
+                    return Err(VaultError::validation(
+                        "relative layout anchor cannot reference the node's 'inside' parent",
+                    ));
+                }
+
+                let resolve_explicit_frame = |elements: &[ExcalidrawElement],
+                                              fname: &str|
+                 -> VaultResult<usize> {
+                    elements
+                        .iter()
+                        .position(|e| {
+                            !e.is_deleted
+                                && (e.element_type == "frame" || e.element_type == "magicframe")
+                                && (e.name.as_deref() == Some(fname) || e.id == fname)
+                        })
+                        .ok_or_else(|| VaultError::not_found(format!("frame '{fname}' not found")))
+                };
+
+                let explicit_frame_name = spec
                     .frame
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if let Some(frame_idx) = parsed.scene.elements.iter().position(|e| {
-                        !e.is_deleted
-                            && (e.element_type == "frame" || e.element_type == "magicframe")
-                            && (e.name.as_deref() == Some(fname) || e.id == fname)
-                    }) {
-                        let fid = parsed.scene.elements[frame_idx].id.clone();
-                        let members_bottom = parsed
-                            .scene
-                            .elements
-                            .iter()
-                            .filter(|e| !e.is_deleted && e.frame_id.as_deref() == Some(&fid))
-                            .map(|e| e.y + e.height.abs())
-                            .fold(parsed.scene.elements[frame_idx].y + 40.0, f64::max);
-                        let px = parsed.scene.elements[frame_idx].x + 40.0;
-                        let py = members_bottom + 40.0;
-                        // Expand frame if needed to enclose new node
-                        let req_w = (px + w + 40.0) - parsed.scene.elements[frame_idx].x;
-                        let req_h = (py + h + 40.0) - parsed.scene.elements[frame_idx].y;
-                        let frame_el = &mut parsed.scene.elements[frame_idx];
-                        if req_w > frame_el.width {
-                            frame_el.width = req_w;
-                        }
-                        if req_h > frame_el.height {
-                            frame_el.height = req_h;
-                        }
-                        frame_el.version += 1;
-                        frame_el.version_nonce = next_nonce();
-                        frame_el.updated = Some(now);
-                        frame_id = Some(fid);
-                        (px, py)
+                    .filter(|s| !s.is_empty());
+
+                let mut frame_id: Option<String> = None;
+                let (pos_x, pos_y) = if let Some(p_idx) = inside_idx {
+                    let parent = parsed.scene.elements[p_idx].clone();
+                    let parent_rect = Rect::from_element(&parent);
+                    let parent_fs = find_bound_text_indices(&parsed.scene.elements, p_idx)
+                        .first()
+                        .and_then(|&ti| parsed.scene.elements[ti].font_size)
+                        .unwrap_or(18.0);
+                    let parent_label = bound_labels
+                        .get(&parent.id)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let top_pad = calc_parent_top_pad(parent_label, parent_fs);
+
+                    let child_bottom = parsed
+                        .scene
+                        .elements
+                        .iter()
+                        .enumerate()
+                        .filter(|&(idx, e)| {
+                            idx != p_idx
+                                && !e.is_deleted
+                                && is_shape_node_type(&e.element_type)
+                                && parent_rect
+                                    .contains_point(e.x + e.width * 0.5, e.y + e.height * 0.5)
+                        })
+                        .map(|(_, e)| e.y + e.height.abs())
+                        .reduce(f64::max);
+
+                    let default_x = parent.x + NEST_PAD_X;
+                    let default_y = match child_bottom {
+                        Some(bottom) => bottom + SIBLING_GAP,
+                        None => parent.y + top_pad,
+                    };
+                    let px = if let Some(ra) = right_of_idx {
+                        let a = &parsed.scene.elements[ra];
+                        a.x + a.width + SIBLING_GAP
+                    } else if let Some(ex) = spec.x {
+                        ex
+                    } else if let Some(ba) = below_idx {
+                        parsed.scene.elements[ba].x
                     } else {
-                        return Err(VaultError::not_found(format!("frame '{fname}' not found")));
+                        default_x
+                    };
+                    let py = if let Some(ba) = below_idx {
+                        let a = &parsed.scene.elements[ba];
+                        a.y + a.height + SIBLING_GAP
+                    } else if let Some(ey) = spec.y {
+                        ey
+                    } else if let Some(ra) = right_of_idx {
+                        parsed.scene.elements[ra].y
+                    } else {
+                        default_y
+                    };
+
+                    // Expand parent to enclose new child + padding, and keep parent label top-aligned
+                    let req_w = (px + w + NEST_PAD_X) - parent.x;
+                    let req_h = (py + h + NEST_PAD_BOTTOM) - parent.y;
+                    {
+                        let p_mut = &mut parsed.scene.elements[p_idx];
+                        p_mut.width = p_mut.width.max(req_w);
+                        p_mut.height = p_mut.height.max(req_h);
+                        touch_element(p_mut, now);
                     }
+                    let new_parent_rect = Rect::from_element(&parsed.scene.elements[p_idx]);
+                    for tidx in find_bound_text_indices(&parsed.scene.elements, p_idx) {
+                        let t = &mut parsed.scene.elements[tidx];
+                        if t.vertical_align.as_deref() != Some("top") {
+                            t.vertical_align = Some("top".to_string());
+                        }
+                        let (tx, ty) = position_bound_text_in_shape(
+                            new_parent_rect,
+                            t.width,
+                            t.height,
+                            t.text_align.as_deref(),
+                            t.vertical_align.as_deref(),
+                        );
+                        t.x = tx;
+                        t.y = ty;
+                        touch_element(t, now);
+                    }
+
+                    frame_id = if let Some(fname) = explicit_frame_name {
+                        let fidx = resolve_explicit_frame(&parsed.scene.elements, fname)?;
+                        let fid = parsed.scene.elements[fidx].id.clone();
+                        expand_frame_to_enclose(
+                            &mut parsed.scene.elements,
+                            &fid,
+                            new_parent_rect,
+                            now,
+                        );
+                        Some(fid)
+                    } else {
+                        if let Some(pfid) = parent.frame_id.as_deref() {
+                            expand_frame_to_enclose(
+                                &mut parsed.scene.elements,
+                                pfid,
+                                new_parent_rect,
+                                now,
+                            );
+                        }
+                        parent.frame_id.clone()
+                    };
+                    (px, py)
+                } else if below_idx.is_some() || right_of_idx.is_some() {
+                    let px = if let Some(ra) = right_of_idx {
+                        let a = &parsed.scene.elements[ra];
+                        a.x + a.width + SIBLING_GAP
+                    } else if let Some(ex) = spec.x {
+                        ex
+                    } else if let Some(ba) = below_idx {
+                        parsed.scene.elements[ba].x
+                    } else {
+                        100.0
+                    };
+                    let py = if let Some(ba) = below_idx {
+                        let a = &parsed.scene.elements[ba];
+                        a.y + a.height + SIBLING_GAP
+                    } else if let Some(ey) = spec.y {
+                        ey
+                    } else if let Some(ra) = right_of_idx {
+                        parsed.scene.elements[ra].y
+                    } else {
+                        100.0
+                    };
+                    if let Some(fname) = explicit_frame_name {
+                        let fidx = resolve_explicit_frame(&parsed.scene.elements, fname)?;
+                        let fid = parsed.scene.elements[fidx].id.clone();
+                        expand_frame_to_enclose(
+                            &mut parsed.scene.elements,
+                            &fid,
+                            Rect { x: px, y: py, w, h },
+                            now,
+                        );
+                        frame_id = Some(fid);
+                    }
+                    (px, py)
+                } else if let Some(fname) = explicit_frame_name {
+                    let frame_idx = resolve_explicit_frame(&parsed.scene.elements, fname)?;
+                    let fid = parsed.scene.elements[frame_idx].id.clone();
+                    let members_bottom = parsed
+                        .scene
+                        .elements
+                        .iter()
+                        .filter(|e| !e.is_deleted && e.frame_id.as_deref() == Some(&fid))
+                        .map(|e| e.y + e.height.abs())
+                        .fold(parsed.scene.elements[frame_idx].y + 40.0, f64::max);
+                    let px = spec.x.unwrap_or(parsed.scene.elements[frame_idx].x + 40.0);
+                    let py = spec.y.unwrap_or(members_bottom + 40.0);
+                    expand_frame_to_enclose(
+                        &mut parsed.scene.elements,
+                        &fid,
+                        Rect { x: px, y: py, w, h },
+                        now,
+                    );
+                    frame_id = Some(fid);
+                    (px, py)
                 } else {
                     let max_bottom = parsed
                         .scene
@@ -2760,7 +3975,7 @@ pub fn patch_excalidraw_md(
                         .filter(|e| !e.is_deleted)
                         .map(|e| e.y + e.height.abs())
                         .fold(40.0_f64, f64::max);
-                    (100.0, max_bottom + 60.0)
+                    (spec.x.unwrap_or(100.0), spec.y.unwrap_or(max_bottom + 60.0))
                 };
 
                 let shape_idx = alloc_index();
@@ -2771,6 +3986,8 @@ pub fn patch_excalidraw_md(
                 };
                 let (shape, maybe_text) = make_shape_and_text(
                     spec,
+                    &style,
+                    "middle",
                     nid,
                     Rect {
                         x: pos_x,
@@ -2804,9 +4021,7 @@ pub fn patch_excalidraw_md(
                 if el_type == "frame" || el_type == "magicframe" {
                     let f = &mut parsed.scene.elements[target_idx];
                     f.name = Some(new_label.clone());
-                    f.version += 1;
-                    f.version_nonce = next_nonce();
-                    f.updated = Some(now);
+                    touch_element(f, now);
                 } else if el_type == "text" {
                     let t = &mut parsed.scene.elements[target_idx];
                     t.text = Some(new_label.clone());
@@ -2814,36 +4029,11 @@ pub fn patch_excalidraw_md(
                     let (tw, th) = estimate_text_size(new_label, t.font_size.unwrap_or(18.0));
                     t.width = tw;
                     t.height = th;
-                    t.version += 1;
-                    t.version_nonce = next_nonce();
-                    t.updated = Some(now);
+                    touch_element(t, now);
                 } else {
-                    // Shape or arrow: find existing bound text element (via containerId or boundElements) or create one
-                    let bound_text_ids: Vec<String> = parsed.scene.elements[target_idx]
-                        .bound_elements
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .filter(|b| b.element_type == "text")
-                        .map(|b| b.id.clone())
-                        .collect();
-                    let existing_text_idx = parsed.scene.elements.iter().position(|e| {
-                        !e.is_deleted
-                            && e.element_type == "text"
-                            && (e.container_id.as_deref() == Some(el_id.as_str())
-                                || bound_text_ids.iter().any(|bid| bid == &e.id))
-                    });
-                    if let Some(tidx) = existing_text_idx {
+                    let bound_indices = find_bound_text_indices(&parsed.scene.elements, target_idx);
+                    if let Some(&tidx) = bound_indices.first() {
                         let parent = parsed.scene.elements[target_idx].clone();
-                        let (anchor_cx, anchor_cy) =
-                            if parent.element_type == "arrow" || parent.element_type == "line" {
-                                arrow_midpoint(&parent)
-                            } else {
-                                (
-                                    parent.x + parent.width * 0.5,
-                                    parent.y + parent.height * 0.5,
-                                )
-                            };
                         let t = &mut parsed.scene.elements[tidx];
                         let fs = t.font_size.unwrap_or(18.0);
                         let (tw, th) = estimate_text_size(new_label, fs);
@@ -2851,16 +4041,24 @@ pub fn patch_excalidraw_md(
                         t.original_text = Some(new_label.clone());
                         t.width = tw;
                         t.height = th;
-                        t.x = anchor_cx - tw * 0.5;
-                        t.y = anchor_cy - th * 0.5;
-                        t.version += 1;
-                        t.version_nonce = next_nonce();
-                        t.updated = Some(now);
+                        let (tx, ty) =
+                            if parent.element_type == "arrow" || parent.element_type == "line" {
+                                let (mx, my) = arrow_midpoint(&parent);
+                                (mx - tw * 0.5, my - th * 0.5)
+                            } else {
+                                position_bound_text_in_shape(
+                                    Rect::from_element(&parent),
+                                    tw,
+                                    th,
+                                    t.text_align.as_deref(),
+                                    t.vertical_align.as_deref(),
+                                )
+                            };
+                        t.x = tx;
+                        t.y = ty;
+                        touch_element(t, now);
 
-                        let p = &mut parsed.scene.elements[target_idx];
-                        p.version += 1;
-                        p.version_nonce = next_nonce();
-                        p.updated = Some(now);
+                        touch_element(&mut parsed.scene.elements[target_idx], now);
                     } else {
                         let tid = next_id("txt");
                         let text_idx = alloc_index();
@@ -2871,12 +4069,11 @@ pub fn patch_excalidraw_md(
                                 id: tid.clone(),
                                 element_type: "text".to_string(),
                             });
-                        p.version += 1;
-                        p.version_nonce = next_nonce();
-                        p.updated = Some(now);
+                        touch_element(p, now);
                         let (px, py, pw, ph) = (p.x, p.y, p.width, p.height);
                         let pfid = p.frame_id.clone();
                         let pcolor = p.stroke_color.clone();
+                        let popacity = p.opacity;
                         let fs = 18.0;
                         let (tw, th) = estimate_text_size(new_label, fs);
                         parsed.scene.elements.push(ExcalidrawElement {
@@ -2887,6 +4084,7 @@ pub fn patch_excalidraw_md(
                             width: tw,
                             height: th,
                             stroke_color: pcolor,
+                            opacity: popacity,
                             frame_id: pfid,
                             index: Some(text_idx),
                             seed: next_nonce(),
@@ -2904,6 +4102,191 @@ pub fn patch_excalidraw_md(
                             auto_resize: Some(true),
                             ..Default::default()
                         });
+                    }
+                }
+            }
+            ExcalidrawPatchOp::MoveElement { target, x, y } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(VaultError::validation(
+                        "MoveElement coordinates x and y must be finite",
+                    ));
+                }
+                let target_idx = resolve_patch_target(
+                    target,
+                    &id_to_idx,
+                    &parsed.scene.elements,
+                    &bound_labels,
+                    &active_bound_text_ids,
+                )?;
+                let bound_indices = find_bound_text_indices(&parsed.scene.elements, target_idx);
+                let el = &mut parsed.scene.elements[target_idx];
+                let dx = *x - el.x;
+                let dy = *y - el.y;
+                el.x = *x;
+                el.y = *y;
+                touch_element(el, now);
+
+                for tidx in bound_indices {
+                    let t = &mut parsed.scene.elements[tidx];
+                    t.x += dx;
+                    t.y += dy;
+                    touch_element(t, now);
+                }
+            }
+            ExcalidrawPatchOp::ResizeElement {
+                target,
+                width,
+                height,
+            } => {
+                if !width.is_finite() || *width <= 0.0 || !height.is_finite() || *height <= 0.0 {
+                    return Err(VaultError::validation(
+                        "ResizeElement width and height must be finite and > 0",
+                    ));
+                }
+                let target_idx = resolve_patch_target(
+                    target,
+                    &id_to_idx,
+                    &parsed.scene.elements,
+                    &bound_labels,
+                    &active_bound_text_ids,
+                )?;
+                let bound_indices = find_bound_text_indices(&parsed.scene.elements, target_idx);
+                let shape_rect = {
+                    let el = &mut parsed.scene.elements[target_idx];
+                    el.width = *width;
+                    el.height = *height;
+                    touch_element(el, now);
+                    Rect {
+                        x: el.x,
+                        y: el.y,
+                        w: *width,
+                        h: *height,
+                    }
+                };
+                for tidx in bound_indices {
+                    let t = &mut parsed.scene.elements[tidx];
+                    let (tx, ty) = position_bound_text_in_shape(
+                        shape_rect,
+                        t.width,
+                        t.height,
+                        t.text_align.as_deref(),
+                        t.vertical_align.as_deref(),
+                    );
+                    t.x = tx;
+                    t.y = ty;
+                    touch_element(t, now);
+                }
+            }
+            ExcalidrawPatchOp::UpdateStyle {
+                target,
+                color,
+                background_color,
+                stroke_style,
+                fill_style,
+                text_align,
+                vertical_align,
+                font_size,
+                opacity,
+            } => {
+                let style = validate_style_fields(
+                    color.as_deref(),
+                    background_color.as_deref(),
+                    stroke_style.as_deref(),
+                    fill_style.as_deref(),
+                    text_align.as_deref(),
+                    vertical_align.as_deref(),
+                    *font_size,
+                    *opacity,
+                    true,
+                )?;
+                let target_idx = resolve_patch_target(
+                    target,
+                    &id_to_idx,
+                    &parsed.scene.elements,
+                    &bound_labels,
+                    &active_bound_text_ids,
+                )?;
+                let bound_indices = find_bound_text_indices(&parsed.scene.elements, target_idx);
+                let is_text = parsed.scene.elements[target_idx].element_type == "text";
+                {
+                    let el = &mut parsed.scene.elements[target_idx];
+                    if let Some(c) = &style.color {
+                        el.stroke_color = c.clone();
+                    }
+                    if let Some(bg) = &style.background_color {
+                        el.background_color = bg.clone();
+                    }
+                    if let Some(ss) = &style.stroke_style {
+                        el.stroke_style = ss.clone();
+                    }
+                    if let Some(fs) = &style.fill_style {
+                        el.fill_style = fs.clone();
+                    }
+                    if let Some(op) = style.opacity {
+                        el.opacity = f64::from(op);
+                    }
+                    if is_text {
+                        if let Some(ta) = &style.text_align {
+                            el.text_align = Some(ta.clone());
+                        }
+                        if let Some(va) = &style.vertical_align {
+                            el.vertical_align = Some(va.clone());
+                        }
+                        if let Some(sz) = style.font_size {
+                            el.font_size = Some(sz);
+                            let (tw, th) = estimate_text_size(el.text.as_deref().unwrap_or(""), sz);
+                            el.width = tw;
+                            el.height = th;
+                        }
+                    }
+                    touch_element(el, now);
+                }
+
+                if !is_text && !bound_indices.is_empty() {
+                    let parent = parsed.scene.elements[target_idx].clone();
+                    let parent_rect = Rect::from_element(&parent);
+                    let needs_reposition = style.text_align.is_some()
+                        || style.vertical_align.is_some()
+                        || style.font_size.is_some();
+                    for tidx in bound_indices {
+                        let t = &mut parsed.scene.elements[tidx];
+                        if let Some(c) = &style.color {
+                            t.stroke_color = c.clone();
+                        }
+                        if let Some(op) = style.opacity {
+                            t.opacity = f64::from(op);
+                        }
+                        if let Some(ta) = &style.text_align {
+                            t.text_align = Some(ta.clone());
+                        }
+                        if let Some(va) = &style.vertical_align {
+                            t.vertical_align = Some(va.clone());
+                        }
+                        if let Some(sz) = style.font_size {
+                            t.font_size = Some(sz);
+                            let (tw, th) = estimate_text_size(t.text.as_deref().unwrap_or(""), sz);
+                            t.width = tw;
+                            t.height = th;
+                        }
+                        if needs_reposition {
+                            let (tx, ty) = if parent.element_type == "arrow"
+                                || parent.element_type == "line"
+                            {
+                                let (mx, my) = arrow_midpoint(&parent);
+                                (mx - t.width * 0.5, my - t.height * 0.5)
+                            } else {
+                                position_bound_text_in_shape(
+                                    parent_rect,
+                                    t.width,
+                                    t.height,
+                                    t.text_align.as_deref(),
+                                    t.vertical_align.as_deref(),
+                                )
+                            };
+                            t.x = tx;
+                            t.y = ty;
+                        }
+                        touch_element(t, now);
                     }
                 }
             }
@@ -3376,14 +4759,14 @@ mod tests {
                 frame: Some("Backend".to_string()),
                 link: Some("[[API Docs]]".to_string()),
                 color: Some("#2563eb".to_string()),
+                ..Default::default()
             },
             ExcalidrawNodeSpec {
                 id: Some("db".to_string()),
                 kind: "ellipse".to_string(),
                 label: "Postgres".to_string(),
                 frame: Some("Backend".to_string()),
-                link: None,
-                color: None,
+                ..Default::default()
             },
         ];
         let edges = vec![ExcalidrawEdgeSpec {
@@ -3438,7 +4821,7 @@ mod tests {
                 label: "Redis".to_string(),
                 frame: Some("Cache".to_string()),
                 link: Some("[[Redis Guide]]".to_string()),
-                color: None,
+                ..Default::default()
             }),
             ExcalidrawPatchOp::UpdateLabel {
                 target: "api".to_string(),
@@ -3557,16 +4940,14 @@ Note A ^txt_standalone
                     kind: "rectangle".into(),
                     label: "Broker".into(),
                     frame: Some("Ingress".into()),
-                    link: None,
-                    color: None,
+                    ..Default::default()
                 },
                 ExcalidrawNodeSpec {
                     id: None,
                     kind: "rectangle".into(),
                     label: "Worker".into(),
                     frame: Some("Compute".into()),
-                    link: None,
-                    color: None,
+                    ..Default::default()
                 },
             ],
             &[ExcalidrawEdgeSpec {
@@ -3647,17 +5028,13 @@ Note A ^txt_standalone
                     id: Some("a".into()),
                     kind: "rectangle".into(),
                     label: "Relay".into(),
-                    frame: None,
-                    link: None,
-                    color: None,
+                    ..Default::default()
                 },
                 ExcalidrawNodeSpec {
                     id: Some("b".into()),
                     kind: "rectangle".into(),
                     label: "Relay".into(),
-                    frame: None,
-                    link: None,
-                    color: None,
+                    ..Default::default()
                 },
             ],
             &[],
@@ -3676,5 +5053,417 @@ Note A ^txt_standalone
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::AmbiguousTarget);
+    }
+
+    #[test]
+    fn three_layer_nested_diagram_with_styles_zorder_and_render() {
+        // Deliberately list grandchildren before parents to verify Z-order pre-order emission.
+        let nodes = vec![
+            ExcalidrawNodeSpec {
+                id: Some("http".into()),
+                kind: "rectangle".into(),
+                label: "HTTP/2 DATA".into(),
+                inside: Some("tls".into()),
+                color: Some("#047857".into()),
+                background_color: Some("#d1fae5".into()),
+                stroke_style: Some("solid".into()),
+                fill_style: Some("solid".into()),
+                font_size: Some(15.0),
+                opacity: Some(95),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                id: Some("ack".into()),
+                kind: "rectangle".into(),
+                label: "HTTP/2 ACK".into(),
+                inside: Some("tls".into()),
+                right_of: Some("http".into()),
+                color: Some("#7c3aed".into()),
+                background_color: Some("#ede9fe".into()),
+                stroke_style: Some("dotted".into()),
+                fill_style: Some("cross-hatch".into()),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                id: Some("tls".into()),
+                kind: "rectangle".into(),
+                label: "TLS v1.3".into(),
+                inside: Some("eth".into()),
+                color: Some("#1d4ed8".into()),
+                background_color: Some("#dbeafe".into()),
+                stroke_style: Some("dashed".into()),
+                fill_style: Some("hachure".into()),
+                text_align: Some("left".into()),
+                opacity: Some(85),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                id: Some("eth".into()),
+                kind: "rectangle".into(),
+                label: "Ethernet / IP / TCP".into(),
+                frame: Some("Packet".into()),
+                color: Some("#1e293b".into()),
+                background_color: Some("#f1f5f9".into()),
+                stroke_style: Some("solid".into()),
+                fill_style: Some("solid".into()),
+                ..Default::default()
+            },
+        ];
+
+        let md =
+            create_excalidraw_md("Packet Encapsulation", &nodes, &[], &[], None, false).unwrap();
+        let parsed = parse_excalidraw("packet.excalidraw.md", &md).unwrap();
+        assert_eq!(parsed.graph.nodes.len(), 4);
+        assert_eq!(parsed.graph.frames.len(), 1);
+
+        let pos_of = |id: &str| {
+            parsed
+                .scene
+                .elements
+                .iter()
+                .position(|e| e.id == id)
+                .unwrap()
+        };
+        let get_el = |id: &str| parsed.scene.elements.iter().find(|e| e.id == id).unwrap();
+        let get_text_for = |id: &str| {
+            parsed
+                .scene
+                .elements
+                .iter()
+                .find(|e| e.element_type == "text" && e.container_id.as_deref() == Some(id))
+                .unwrap()
+        };
+
+        // Z-order invariant: frame -> eth -> tls -> http / ack
+        let frm_pos = parsed
+            .scene
+            .elements
+            .iter()
+            .position(|e| e.element_type == "frame")
+            .unwrap();
+        assert!(frm_pos < pos_of("eth"));
+        assert!(pos_of("eth") < pos_of("tls"));
+        assert!(pos_of("tls") < pos_of("http"));
+        assert!(pos_of("tls") < pos_of("ack"));
+
+        let eth = get_el("eth");
+        let tls = get_el("tls");
+        let http = get_el("http");
+        let ack = get_el("ack");
+
+        // Verify containment & padding
+        assert!(tls.x >= eth.x + 32.0 - 0.1);
+        assert!(tls.y >= eth.y + 48.0 - 0.1);
+        assert!(eth.x + eth.width >= tls.x + tls.width + 32.0 - 0.1);
+        assert!(eth.y + eth.height >= tls.y + tls.height + 28.0 - 0.1);
+
+        assert!(http.x >= tls.x + 32.0 - 0.1);
+        assert!(http.y >= tls.y + 48.0 - 0.1);
+        assert!(tls.x + tls.width >= ack.x + ack.width + 32.0 - 0.1);
+        assert!(tls.y + tls.height >= ack.y + ack.height + 28.0 - 0.1);
+
+        // Sibling right_of spacing = 36.0
+        assert!((ack.x - (http.x + http.width + 36.0)).abs() < 1e-6);
+        assert!((ack.y - http.y).abs() < 1e-6);
+
+        // Parent labels default to vertical_align = "top" and never collide with child boxes
+        let eth_txt = get_text_for("eth");
+        let tls_txt = get_text_for("tls");
+        let http_txt = get_text_for("http");
+        assert_eq!(eth_txt.vertical_align.as_deref(), Some("top"));
+        assert_eq!(tls_txt.vertical_align.as_deref(), Some("top"));
+        assert_eq!(tls_txt.text_align.as_deref(), Some("left"));
+        assert_eq!(http_txt.vertical_align.as_deref(), Some("middle"));
+        assert!(eth_txt.y + eth_txt.height < tls.y);
+        assert!(tls_txt.y + tls_txt.height < http.y);
+
+        // Styles preserved
+        assert_eq!(tls.background_color, "#dbeafe");
+        assert_eq!(tls.stroke_style, "dashed");
+        assert_eq!(tls.fill_style, "hachure");
+        assert_eq!(tls.opacity, 85.0);
+        assert_eq!(ack.stroke_style, "dotted");
+        assert_eq!(ack.fill_style, "cross-hatch");
+        assert_eq!(http_txt.font_size, Some(15.0));
+
+        // Render via visual SVG -> PNG pipeline
+        let png =
+            crate::parsers::visual::render_excalidraw_scene_to_png(&parsed, None, 1024).unwrap();
+        assert_eq!(&png.png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn relative_layout_and_validation_errors() {
+        let md = create_excalidraw_md(
+            "Explicit & Relative",
+            &[
+                ExcalidrawNodeSpec {
+                    id: Some("a".into()),
+                    kind: "rectangle".into(),
+                    label: "Anchor".into(),
+                    x: Some(50.0),
+                    y: Some(80.0),
+                    width: Some(200.0),
+                    height: Some(90.0),
+                    ..Default::default()
+                },
+                ExcalidrawNodeSpec {
+                    id: Some("b".into()),
+                    kind: "rectangle".into(),
+                    label: "Right".into(),
+                    right_of: Some("Anchor".into()),
+                    ..Default::default()
+                },
+                ExcalidrawNodeSpec {
+                    id: Some("c".into()),
+                    kind: "rectangle".into(),
+                    label: "Below".into(),
+                    below: Some("a".into()),
+                    ..Default::default()
+                },
+            ],
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let parsed = parse_excalidraw("rel.excalidraw.md", &md).unwrap();
+        let el = |id: &str| parsed.scene.elements.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(
+            (el("a").x, el("a").y, el("a").width, el("a").height),
+            (50.0, 80.0, 200.0, 90.0)
+        );
+        assert!((el("b").x - (50.0 + 200.0 + 36.0)).abs() < 1e-6);
+        assert!((el("b").y - 80.0).abs() < 1e-6);
+        assert!((el("c").x - 50.0).abs() < 1e-6);
+        assert!((el("c").y - (80.0 + 90.0 + 36.0)).abs() < 1e-6);
+
+        // Validation checks
+        let invalid_cases = vec![
+            ExcalidrawNodeSpec {
+                label: "BadX".into(),
+                x: Some(f64::NAN),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                label: "BadW".into(),
+                width: Some(0.0),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                label: "BadH".into(),
+                height: Some(-10.0),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                label: "BadFont".into(),
+                font_size: Some(-1.0),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                label: "BadOpacity".into(),
+                opacity: Some(101),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                label: "BadStroke".into(),
+                stroke_style: Some("wavy".into()),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                label: "BadFill".into(),
+                fill_style: Some("gradient".into()),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                label: "BadAlign".into(),
+                text_align: Some("justify".into()),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                label: "BadVAlign".into(),
+                vertical_align: Some("bottom".into()),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                id: Some("self_ref".into()),
+                label: "Self".into(),
+                inside: Some("self_ref".into()),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                label: "Missing".into(),
+                below: Some("does_not_exist".into()),
+                ..Default::default()
+            },
+        ];
+        for bad in invalid_cases {
+            let err = create_excalidraw_md("Invalid", &[bad], &[], &[], None, false).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationError);
+        }
+
+        // Cycle in `inside`
+        let cycle_err = create_excalidraw_md(
+            "Cycle",
+            &[
+                ExcalidrawNodeSpec {
+                    id: Some("n1".into()),
+                    label: "N1".into(),
+                    inside: Some("n2".into()),
+                    ..Default::default()
+                },
+                ExcalidrawNodeSpec {
+                    id: Some("n2".into()),
+                    label: "N2".into(),
+                    inside: Some("n1".into()),
+                    ..Default::default()
+                },
+            ],
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(cycle_err.code, ErrorCode::ValidationError);
+    }
+
+    #[test]
+    fn patch_move_resize_update_style_and_nested_add() {
+        let base = create_excalidraw_md(
+            "Patch Phase 3",
+            &[ExcalidrawNodeSpec {
+                id: Some("box1".into()),
+                kind: "rectangle".into(),
+                label: "Service".into(),
+                x: Some(100.0),
+                y: Some(100.0),
+                width: Some(180.0),
+                height: Some(80.0),
+                ..Default::default()
+            }],
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+
+        let p0 = parse_excalidraw("p.excalidraw.md", &base).unwrap();
+        let box_v0 = p0
+            .scene
+            .elements
+            .iter()
+            .find(|e| e.id == "box1")
+            .unwrap()
+            .version;
+        let txt_before = p0
+            .scene
+            .elements
+            .iter()
+            .find(|e| e.container_id.as_deref() == Some("box1"))
+            .unwrap()
+            .clone();
+
+        // 1. MoveElement shifts both shape and bound text by (dx, dy)
+        let moved = patch_excalidraw_md(
+            &base,
+            &[ExcalidrawPatchOp::MoveElement {
+                target: "Service".into(),
+                x: 220.0,
+                y: 160.0,
+            }],
+            None,
+        )
+        .unwrap();
+        let p1 = parse_excalidraw("p.excalidraw.md", &moved).unwrap();
+        let box1 = p1.scene.elements.iter().find(|e| e.id == "box1").unwrap();
+        let txt1 = p1
+            .scene
+            .elements
+            .iter()
+            .find(|e| e.container_id.as_deref() == Some("box1"))
+            .unwrap();
+        assert_eq!((box1.x, box1.y), (220.0, 160.0));
+        assert!((txt1.x - (txt_before.x + 120.0)).abs() < 1e-6);
+        assert!((txt1.y - (txt_before.y + 60.0)).abs() < 1e-6);
+        assert!(box1.version > box_v0);
+
+        // 2. UpdateStyle + ResizeElement keeping top alignment synchronized
+        let styled_resized = patch_excalidraw_md(
+            &moved,
+            &[
+                ExcalidrawPatchOp::UpdateStyle {
+                    target: "box1".into(),
+                    color: Some("#dc2626".into()),
+                    background_color: Some("#fee2e2".into()),
+                    stroke_style: Some("dashed".into()),
+                    fill_style: Some("hachure".into()),
+                    text_align: Some("left".into()),
+                    vertical_align: Some("top".into()),
+                    font_size: Some(20.0),
+                    opacity: Some(80),
+                },
+                ExcalidrawPatchOp::ResizeElement {
+                    target: "box1".into(),
+                    width: 360.0,
+                    height: 240.0,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        let p2 = parse_excalidraw("p.excalidraw.md", &styled_resized).unwrap();
+        let box2 = p2.scene.elements.iter().find(|e| e.id == "box1").unwrap();
+        let txt2 = p2
+            .scene
+            .elements
+            .iter()
+            .find(|e| e.container_id.as_deref() == Some("box1"))
+            .unwrap();
+        assert_eq!((box2.width, box2.height), (360.0, 240.0));
+        assert_eq!(box2.stroke_color, "#dc2626");
+        assert_eq!(box2.background_color, "#fee2e2");
+        assert_eq!(box2.stroke_style, "dashed");
+        assert_eq!(box2.fill_style, "hachure");
+        assert_eq!(box2.opacity, 80.0);
+        assert_eq!(txt2.stroke_color, "#dc2626");
+        assert_eq!(txt2.text_align.as_deref(), Some("left"));
+        assert_eq!(txt2.vertical_align.as_deref(), Some("top"));
+        assert_eq!(txt2.font_size, Some(20.0));
+        assert!((txt2.x - (box2.x + 12.0)).abs() < 1e-6);
+        assert!((txt2.y - (box2.y + 10.0)).abs() < 1e-6);
+
+        // 3. AddNode inside existing box1 + ResizeElement invalid check
+        let nested_patch = patch_excalidraw_md(
+            &styled_resized,
+            &[ExcalidrawPatchOp::AddNode(ExcalidrawNodeSpec {
+                id: Some("worker".into()),
+                kind: "rectangle".into(),
+                label: "Worker".into(),
+                inside: Some("box1".into()),
+                ..Default::default()
+            })],
+            None,
+        )
+        .unwrap();
+        let p3 = parse_excalidraw("p.excalidraw.md", &nested_patch).unwrap();
+        let box3 = p3.scene.elements.iter().find(|e| e.id == "box1").unwrap();
+        let worker = p3.scene.elements.iter().find(|e| e.id == "worker").unwrap();
+        assert!(worker.x >= box3.x + 32.0 - 0.1);
+        assert!(worker.y >= box3.y + 48.0 - 0.1);
+
+        let bad_resize = patch_excalidraw_md(
+            &nested_patch,
+            &[ExcalidrawPatchOp::ResizeElement {
+                target: "box1".into(),
+                width: 0.0,
+                height: 100.0,
+            }],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(bad_resize.code, ErrorCode::ValidationError);
     }
 }

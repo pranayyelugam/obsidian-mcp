@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use regex::RegexBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ const W_GRAPH: f32 = 0.35;
 const MIN_HYBRID_VEC_COSINE: f32 = 0.30;
 const MIN_SEMANTIC_COSINE: f32 = 0.05;
 const MAX_SNIPPET_CHARS: usize = 240;
+const CURSOR_PREFIX: &str = "v1.";
+const VAULT_HASH_FP_LEN: usize = 12;
 
 /// Supported vault search modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +74,24 @@ pub struct SearchRequest {
     pub include_snippets: bool,
 }
 
+/// Calibrated confidence level for a [`SearchHit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+/// Per-modality ranking and score signals explaining a [`SearchHit`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SearchSignals {
+    pub bm25_rank: Option<usize>,
+    pub bm25_score: Option<f32>,
+    pub semantic_rank: Option<usize>,
+    pub semantic_cosine: Option<f32>,
+    pub graph_rank: Option<usize>,
+}
+
 /// Single ranked document hit returned by [`execute_search`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -78,6 +99,8 @@ pub struct SearchHit {
     pub doc_kind: DocKind,
     pub title: String,
     pub score: f32,
+    pub confidence: SearchConfidence,
+    pub signals: SearchSignals,
     pub heading_path: String,
     pub snippet: String,
     pub tags: Vec<String>,
@@ -128,6 +151,151 @@ pub struct IndexedDocRecord {
     pub chunk_end: usize,
 }
 
+#[derive(Serialize, Deserialize)]
+struct OpaqueCursorPayload {
+    o: usize,
+    q: String,
+    v: String,
+}
+
+fn vault_hash_prefix(vault_hash: &str) -> &str {
+    let end = floor_char_boundary(vault_hash, vault_hash.len().min(VAULT_HASH_FP_LEN));
+    &vault_hash[..end]
+}
+
+fn hash_str_field(hasher: &mut blake3::Hasher, s: &str) {
+    hasher.update(&(s.len() as u64).to_le_bytes());
+    hasher.update(s.as_bytes());
+}
+
+/// Computes a deterministic 16-hex-char BLAKE3 fingerprint binding pagination cursors
+/// to the search query, mode, and canonical filter specification.
+pub fn compute_search_scope_fp(query: &str, mode: SearchMode, filters: &SearchFilters) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"obsidian-mcp:search-scope:v1");
+
+    let mode_str = match mode {
+        SearchMode::Hybrid => "hybrid",
+        SearchMode::Bm25 => "bm25",
+        SearchMode::Semantic => "semantic",
+        SearchMode::Exact => "exact",
+        SearchMode::Regex => "regex",
+    };
+    hash_str_field(&mut hasher, mode_str);
+    hash_str_field(&mut hasher, query);
+
+    match filters
+        .folder
+        .as_deref()
+        .map(|f| f.trim().replace('\\', "/").trim_matches('/').to_string())
+    {
+        Some(folder) => {
+            hasher.update(&[1]);
+            hash_str_field(&mut hasher, &folder);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+
+    let mut norm_tags: Vec<String> = filters
+        .tags
+        .iter()
+        .map(|t| t.trim().trim_start_matches('#').to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    norm_tags.sort();
+    norm_tags.dedup();
+    hasher.update(&(norm_tags.len() as u64).to_le_bytes());
+    for tag in &norm_tags {
+        hash_str_field(&mut hasher, tag);
+    }
+
+    let fm_bytes = serde_json::to_vec(&filters.frontmatter).unwrap_or_default();
+    hasher.update(&(fm_bytes.len() as u64).to_le_bytes());
+    hasher.update(&fm_bytes);
+
+    let doc_type_byte = match filters.doc_type {
+        None => 0_u8,
+        Some(DocKind::Markdown) => 1_u8,
+        Some(DocKind::Excalidraw) => 2_u8,
+        Some(DocKind::Canvas) => 3_u8,
+        Some(DocKind::Base) => 4_u8,
+    };
+    hasher.update(&[doc_type_byte]);
+
+    let task_byte = match filters.tasks {
+        None => 0_u8,
+        Some(TaskFilter::Open) => 1_u8,
+        Some(TaskFilter::Completed) => 2_u8,
+    };
+    hasher.update(&[task_byte]);
+
+    match filters.modified_after {
+        Some(after) => {
+            hasher.update(&[1]);
+            hasher.update(&after.to_le_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+
+    match filters.modified_before {
+        Some(before) => {
+            hasher.update(&[1]);
+            hasher.update(&before.to_le_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+
+    hasher.finalize().to_hex()[..16].to_string()
+}
+
+/// Encodes an opaque, query-bound, vault-hash-bound pagination cursor.
+pub fn encode_opaque_cursor(offset: usize, scope_fp: &str, vault_hash: &str) -> String {
+    let payload = OpaqueCursorPayload {
+        o: offset,
+        q: scope_fp.to_string(),
+        v: vault_hash_prefix(vault_hash).to_string(),
+    };
+    let json = serde_json::to_vec(&payload).unwrap_or_default();
+    format!("{CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
+}
+
+/// Decodes and validates an opaque pagination cursor against the current query scope and vault hash.
+pub fn decode_opaque_cursor(
+    cursor: &str,
+    expected_scope_fp: &str,
+    current_vault_hash: &str,
+) -> VaultResult<usize> {
+    let encoded = cursor.trim().strip_prefix(CURSOR_PREFIX).ok_or_else(|| {
+        VaultError::validation("invalid pagination cursor; omit cursor to restart from page 1")
+    })?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| {
+        VaultError::validation("invalid pagination cursor; omit cursor to restart from page 1")
+    })?;
+    let payload: OpaqueCursorPayload = serde_json::from_slice(&bytes).map_err(|_| {
+        VaultError::validation("invalid pagination cursor; omit cursor to restart from page 1")
+    })?;
+
+    if payload.q != expected_scope_fp {
+        return Err(VaultError::validation(
+            "pagination cursor does not match the current query or filters",
+        ));
+    }
+    if payload.v != vault_hash_prefix(current_vault_hash) {
+        return Err(VaultError::conflict(
+            "vault contents changed since this pagination cursor was issued",
+        )
+        .with_hint("Re-run the search without cursor to paginate against the latest vault state"));
+    }
+
+    Ok(payload.o)
+}
+
 /// Executes a filtered search query across the vault index using the requested [`SearchMode`].
 #[allow(clippy::too_many_arguments)]
 pub fn execute_search(
@@ -146,10 +314,9 @@ pub fn execute_search(
         req.limit.clamp(1, MAX_LIMIT)
     };
 
+    let scope_fp = compute_search_scope_fp(&req.query, req.mode, &req.filters);
     let offset = match req.cursor.as_deref() {
-        Some(raw) => raw.trim().parse::<usize>().map_err(|_| {
-            VaultError::validation(format!("invalid search pagination cursor '{raw}'"))
-        })?,
+        Some(raw) => decode_opaque_cursor(raw, &scope_fp, vault_hash)?,
         None => 0,
     };
 
@@ -266,7 +433,7 @@ pub fn execute_search(
         all_hits[offset..end].to_vec()
     };
     let next_cursor = if end < total_candidates {
-        Some(end.to_string())
+        Some(encode_opaque_cursor(end, &scope_fp, vault_hash))
     } else {
         None
     };
@@ -500,6 +667,8 @@ fn execute_filter_only_listing(
                 doc_kind: doc.kind,
                 title: doc.title.clone(),
                 score: 1.0,
+                confidence: SearchConfidence::High,
+                signals: SearchSignals::default(),
                 heading_path,
                 snippet,
                 tags: doc.tags.clone(),
@@ -507,6 +676,12 @@ fn execute_filter_only_listing(
             }
         })
         .collect()
+}
+
+#[derive(Clone, Copy)]
+enum SingleModalKind {
+    Bm25,
+    Semantic,
 }
 
 fn execute_bm25(
@@ -519,7 +694,14 @@ fn execute_bm25(
 ) -> Vec<SearchHit> {
     let chunk_hits = bm25.search(query, allowed_chunks, chunks.len().max(1));
     let query_tokens = tokenize_text(query);
-    aggregate_best_chunk_per_doc(chunk_hits, docs, chunks, &query_tokens, include_snippets)
+    aggregate_best_chunk_per_doc(
+        chunk_hits,
+        docs,
+        chunks,
+        &query_tokens,
+        include_snippets,
+        SingleModalKind::Bm25,
+    )
 }
 
 fn execute_semantic(
@@ -547,6 +729,7 @@ fn execute_semantic(
         chunks,
         &query_tokens,
         include_snippets,
+        SingleModalKind::Semantic,
     ))
 }
 
@@ -556,6 +739,7 @@ fn aggregate_best_chunk_per_doc(
     chunks: &[IndexedChunkRecord],
     query_tokens: &[String],
     include_snippets: bool,
+    modality: SingleModalKind,
 ) -> Vec<SearchHit> {
     let chunk_lookup = build_chunk_lookup(chunks);
     let doc_lookup = build_doc_lookup(docs);
@@ -584,7 +768,8 @@ fn aggregate_best_chunk_per_doc(
 
     ranked
         .into_iter()
-        .filter_map(|(doc_id, chunk_idx, score)| {
+        .enumerate()
+        .filter_map(|(rank0, (doc_id, chunk_idx, score))| {
             let doc = doc_lookup.get(&doc_id).map(|&idx| &docs[idx])?;
             let chunk = &chunks[chunk_idx];
             let snippet = if include_snippets {
@@ -592,11 +777,46 @@ fn aggregate_best_chunk_per_doc(
             } else {
                 String::new()
             };
+            let rank = rank0 + 1;
+            let (confidence, signals) = match modality {
+                SingleModalKind::Bm25 => {
+                    let conf = if rank <= 3 {
+                        SearchConfidence::High
+                    } else if rank <= 15 {
+                        SearchConfidence::Medium
+                    } else {
+                        SearchConfidence::Low
+                    };
+                    let sig = SearchSignals {
+                        bm25_rank: Some(rank),
+                        bm25_score: Some(score),
+                        ..SearchSignals::default()
+                    };
+                    (conf, sig)
+                }
+                SingleModalKind::Semantic => {
+                    let conf = if score >= 0.55 {
+                        SearchConfidence::High
+                    } else if score >= 0.35 {
+                        SearchConfidence::Medium
+                    } else {
+                        SearchConfidence::Low
+                    };
+                    let sig = SearchSignals {
+                        semantic_rank: Some(rank),
+                        semantic_cosine: Some(score),
+                        ..SearchSignals::default()
+                    };
+                    (conf, sig)
+                }
+            };
             Some(SearchHit {
                 rel_path: doc.rel_path.clone(),
                 doc_kind: doc.kind,
                 title: doc.title.clone(),
                 score,
+                confidence,
+                signals,
                 heading_path: chunk.heading_path.clone(),
                 snippet,
                 tags: doc.tags.clone(),
@@ -680,10 +900,14 @@ fn execute_hybrid(
 
     let mut doc_scores: FxHashMap<u32, (Option<usize>, f32)> = FxHashMap::default();
     let mut seed_scores: FxHashMap<u32, f32> = FxHashMap::default();
+    let mut bm25_rank_by_doc: FxHashMap<u32, (usize, f32)> = FxHashMap::default();
+    let mut vec_rank_by_doc: FxHashMap<u32, (usize, f32)> = FxHashMap::default();
 
     for (rank0, &doc_id) in bm25_doc_order.iter().enumerate() {
-        let (chunk_idx, _) = best_bm25_by_doc[&doc_id];
-        let rrf = W_BM25 / (RRF_K + (rank0 + 1) as f32);
+        let (chunk_idx, bm25_score) = best_bm25_by_doc[&doc_id];
+        let rank1 = rank0 + 1;
+        bm25_rank_by_doc.insert(doc_id, (rank1, bm25_score));
+        let rrf = W_BM25 / (RRF_K + rank1 as f32);
         doc_scores
             .entry(doc_id)
             .and_modify(|e| {
@@ -697,7 +921,9 @@ fn execute_hybrid(
     if used_semantic {
         for (rank0, &doc_id) in vec_doc_order.iter().enumerate() {
             let (chunk_idx, best_cos) = best_vec_by_doc[&doc_id];
-            let rrf = (W_VEC * best_cos.clamp(0.0, 1.0)) / (RRF_K + (rank0 + 1) as f32);
+            let rank1 = rank0 + 1;
+            vec_rank_by_doc.insert(doc_id, (rank1, best_cos));
+            let rrf = (W_VEC * best_cos.clamp(0.0, 1.0)) / (RRF_K + rank1 as f32);
             doc_scores
                 .entry(doc_id)
                 .and_modify(|e| {
@@ -725,7 +951,7 @@ fn execute_hybrid(
         })
         .collect();
 
-    let mut graph_rrf_by_doc: FxHashMap<u32, f32> = FxHashMap::default();
+    let mut graph_rrf_by_doc: FxHashMap<u32, (usize, f32)> = FxHashMap::default();
     if !ppr_seeds.is_empty() {
         let ppr_raw = graph.personalized_pagerank(&ppr_seeds, PPR_ITERATIONS, PPR_ALPHA);
         let mut ppr_rank = 0_usize;
@@ -741,7 +967,7 @@ fn execute_hybrid(
             }
             ppr_rank += 1;
             let doc_id = docs[doc_idx].doc_id;
-            graph_rrf_by_doc.insert(doc_id, W_GRAPH / (RRF_K + ppr_rank as f32));
+            graph_rrf_by_doc.insert(doc_id, (ppr_rank, W_GRAPH / (RRF_K + ppr_rank as f32)));
             if ppr_rank >= HYBRID_CANDIDATES {
                 break;
             }
@@ -749,7 +975,7 @@ fn execute_hybrid(
     }
 
     let mut best_by_doc = doc_scores;
-    for (doc_id, g_score) in graph_rrf_by_doc {
+    for (&doc_id, &(_, g_score)) in &graph_rrf_by_doc {
         best_by_doc
             .entry(doc_id)
             .and_modify(|existing| {
@@ -785,11 +1011,42 @@ fn execute_hybrid(
                 String::new()
             };
 
+            let bm25_info = bm25_rank_by_doc.get(&doc_id).copied();
+            let vec_info = vec_rank_by_doc.get(&doc_id).copied();
+            let graph_rank = graph_rrf_by_doc.get(&doc_id).map(|&(r, _)| r);
+
+            let bm25_rank = bm25_info.map(|(r, _)| r);
+            let bm25_score = bm25_info.map(|(_, s)| s);
+            let semantic_rank = vec_info.map(|(r, _)| r);
+            let semantic_cosine = vec_info.map(|(_, c)| c);
+
+            let confidence = if (bm25_rank.is_some_and(|r| r <= 5)
+                && semantic_cosine.is_some_and(|c| c >= 0.45))
+                || bm25_rank.is_some_and(|r| r <= 3)
+                || semantic_cosine.is_some_and(|c| c >= 0.65)
+            {
+                SearchConfidence::High
+            } else if bm25_rank.is_some() || semantic_cosine.is_some_and(|c| c >= 0.40) {
+                SearchConfidence::Medium
+            } else {
+                SearchConfidence::Low
+            };
+
+            let signals = SearchSignals {
+                bm25_rank,
+                bm25_score,
+                semantic_rank,
+                semantic_cosine,
+                graph_rank,
+            };
+
             Some(SearchHit {
                 rel_path: doc.rel_path.clone(),
                 doc_kind: doc.kind,
                 title: doc.title.clone(),
                 score,
+                confidence,
+                signals,
                 heading_path,
                 snippet,
                 tags: doc.tags.clone(),
@@ -886,6 +1143,11 @@ fn execute_exact(
         };
 
         let score = total_occurrences as f32 + if title_matched { 10.0 } else { 0.0 };
+        let confidence = if score >= 2.0 {
+            SearchConfidence::High
+        } else {
+            SearchConfidence::Medium
+        };
         scored_hits.push((
             doc.doc_id,
             SearchHit {
@@ -893,6 +1155,8 @@ fn execute_exact(
                 doc_kind: doc.kind,
                 title: doc.title.clone(),
                 score,
+                confidence,
+                signals: SearchSignals::default(),
                 heading_path,
                 snippet,
                 tags: doc.tags.clone(),
@@ -990,6 +1254,11 @@ fn execute_regex(
         };
 
         let score = total_occurrences as f32 + if title_matched { 10.0 } else { 0.0 };
+        let confidence = if score >= 2.0 {
+            SearchConfidence::High
+        } else {
+            SearchConfidence::Medium
+        };
         scored_hits.push((
             doc.doc_id,
             SearchHit {
@@ -997,6 +1266,8 @@ fn execute_regex(
                 doc_kind: doc.kind,
                 title: doc.title.clone(),
                 score,
+                confidence,
+                signals: SearchSignals::default(),
                 heading_path,
                 snippet,
                 tags: doc.tags.clone(),
@@ -1500,7 +1771,10 @@ mod tests {
         assert_eq!(page1.hits.len(), 2);
         assert_eq!(page1.hits[0].rel_path, "Projects/RustEngine.md");
         assert_eq!(page1.hits[1].rel_path, "Diagrams/Flow.excalidraw.md");
-        assert_eq!(page1.next_cursor.as_deref(), Some("2"));
+        assert_eq!(page1.hits[0].confidence, SearchConfidence::High);
+        assert_eq!(page1.hits[0].signals, SearchSignals::default());
+        let cursor = page1.next_cursor.as_deref().expect("opaque cursor");
+        assert!(cursor.starts_with("v1."));
 
         list_req.cursor = page1.next_cursor.clone();
         let page2 = execute_search(
@@ -1516,6 +1790,7 @@ mod tests {
         .unwrap();
         assert_eq!(page2.hits.len(), 1);
         assert_eq!(page2.hits[0].rel_path, "Concepts/RRF.md");
+        assert_eq!(page2.hits[0].confidence, SearchConfidence::High);
         assert_eq!(page2.next_cursor, None);
 
         // Nested tag prefix + frontmatter array containment + open task filter.
@@ -1687,5 +1962,235 @@ mod tests {
 
         assert_eq!(resp.hits.len(), 1);
         assert_eq!(resp.hits[0].rel_path, "Security/mTLS.md");
+        assert_eq!(resp.hits[0].confidence, SearchConfidence::High);
+        assert_eq!(resp.hits[0].signals.bm25_rank, Some(1));
+        assert!(resp.hits[0].signals.bm25_score.is_some());
+        assert_eq!(resp.hits[0].signals.semantic_rank, Some(1));
+        assert!(
+            resp.hits[0]
+                .signals
+                .semantic_cosine
+                .is_some_and(|cos| cos >= 0.99)
+        );
+        assert_eq!(resp.hits[0].signals.graph_rank, Some(1));
+    }
+
+    #[test]
+    fn opaque_cursor_roundtrip_rejects_invalid_mismatch_and_stale_vault() {
+        let c = make_corpus();
+
+        // Scope fingerprint is deterministic and normalizes tag order/case/# and folder slashes.
+        let mut f1 = SearchFilters {
+            folder: Some("Projects/".into()),
+            tags: vec!["#Search".into(), "systems/rust".into()],
+            ..SearchFilters::default()
+        };
+        f1.frontmatter
+            .insert("status".into(), serde_json::json!("active"));
+        let mut f2 = SearchFilters {
+            folder: Some("Projects".into()),
+            tags: vec!["systems/rust".into(), "search".into()],
+            ..SearchFilters::default()
+        };
+        f2.frontmatter
+            .insert("status".into(), serde_json::json!("active"));
+        assert_eq!(
+            compute_search_scope_fp("rust", SearchMode::Hybrid, &f1),
+            compute_search_scope_fp("rust", SearchMode::Hybrid, &f2)
+        );
+
+        let fp = compute_search_scope_fp("rust", SearchMode::Hybrid, &f1);
+        let cursor = encode_opaque_cursor(10, &fp, "0123456789abcdef9999");
+        assert!(cursor.starts_with("v1."));
+        assert_eq!(
+            decode_opaque_cursor(&cursor, &fp, "0123456789abcdef0000").unwrap(),
+            10
+        );
+
+        // Missing v1. prefix or malformed payload -> ValidationError.
+        let bad = decode_opaque_cursor("2", &fp, "0123456789abcdef").unwrap_err();
+        assert_eq!(bad.code, ErrorCode::ValidationError);
+        let bad_b64 = decode_opaque_cursor("v1.!!!", &fp, "0123456789abcdef").unwrap_err();
+        assert_eq!(bad_b64.code, ErrorCode::ValidationError);
+
+        // Execute search pagination and verify filter mismatch + stale vault checks.
+        let mut req = base_req("", SearchMode::Bm25);
+        req.filters.modified_after = Some(200);
+        req.limit = 2;
+        let vault_hash = "abcdef1234567890";
+        let page1 = execute_search(
+            &req,
+            &c.docs,
+            &c.chunks,
+            &c.bm25,
+            &c.graph,
+            &c.slab,
+            &c.embedder,
+            vault_hash,
+        )
+        .unwrap();
+        let next_cursor = page1.next_cursor.expect("page 1 cursor");
+
+        // Filter mismatch -> ValidationError.
+        let mut changed_filter_req = req.clone();
+        changed_filter_req.cursor = Some(next_cursor.clone());
+        changed_filter_req.filters.doc_type = Some(DocKind::Markdown);
+        let mismatch_err = execute_search(
+            &changed_filter_req,
+            &c.docs,
+            &c.chunks,
+            &c.bm25,
+            &c.graph,
+            &c.slab,
+            &c.embedder,
+            vault_hash,
+        )
+        .unwrap_err();
+        assert_eq!(mismatch_err.code, ErrorCode::ValidationError);
+
+        // Stale vault hash -> Conflict with hint.
+        let mut stale_req = req;
+        stale_req.cursor = Some(next_cursor);
+        let stale_err = execute_search(
+            &stale_req,
+            &c.docs,
+            &c.chunks,
+            &c.bm25,
+            &c.graph,
+            &c.slab,
+            &c.embedder,
+            "ffffffffffff9999",
+        )
+        .unwrap_err();
+        assert_eq!(stale_err.code, ErrorCode::Conflict);
+        assert!(stale_err.hint.is_some());
+    }
+
+    #[test]
+    fn signals_and_confidence_populated_across_all_modes() {
+        let c = make_corpus();
+
+        // BM25 mode: rank 1 -> High, bm25_rank/bm25_score set.
+        let bm25_req = base_req("SIMD vector", SearchMode::Bm25);
+        let bm25_resp = execute_search(
+            &bm25_req,
+            &c.docs,
+            &c.chunks,
+            &c.bm25,
+            &c.graph,
+            &c.slab,
+            &c.embedder,
+            "vhash",
+        )
+        .unwrap();
+        assert!(!bm25_resp.hits.is_empty());
+        assert_eq!(bm25_resp.hits[0].confidence, SearchConfidence::High);
+        assert_eq!(bm25_resp.hits[0].signals.bm25_rank, Some(1));
+        assert!(bm25_resp.hits[0].signals.bm25_score.is_some());
+        assert_eq!(bm25_resp.hits[0].signals.semantic_rank, None);
+        assert_eq!(bm25_resp.hits[0].signals.graph_rank, None);
+
+        // Semantic mode: semantic_rank & semantic_cosine populated, calibrated confidence.
+        let sem_req = base_req("Rust SIMD vector search", SearchMode::Semantic);
+        let sem_resp = execute_search(
+            &sem_req,
+            &c.docs,
+            &c.chunks,
+            &c.bm25,
+            &c.graph,
+            &c.slab,
+            &c.embedder,
+            "vhash",
+        )
+        .unwrap();
+        assert!(!sem_resp.hits.is_empty());
+        assert_eq!(sem_resp.hits[0].signals.semantic_rank, Some(1));
+        assert!(sem_resp.hits[0].signals.semantic_cosine.is_some());
+        assert_eq!(sem_resp.hits[0].signals.bm25_rank, None);
+        let top_cos = sem_resp.hits[0].signals.semantic_cosine.unwrap();
+        let expected_conf = if top_cos >= 0.55 {
+            SearchConfidence::High
+        } else if top_cos >= 0.35 {
+            SearchConfidence::Medium
+        } else {
+            SearchConfidence::Low
+        };
+        assert_eq!(sem_resp.hits[0].confidence, expected_conf);
+
+        // Exact mode: single body match -> Medium (score 1.0), title match -> High (score >= 11.0).
+        let exact_body_req = base_req("Bloom Filter", SearchMode::Exact);
+        let exact_body_resp = execute_search(
+            &exact_body_req,
+            &c.docs,
+            &c.chunks,
+            &c.bm25,
+            &c.graph,
+            &c.slab,
+            &c.embedder,
+            "vhash",
+        )
+        .unwrap();
+        assert_eq!(exact_body_resp.hits[0].confidence, SearchConfidence::Medium);
+        assert_eq!(exact_body_resp.hits[0].signals, SearchSignals::default());
+
+        let exact_title_req = base_req("Tomato Gardening", SearchMode::Exact);
+        let exact_title_resp = execute_search(
+            &exact_title_req,
+            &c.docs,
+            &c.chunks,
+            &c.bm25,
+            &c.graph,
+            &c.slab,
+            &c.embedder,
+            "vhash",
+        )
+        .unwrap();
+        assert_eq!(exact_title_resp.hits[0].confidence, SearchConfidence::High);
+
+        // Regex mode: single body match -> Medium.
+        let regex_req = base_req(r"(?i)organic\s+compost", SearchMode::Regex);
+        let regex_resp = execute_search(
+            &regex_req,
+            &c.docs,
+            &c.chunks,
+            &c.bm25,
+            &c.graph,
+            &c.slab,
+            &c.embedder,
+            "vhash",
+        )
+        .unwrap();
+        assert_eq!(regex_resp.hits[0].confidence, SearchConfidence::Medium);
+
+        // Hybrid mode: graph-only propagated doc has Low confidence when neither bm25 nor cosine >= 0.40.
+        let noop = NoopEmbedder;
+        let empty_slab = VectorSlab::new("none", 0);
+        let hybrid_req = base_req("SIMD vector", SearchMode::Hybrid);
+        let hybrid_resp = execute_search(
+            &hybrid_req,
+            &c.docs,
+            &c.chunks,
+            &c.bm25,
+            &c.graph,
+            &empty_slab,
+            &noop,
+            "vhash",
+        )
+        .unwrap();
+        let top_hit = &hybrid_resp.hits[0];
+        assert_eq!(top_hit.rel_path, "Projects/RustEngine.md");
+        assert_eq!(top_hit.confidence, SearchConfidence::High);
+        assert_eq!(top_hit.signals.bm25_rank, Some(1));
+        assert!(top_hit.signals.graph_rank.is_some());
+
+        let rrf_hit = hybrid_resp
+            .hits
+            .iter()
+            .find(|h| h.rel_path == "Concepts/RRF.md")
+            .expect("PPR boosted Concepts/RRF.md");
+        assert_eq!(rrf_hit.signals.bm25_rank, None);
+        assert_eq!(rrf_hit.signals.semantic_cosine, None);
+        assert!(rrf_hit.signals.graph_rank.is_some());
+        assert_eq!(rrf_hit.confidence, SearchConfidence::Low);
     }
 }

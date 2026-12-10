@@ -163,6 +163,7 @@ fn e2e_excalidraw_semantic_authoring_visual_rendering_and_bomb_guard() {
                 frame: Some("Core Auth".into()),
                 link: Some("[[Gateway Note]]".into()),
                 color: Some("#a5d8ff".into()),
+                ..Default::default()
             },
             ExcalidrawNodeSpec {
                 id: Some("auth".into()),
@@ -171,6 +172,7 @@ fn e2e_excalidraw_semantic_authoring_visual_rendering_and_bomb_guard() {
                 frame: Some("Core Auth".into()),
                 link: None,
                 color: Some("#ffec99".into()),
+                ..Default::default()
             },
         ],
         &[ExcalidrawEdgeSpec {
@@ -200,6 +202,7 @@ fn e2e_excalidraw_semantic_authoring_visual_rendering_and_bomb_guard() {
                 frame: None,
                 link: None,
                 color: Some("#b2f2bb".into()),
+                ..Default::default()
             }),
             ExcalidrawPatchOp::AddEdge(ExcalidrawEdgeSpec {
                 from: "auth".into(),
@@ -411,4 +414,136 @@ views:
     assert_eq!(res.total_matches, 2);
     assert_eq!(res.rows[0].rel_path, "Work/Alpha.md");
     assert_eq!(res.rows[1].rel_path, "Work/Beta.md");
+}
+
+#[test]
+fn e2e_excalidraw_nested_layers_styles_and_geometry_patches() {
+    let created = create_excalidraw_md(
+        "HBONE Encapsulation",
+        &[
+            ExcalidrawNodeSpec {
+                id: Some("l3".into()),
+                kind: "rectangle".into(),
+                label: "Ethernet / IP / TCP".into(),
+                color: Some("#1e293b".into()),
+                background_color: Some("#f8fafc".into()),
+                stroke_style: Some("solid".into()),
+                fill_style: Some("solid".into()),
+                vertical_align: Some("top".into()),
+                font_size: Some(18.0),
+                opacity: Some(100),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                id: Some("tls".into()),
+                kind: "rectangle".into(),
+                label: "TLS v1.3 Record Layer".into(),
+                inside: Some("l3".into()),
+                color: Some("#0284c7".into()),
+                background_color: Some("#e0f2fe".into()),
+                stroke_style: Some("dashed".into()),
+                fill_style: Some("solid".into()),
+                vertical_align: Some("top".into()),
+                font_size: Some(16.0),
+                opacity: Some(95),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                id: Some("h2_data".into()),
+                kind: "rectangle".into(),
+                label: "HTTP/2 DATA".into(),
+                inside: Some("tls".into()),
+                color: Some("#059669".into()),
+                background_color: Some("#d1fae5".into()),
+                fill_style: Some("hachure".into()),
+                text_align: Some("center".into()),
+                ..Default::default()
+            },
+            ExcalidrawNodeSpec {
+                id: Some("h2_ack".into()),
+                kind: "rectangle".into(),
+                label: "HTTP/2 ACK".into(),
+                inside: Some("tls".into()),
+                right_of: Some("h2_data".into()),
+                color: Some("#7c3aed".into()),
+                background_color: Some("#ede9fe".into()),
+                ..Default::default()
+            },
+        ],
+        &[],
+        &[],
+        None,
+        true,
+    )
+    .unwrap();
+
+    let patched = patch_excalidraw_md(
+        &created,
+        &[
+            ExcalidrawPatchOp::MoveElement {
+                target: "h2_ack".into(),
+                x: 420.0,
+                y: 190.0,
+            },
+            ExcalidrawPatchOp::ResizeElement {
+                target: "h2_ack".into(),
+                width: 220.0,
+                height: 90.0,
+            },
+            ExcalidrawPatchOp::UpdateStyle {
+                target: "h2_ack".into(),
+                color: Some("#be123c".into()),
+                background_color: Some("#ffe4e6".into()),
+                stroke_style: Some("dotted".into()),
+                fill_style: Some("cross-hatch".into()),
+                text_align: Some("left".into()),
+                vertical_align: Some("top".into()),
+                font_size: Some(15.0),
+                opacity: Some(90),
+            },
+        ],
+        None,
+    )
+    .unwrap();
+
+    let vault = TestVault::new().write_file("Diagrams/HBONE.excalidraw.md", &patched);
+    let jail = VaultJail::open(vault.root_path(), PathGate::default(), false, false).unwrap();
+    let stat = jail.stat("Diagrams/HBONE.excalidraw.md", false).unwrap();
+    let rd = jail.read_text("Diagrams/HBONE.excalidraw.md").unwrap();
+    let parsed = parse_excalidraw(&rd.rel_path, &rd.content).unwrap();
+
+    // Z-order check: outer -> middle -> inner
+    let shape_ids: Vec<&str> = parsed
+        .scene
+        .elements
+        .iter()
+        .filter(|e| e.element_type == "rectangle")
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(shape_ids, vec!["l3", "tls", "h2_data", "h2_ack"]);
+
+    let h2_ack = parsed
+        .scene
+        .elements
+        .iter()
+        .find(|e| e.id == "h2_ack")
+        .unwrap();
+    assert!((h2_ack.x - 420.0).abs() < 0.01);
+    assert!((h2_ack.y - 190.0).abs() < 0.01);
+    assert!((h2_ack.width - 220.0).abs() < 0.01);
+    assert!((h2_ack.height - 90.0).abs() < 0.01);
+    assert_eq!(h2_ack.stroke_style, "dotted");
+    assert_eq!(h2_ack.fill_style, "cross-hatch");
+    assert!((h2_ack.opacity - 90.0).abs() < 0.01);
+
+    let png = render_excalidraw_with_companions(
+        &jail,
+        "Diagrams/HBONE.excalidraw.md",
+        stat.mtime_ns,
+        &parsed,
+        None,
+        1200,
+    )
+    .unwrap();
+    assert!(png.png_bytes.starts_with(&[137, 80, 78, 71]));
 }

@@ -35,6 +35,7 @@ fn build_read_fixture_vault() -> (TestVault, String) {
                 frame: Some("Backend".into()),
                 link: Some("[[Engineering/Core]]".into()),
                 color: None,
+                ..Default::default()
             },
             ExcalidrawNodeSpec {
                 id: Some("store".into()),
@@ -43,6 +44,7 @@ fn build_read_fixture_vault() -> (TestVault, String) {
                 frame: Some("Backend".into()),
                 link: None,
                 color: None,
+                ..Default::default()
             },
         ],
         &[ExcalidrawEdgeSpec {
@@ -119,8 +121,9 @@ views:
         )
         .write_file(
             "Engineering/Graph.md",
-            "# Graph\nConnects notes and [[MissingTarget]].\n",
+            "# Graph\nConnects notes and [[KV Cache]].\n",
         )
+        .write_file("Concepts/KV_Cache.md", "# KV Cache\nKey-value attention cache.\n")
         .write_file("Misc/Orphan.md", "# Lonely Note\nNo links here.\n")
         .write_file(&today_daily, "# Daily Note\n- [ ] Review PRs\n")
         .write_file("Diagrams/Platform.excalidraw.md", &excalidraw)
@@ -161,13 +164,13 @@ fn e2e_mcp_read_only_stdio_server_tools_resources_prompts_and_visuals() {
     assert!(init_res["capabilities"]["resources"].is_object());
     assert!(init_res["capabilities"]["prompts"].is_object());
 
-    // 2. tools/list: exactly 7 read-only tools, all truthfully annotated with outputSchema
+    // 2. tools/list: exactly 9 read-only tools, all truthfully annotated with outputSchema
     let tools_resp = client.list_tools();
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(tools.len(), 7, "expected 7 read tools, got {tool_names:?}");
+    assert_eq!(tools.len(), 9, "expected 9 read tools, got {tool_names:?}");
     for expected in [
         "vault_overview",
         "read_note",
@@ -176,6 +179,8 @@ fn e2e_mcp_read_only_stdio_server_tools_resources_prompts_and_visuals() {
         "inspect_visual",
         "read_canvas",
         "query_base",
+        "workspace_query",
+        "tasks_and_reminders",
     ] {
         assert!(tool_names.contains(&expected), "missing {expected}");
     }
@@ -298,9 +303,56 @@ fn e2e_mcp_read_only_stdio_server_tools_resources_prompts_and_visuals() {
 
     let hybrid_res = client.call_tool(
         "search_vault",
-        json!({ "query": "API Server Vector Store", "mode": "hybrid", "tags": ["project"] }),
+        json!({ "query": "BM25F Bloom Engine", "mode": "hybrid", "tags": ["project"], "limit": 1 }),
     );
     assert!(!hybrid_res["result"]["isError"].as_bool().unwrap_or(false));
+    let hybrid_sc = &hybrid_res["result"]["structuredContent"];
+    let first_hit = &hybrid_sc["hits"][0];
+    assert!(
+        matches!(
+            first_hit["confidence"].as_str(),
+            Some("high" | "medium" | "low")
+        ),
+        "missing confidence: {first_hit}"
+    );
+    assert!(
+        first_hit["signals"].is_object(),
+        "missing signals: {first_hit}"
+    );
+
+    // Verify opaque cursor roundtrip + filter mismatch rejection in search_vault and vault_overview(tree)
+    let search_cursor = hybrid_sc["next_cursor"].as_str().unwrap().to_string();
+    assert!(
+        search_cursor.starts_with("v1."),
+        "expected opaque v1 cursor, got {search_cursor}"
+    );
+    let page2 = client.call_tool(
+        "search_vault",
+        json!({ "query": "BM25F Bloom Engine", "mode": "hybrid", "tags": ["project"], "limit": 1, "cursor": search_cursor }),
+    );
+    assert!(!page2["result"]["isError"].as_bool().unwrap_or(false));
+    let mismatch = client.call_tool(
+        "search_vault",
+        json!({ "query": "different query", "mode": "hybrid", "tags": ["project"], "limit": 1, "cursor": search_cursor }),
+    );
+    assert_eq!(mismatch["result"]["isError"].as_bool(), Some(true));
+
+    let tree_p1 = client.call_tool("vault_overview", json!({ "mode": "tree", "limit": 2 }));
+    let tree_cursor = tree_p1["result"]["structuredContent"]["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(tree_cursor.starts_with("v1."));
+    let tree_p2 = client.call_tool(
+        "vault_overview",
+        json!({ "mode": "tree", "limit": 2, "cursor": tree_cursor }),
+    );
+    assert!(!tree_p2["result"]["isError"].as_bool().unwrap_or(false));
+    let tree_bad = client.call_tool(
+        "vault_overview",
+        json!({ "mode": "tree", "depth": 4, "limit": 2, "cursor": tree_cursor }),
+    );
+    assert_eq!(tree_bad["result"]["isError"].as_bool(), Some(true));
 
     let sem_err = client.call_tool(
         "search_vault",
@@ -344,6 +396,21 @@ fn e2e_mcp_read_only_stdio_server_tools_resources_prompts_and_visuals() {
             Some(true),
             "query {q} failed"
         );
+        if q == "unresolved" {
+            let unres = r["result"]["structuredContent"]["unresolved"]
+                .as_array()
+                .unwrap();
+            let kv = unres
+                .iter()
+                .find(|u| u["target"].as_str() == Some("KV Cache"))
+                .expect("expected [[KV Cache]] unresolved link");
+            let suggestions = kv["suggestions"].as_array().unwrap();
+            assert_eq!(
+                suggestions[0]["rel_path"].as_str(),
+                Some("Concepts/KV_Cache.md")
+            );
+            assert_eq!(suggestions[0]["reason"].as_str(), Some("normalized_slug"));
+        }
     }
 
     // 7. inspect_visual: semantic Excalidraw, paired PNG + frame zoom, and SVG->PNG
