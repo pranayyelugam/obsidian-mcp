@@ -1,0 +1,52 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.pranayyelugam/obsidian-mcp",
+  "title": "Obsidian MCP",
+  "description": "Fast, secure, local-first Obsidian knowledgebase MCP server with hybrid RAG and Excalidraw support.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/pranayyelugam/obsidian-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "obsidian-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--vault",
+          "description": "Vault directory path (repeatable for multi-vault). Defaults to OBSIDIAN_VAULT_PATH or active vault in obsidian.json.",
+          "isRequired": false,
+          "valueHint": "/path/to/ObsidianVault"
+        },
+        {
+          "type": "named",
+          "name": "--read-only",
+          "description": "Enforce read-only mode (write tools are omitted from tools/list and rejected).",
+          "isRequired": false
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "OBSIDIAN_VAULT_PATH",
+          "description": "Fallback Obsidian vault path when --vault is not passed.",
+          "isRequired": false
+        }
+      ]
+    },
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/pranayyelugam/obsidian-mcp/releases/download/v0.1.0/obsidian-mcp-v0.1.0.mcpb",
+      "version": "0.1.0",
+      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

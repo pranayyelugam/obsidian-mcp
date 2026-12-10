@@ -1,0 +1,112 @@
+{
+  "manifest_version": "0.3",
+  "name": "obsidian-mcp",
+  "display_name": "Obsidian MCP",
+  "version": "0.1.0",
+  "description": "Fast, secure, local-first Obsidian knowledgebase MCP server with Merkle trees, Bloom filters, hybrid SIMD RAG, and Excalidraw semantic/visual support.",
+  "author": {
+    "name": "obsidian-mcp contributors"
+  },
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pranayyelugam/obsidian-mcp"
+  },
+  "keywords": [
+    "obsidian",
+    "markdown",
+    "knowledge-base",
+    "rag",
+    "excalidraw",
+    "canvas",
+    "mcp"
+  ],
+  "server": {
+    "type": "binary",
+    "entry_point": "bin/obsidian-mcp",
+    "mcp_config": {
+      "command": "${__dirname}/bin/obsidian-mcp",
+      "args": [
+        "--vault",
+        "${user_config.vault_path}"
+      ],
+      "platform_overrides": {
+        "darwin": {
+          "command": "${__dirname}/bin/obsidian-mcp-darwin"
+        },
+        "linux": {
+          "command": "${__dirname}/bin/obsidian-mcp-linux"
+        },
+        "win32": {
+          "command": "${__dirname}/bin/obsidian-mcp-win32.exe"
+        }
+      }
+    }
+  },
+  "user_config": {
+    "vault_path": {
+      "type": "directory",
+      "title": "Obsidian Vault Directory",
+      "description": "Path to the local Obsidian vault directory to expose to MCP clients.",
+      "required": true
+    }
+  },
+  "tools": [
+    {
+      "name": "vault_overview",
+      "description": "Inspect vault overview: stats (default), directory tree, recent files, tags, frontmatter properties, configured vaults, or Merkle changes since a hash."
+    },
+    {
+      "name": "read_note",
+      "description": "Read a note, daily note, or batch of up to 20 notes with views (full, outline, frontmatter, section, lines) and optional graph links."
+    },
+    {
+      "name": "search_vault",
+      "description": "Search notes, diagrams, canvases, and bases via hybrid (BM25F + vector + graph), bm25, semantic, exact, or regex modes with folder/tag/frontmatter/task filters."
+    },
+    {
+      "name": "query_graph",
+      "description": "Query the vault knowledge graph: backlinks, outlinks (flat & grouped by source), neighborhood, orphans, hubs, unresolved links, or shortest_path."
+    },
+    {
+      "name": "inspect_visual",
+      "description": "Inspect an Excalidraw drawing (.excalidraw.md/.excalidraw) as a semantic graph with optional PNG rendering, or inspect a vault image (.png/.jpg/.webp/.gif/.svg rasterized to PNG) with embedding notes."
+    },
+    {
+      "name": "read_canvas",
+      "description": "Read an Obsidian JSON Canvas (.canvas) file as a semantic graph of nodes, edges, and referenced vault files, optionally including layout coordinates."
+    },
+    {
+      "name": "query_base",
+      "description": "Parse and evaluate an Obsidian Bases (.base) YAML view query over indexed vault notes with filtering, sorting, column projection, and pagination."
+    },
+    {
+      "name": "create_note",
+      "description": "Create a note or daily note with optional template substitution ({{date}}, {{time}}, {{title}}), frontmatter properties, and optimistic concurrency overwrite protection."
+    },
+    {
+      "name": "edit_note",
+      "description": "Edit an existing note or daily note using exact/regex replacement, heading/block section patching, append, or frontmatter-safe prepend."
+    },
+    {
+      "name": "update_frontmatter",
+      "description": "Set or delete YAML frontmatter properties and add or remove frontmatter tags and aliases atomically."
+    },
+    {
+      "name": "move_note",
+      "description": "Move or rename a note and rewrite incoming links across Markdown, Excalidraw, and Canvas files honoring Obsidian link settings, with optional dry_run preview."
+    },
+    {
+      "name": "delete_note",
+      "description": "Soft-delete a file to .trash/ (default), permanently delete a file when vault policy permits and confirm_path matches, or remove an empty directory (optionally pruning empty parent directories via cleanup_empty_parents)."
+    },
+    {
+      "name": "edit_excalidraw",
+      "description": "Create a new .excalidraw.md diagram from frames/nodes/edges or patch an existing .excalidraw.md diagram incrementally while preserving layout and compression."
+    },
+    {
+      "name": "edit_canvas",
+      "description": "Create or mutate an Obsidian JSON Canvas (.canvas) file with add_node, add_edge, update_node, remove_node, and remove_edge operations and non-overlapping auto-layout."
+    }
+  ]
+}

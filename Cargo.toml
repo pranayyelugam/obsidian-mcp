@@ -1,0 +1,66 @@
+[package]
+name = "obsidian-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Fast, secure, local-first Obsidian knowledgebase MCP server with Merkle trees, Bloom filters, hybrid SIMD RAG, and Excalidraw semantic/visual support"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pranayyelugam/obsidian-mcp"
+readme = "README.md"
+keywords = ["obsidian", "mcp", "rag", "excalidraw", "knowledge-base"]
+categories = ["command-line-utilities", "text-processing"]
+
+[dependencies]
+# Official Rust MCP SDK (default-features = false avoids unmaintained chrono)
+rmcp = { version = "3.13.0", default-features = false, features = ["server", "macros", "transport-io", "schemars", "base64"] }
+schemars = "1.2.3"
+
+# Async runtime
+tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "io-std", "sync", "signal"] }
+
+# Capability-based filesystem sandbox (>=4.0.3 fixes RUSTSEC-2026-0482)
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+
+# Cryptographic & fast hashing (>=1.8.7 fixes RUSTSEC-2026-0260 arrayref incident)
+blake3 = "1.8.9"
+sha2 = "0.11.3"
+rustc-hash = "2.1.4"
+
+# Safe YAML 1.2 & JSON serialization (>=1.0.157 fixes RUSTSEC-2026-0649/0650)
+serde-saphyr = "3.0.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+postcard = { version = "1.2.0", default-features = false, features = ["alloc", "use-std"] }
+
+# Markdown, linear-time regex, Unicode normalization, base64
+pulldown-cmark = "0.13.6"
+regex = "1.13.2"
+regex-syntax = "0.8.12"
+memchr = "2"
+unicode-normalization = "0.1.26"
+base64 = "0.22"
+
+# SIMD, parallelism, local static embeddings
+pulp = "0.22.3"
+rayon = "1.12.0"
+model2vec-rs = { version = "0.6.0", default-features = false, features = ["fancy-regex", "local-only"] }
+
+# Visual rendering & image resizing (pure Rust)
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+resvg = "0.51.0"
+
+# CLI, timestamps, OS paths, explicit model downloader
+clap = { version = "4.6.10", features = ["derive"] }
+jiff = "1.1.1"
+dirs = "7.0.0"
+ureq = "3.6.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3

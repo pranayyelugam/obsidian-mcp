@@ -1,0 +1,634 @@
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+const DOMAIN_CHUNK: &[u8] = b"v1:chunk\0";
+const DOMAIN_EMBED: &[u8] = b"v1:embed\0";
+const DOMAIN_FRONTMATTER: &[u8] = b"v1:frontmatter\0";
+const DOMAIN_FILE: &[u8] = b"v1:file\0";
+const DOMAIN_DIR: &[u8] = b"v1:dir\0";
+const DOMAIN_VAULT: &[u8] = b"v1:vault\0";
+
+/// Maximum number of Merkle snapshots retained in [`MerkleHistory`].
+pub const MAX_MERKLE_HISTORY: usize = 50;
+
+/// Per-chunk text input used to build a [`FileMerkleMeta`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkMerkleInput {
+    pub heading_path: String,
+    pub raw_text: String,
+    pub contextual_text: String,
+}
+
+/// Content-addressed Merkle metadata for a single vault file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMerkleMeta {
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub frontmatter_hash: [u8; 32],
+    pub chunk_hashes: Vec<[u8; 32]>,
+    pub embed_hashes: Vec<[u8; 32]>,
+    pub file_hash: [u8; 32],
+}
+
+/// Chunk-level change summary for a modified file between two snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChunkDiff {
+    pub rel_path: String,
+    pub changed_chunks: usize,
+    pub total_chunks: usize,
+}
+
+/// Immutable Merkle tree snapshot of the entire vault at a point in time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerkleTreeSnapshot {
+    pub root_hash: [u8; 32],
+    pub root_hex: String,
+    pub files: BTreeMap<String, FileMerkleMeta>,
+    pub dirs: BTreeMap<String, [u8; 32]>,
+    pub created_at_ns: i128,
+}
+
+/// Structural diff between two [`MerkleTreeSnapshot`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerkleDiffReport {
+    pub since_hash: String,
+    pub current_hash: String,
+    pub added_files: Vec<String>,
+    pub modified_files: Vec<FileChunkDiff>,
+    pub deleted_files: Vec<String>,
+    pub unchanged_files: usize,
+}
+
+/// Bounded ring buffer retaining up to 50 recent [`MerkleTreeSnapshot`]s.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MerkleHistory {
+    snapshots: VecDeque<MerkleTreeSnapshot>,
+}
+
+impl MerkleHistory {
+    /// Creates an empty [`MerkleHistory`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            snapshots: VecDeque::with_capacity(MAX_MERKLE_HISTORY),
+        }
+    }
+
+    /// Appends a snapshot, evicting the oldest entry if already at capacity (50).
+    pub fn push(&mut self, snap: MerkleTreeSnapshot) {
+        if self.snapshots.len() >= MAX_MERKLE_HISTORY {
+            self.snapshots.pop_front();
+        }
+        self.snapshots.push_back(snap);
+    }
+
+    /// Finds the most recent snapshot whose `root_hex` starts with `hash_prefix`.
+    /// Matching is ASCII case-insensitive; an empty prefix returns `None`.
+    #[must_use]
+    pub fn get_by_prefix(&self, hash_prefix: &str) -> Option<&MerkleTreeSnapshot> {
+        let prefix = hash_prefix.trim().to_ascii_lowercase();
+        if prefix.is_empty() {
+            return None;
+        }
+        self.snapshots
+            .iter()
+            .rev()
+            .find(|snap| snap.root_hex.starts_with(&prefix))
+    }
+
+    /// Returns the most recently pushed snapshot, if any.
+    #[must_use]
+    pub fn latest(&self) -> Option<&MerkleTreeSnapshot> {
+        self.snapshots.back()
+    }
+
+    /// Returns the number of snapshots currently stored.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.snapshots.len()
+    }
+
+    /// Returns `true` if no snapshots are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.snapshots.is_empty()
+    }
+}
+
+/// Encodes a 32-byte BLAKE3 digest as 64 lowercase hexadecimal characters.
+#[must_use]
+pub fn blake3_hex(hash: &[u8; 32]) -> String {
+    blake3::Hash::from_bytes(*hash).to_hex().to_string()
+}
+
+fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// Computes the domain-separated BLAKE3 hash of optional raw YAML frontmatter.
+#[must_use]
+pub fn hash_frontmatter(raw_fm: Option<&str>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_FRONTMATTER);
+    match raw_fm {
+        Some(fm) => {
+            hasher.update(&[1u8]);
+            update_len_prefixed(&mut hasher, fm.as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Computes the domain-separated BLAKE3 hash of a chunk's raw text.
+#[must_use]
+pub fn hash_chunk_content(raw_text: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_CHUNK);
+    update_len_prefixed(&mut hasher, raw_text.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Computes the domain-separated BLAKE3 embedding cache key for a chunk.
+#[must_use]
+pub fn hash_chunk_embed(model_id: &str, heading_path: &str, content_hash: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_EMBED);
+    update_len_prefixed(&mut hasher, model_id.as_bytes());
+    update_len_prefixed(&mut hasher, heading_path.as_bytes());
+    hasher.update(content_hash);
+    *hasher.finalize().as_bytes()
+}
+
+/// Builds a [`FileMerkleMeta`] from parsed frontmatter and chunk inputs.
+#[must_use]
+pub fn build_file_meta(
+    rel_path: &str,
+    size: u64,
+    mtime_ns: i128,
+    raw_fm: Option<&str>,
+    chunks: &[ChunkMerkleInput],
+    model_id: &str,
+) -> FileMerkleMeta {
+    let frontmatter_hash = hash_frontmatter(raw_fm);
+    let mut chunk_hashes = Vec::with_capacity(chunks.len());
+    let mut embed_hashes = Vec::with_capacity(chunks.len());
+
+    for chunk in chunks {
+        let content_hash = hash_chunk_content(&chunk.raw_text);
+        let embed_hash = hash_chunk_embed(model_id, &chunk.heading_path, &content_hash);
+        chunk_hashes.push(content_hash);
+        embed_hashes.push(embed_hash);
+    }
+
+    let mut file_hasher = blake3::Hasher::new();
+    file_hasher.update(DOMAIN_FILE);
+    file_hasher.update(&frontmatter_hash);
+    file_hasher.update(&(chunk_hashes.len() as u64).to_le_bytes());
+    for (ch, eh) in chunk_hashes.iter().zip(embed_hashes.iter()) {
+        file_hasher.update(ch);
+        file_hasher.update(eh);
+    }
+    let file_hash = *file_hasher.finalize().as_bytes();
+
+    FileMerkleMeta {
+        rel_path: rel_path.to_string(),
+        size,
+        mtime_ns,
+        frontmatter_hash,
+        chunk_hashes,
+        embed_hashes,
+        file_hash,
+    }
+}
+
+/// Builds a deterministic [`MerkleTreeSnapshot`] by hashing directories bottom-up
+/// in UTF-8 segment order and computing the vault root hash.
+#[must_use]
+pub fn build_merkle_snapshot(
+    files: BTreeMap<String, FileMerkleMeta>,
+    created_at_ns: i128,
+) -> MerkleTreeSnapshot {
+    // Map each directory path ("" for vault root) -> direct child files & subdirs.
+    let mut dir_files: HashMap<String, Vec<(String, [u8; 32])>> = HashMap::new();
+    let mut dir_subdirs: HashMap<String, BTreeMap<String, String>> = HashMap::new();
+    let mut all_dirs: Vec<String> = Vec::new();
+
+    for (rel_path, meta) in &files {
+        let clean = rel_path.trim_matches('/');
+        if let Some((parent, file_name)) = clean.rsplit_once('/') {
+            dir_files
+                .entry(parent.to_string())
+                .or_default()
+                .push((file_name.to_string(), meta.file_hash));
+
+            // Register every ancestor directory chain up to "".
+            let mut cur = parent;
+            while !cur.is_empty() {
+                let (anc_parent, seg) = match cur.rsplit_once('/') {
+                    Some((p, s)) => (p, s),
+                    None => ("", cur),
+                };
+                let sub_map = dir_subdirs.entry(anc_parent.to_string()).or_default();
+                let inserted_new = !sub_map.contains_key(seg);
+                if inserted_new {
+                    sub_map.insert(seg.to_string(), cur.to_string());
+                    all_dirs.push(cur.to_string());
+                }
+                cur = anc_parent;
+            }
+        } else {
+            dir_files
+                .entry(String::new())
+                .or_default()
+                .push((clean.to_string(), meta.file_hash));
+        }
+    }
+
+    // Sort directories deepest-first, then lexicographically by UTF-8 path for determinism.
+    all_dirs.sort_by(|a, b| {
+        let depth_a = a.bytes().filter(|&c| c == b'/').count();
+        let depth_b = b.bytes().filter(|&c| c == b'/').count();
+        depth_b.cmp(&depth_a).then_with(|| a.cmp(b))
+    });
+
+    let mut dirs: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    for dir_path in all_dirs {
+        let mut entries: Vec<(String, bool, [u8; 32])> = Vec::new();
+        if let Some(child_files) = dir_files.get(&dir_path) {
+            for (name, hash) in child_files {
+                entries.push((name.clone(), false, *hash));
+            }
+        }
+        if let Some(child_dirs) = dir_subdirs.get(&dir_path) {
+            for (seg, full_child) in child_dirs {
+                if let Some(&child_hash) = dirs.get(full_child) {
+                    entries.push((seg.clone(), true, child_hash));
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(DOMAIN_DIR);
+        update_len_prefixed(&mut hasher, dir_path.as_bytes());
+        hasher.update(&(entries.len() as u64).to_le_bytes());
+        for (name, is_dir, child_hash) in &entries {
+            hasher.update(&[u8::from(*is_dir)]);
+            update_len_prefixed(&mut hasher, name.as_bytes());
+            hasher.update(child_hash);
+        }
+        dirs.insert(dir_path, *hasher.finalize().as_bytes());
+    }
+
+    let mut root_entries: Vec<(String, bool, [u8; 32])> = Vec::new();
+    if let Some(root_files) = dir_files.get("") {
+        for (name, hash) in root_files {
+            root_entries.push((name.clone(), false, *hash));
+        }
+    }
+    if let Some(root_dirs) = dir_subdirs.get("") {
+        for (seg, full_child) in root_dirs {
+            if let Some(&child_hash) = dirs.get(full_child) {
+                root_entries.push((seg.clone(), true, child_hash));
+            }
+        }
+    }
+    root_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut vault_hasher = blake3::Hasher::new();
+    vault_hasher.update(DOMAIN_VAULT);
+    vault_hasher.update(&(root_entries.len() as u64).to_le_bytes());
+    for (name, is_dir, child_hash) in &root_entries {
+        vault_hasher.update(&[u8::from(*is_dir)]);
+        update_len_prefixed(&mut vault_hasher, name.as_bytes());
+        vault_hasher.update(child_hash);
+    }
+    let root_hash = *vault_hasher.finalize().as_bytes();
+    let root_hex = blake3_hex(&root_hash);
+
+    MerkleTreeSnapshot {
+        root_hash,
+        root_hex,
+        files,
+        dirs,
+        created_at_ns,
+    }
+}
+
+/// Finds the shallowest ancestor directory of `rel_path` whose Merkle hash is
+/// identical in both `old` and `new`, returning its trailing-slash prefix (`"dir/"`).
+fn unchanged_ancestor_prefix(
+    rel_path: &str,
+    old: &MerkleTreeSnapshot,
+    new: &MerkleTreeSnapshot,
+) -> Option<String> {
+    let clean = rel_path.trim_matches('/');
+    for (idx, ch) in clean.match_indices('/') {
+        let dir = &clean[..idx];
+        if !dir.is_empty()
+            && let (Some(old_h), Some(new_h)) = (old.dirs.get(dir), new.dirs.get(dir))
+            && old_h == new_h
+        {
+            return Some(format!("{dir}/"));
+        }
+        let _ = ch;
+    }
+    None
+}
+
+fn count_changed_chunks(old_chunks: &[[u8; 32]], new_chunks: &[[u8; 32]]) -> usize {
+    let mut old_counts: HashMap<&[u8; 32], usize> = HashMap::with_capacity(old_chunks.len());
+    for h in old_chunks {
+        *old_counts.entry(h).or_insert(0) += 1;
+    }
+    let mut new_counts: HashMap<&[u8; 32], usize> = HashMap::with_capacity(new_chunks.len());
+    for h in new_chunks {
+        *new_counts.entry(h).or_insert(0) += 1;
+    }
+
+    let added_or_modified: usize = new_counts
+        .iter()
+        .map(|(h, &new_c)| new_c.saturating_sub(old_counts.get(h).copied().unwrap_or(0)))
+        .sum();
+    let removed: usize = old_counts
+        .iter()
+        .map(|(h, &old_c)| old_c.saturating_sub(new_counts.get(h).copied().unwrap_or(0)))
+        .sum();
+
+    added_or_modified.max(removed)
+}
+
+/// Computes a structural diff between `old` and `new`, skipping identical
+/// directory subtrees whenever `old.dirs.get(d) == new.dirs.get(d)`.
+#[must_use]
+pub fn diff_snapshots(old: &MerkleTreeSnapshot, new: &MerkleTreeSnapshot) -> MerkleDiffReport {
+    if old.root_hash == new.root_hash {
+        return MerkleDiffReport {
+            since_hash: old.root_hex.clone(),
+            current_hash: new.root_hex.clone(),
+            added_files: Vec::new(),
+            modified_files: Vec::new(),
+            deleted_files: Vec::new(),
+            unchanged_files: new.files.len(),
+        };
+    }
+
+    let mut added_files = Vec::new();
+    let mut modified_files = Vec::new();
+    let mut deleted_files = Vec::new();
+    let mut unchanged_files = 0usize;
+
+    let mut old_iter = old.files.iter().peekable();
+    let mut new_iter = new.files.iter().peekable();
+
+    loop {
+        match (old_iter.peek().copied(), new_iter.peek().copied()) {
+            (Some((old_path, old_meta)), Some((new_path, new_meta))) => {
+                match old_path.cmp(new_path) {
+                    std::cmp::Ordering::Equal => {
+                        if let Some(prefix) = unchanged_ancestor_prefix(old_path, old, new) {
+                            while old_iter.peek().is_some_and(|(k, _)| k.starts_with(&prefix))
+                                && new_iter.peek().is_some_and(|(k, _)| k.starts_with(&prefix))
+                            {
+                                old_iter.next();
+                                new_iter.next();
+                                unchanged_files += 1;
+                            }
+                            continue;
+                        }
+
+                        old_iter.next();
+                        new_iter.next();
+
+                        if old_meta.file_hash == new_meta.file_hash {
+                            unchanged_files += 1;
+                        } else {
+                            let changed_chunks = count_changed_chunks(
+                                &old_meta.chunk_hashes,
+                                &new_meta.chunk_hashes,
+                            );
+                            modified_files.push(FileChunkDiff {
+                                rel_path: new_path.clone(),
+                                changed_chunks,
+                                total_chunks: new_meta.chunk_hashes.len(),
+                            });
+                        }
+                    }
+                    std::cmp::Ordering::Less => {
+                        deleted_files.push(old_path.clone());
+                        old_iter.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        added_files.push(new_path.clone());
+                        new_iter.next();
+                    }
+                }
+            }
+            (Some((old_path, _)), None) => {
+                deleted_files.push(old_path.clone());
+                old_iter.next();
+            }
+            (None, Some((new_path, _))) => {
+                added_files.push(new_path.clone());
+                new_iter.next();
+            }
+            (None, None) => break,
+        }
+    }
+
+    MerkleDiffReport {
+        since_hash: old.root_hex.clone(),
+        current_hash: new.root_hex.clone(),
+        added_files,
+        modified_files,
+        deleted_files,
+        unchanged_files,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(heading: &str, raw: &str) -> ChunkMerkleInput {
+        ChunkMerkleInput {
+            heading_path: heading.to_string(),
+            raw_text: raw.to_string(),
+            contextual_text: format!("{heading}\n{raw}"),
+        }
+    }
+
+    #[test]
+    fn domain_separation_prevents_collisions() {
+        let fm_some_empty = hash_frontmatter(Some(""));
+        let fm_none = hash_frontmatter(None);
+        assert_ne!(fm_some_empty, fm_none);
+
+        let c_empty = hash_chunk_content("");
+        assert_ne!(c_empty, fm_some_empty);
+
+        let e1 = hash_chunk_embed("model-a", "H1", &c_empty);
+        let e2 = hash_chunk_embed("model-b", "H1", &c_empty);
+        let e3 = hash_chunk_embed("model-a", "H2", &c_empty);
+        assert_ne!(e1, e2);
+        assert_ne!(e1, e3);
+        assert_ne!(e1, c_empty);
+    }
+
+    #[test]
+    fn snapshot_is_deterministic_and_ignores_mtime() {
+        let m1 = build_file_meta(
+            "notes/a.md",
+            120,
+            1000,
+            Some("title: A"),
+            &[chunk("Intro", "hello"), chunk("Body", "world")],
+            "minilm",
+        );
+        let m2 = build_file_meta(
+            "notes/b.md",
+            45,
+            2000,
+            None,
+            &[chunk("Top", "alpha")],
+            "minilm",
+        );
+        let mut map1 = BTreeMap::new();
+        map1.insert("notes/a.md".to_string(), m1.clone());
+        map1.insert("notes/b.md".to_string(), m2.clone());
+
+        let m1_newer = build_file_meta(
+            "notes/a.md",
+            120,
+            999_999_999,
+            Some("title: A"),
+            &[chunk("Intro", "hello"), chunk("Body", "world")],
+            "minilm",
+        );
+        let mut map2 = BTreeMap::new();
+        map2.insert("notes/b.md".to_string(), m2);
+        map2.insert("notes/a.md".to_string(), m1_newer);
+
+        let s1 = build_merkle_snapshot(map1, 1);
+        let s2 = build_merkle_snapshot(map2, 2);
+
+        assert_eq!(s1.root_hash, s2.root_hash);
+        assert_eq!(s1.root_hex, s2.root_hex);
+        assert_eq!(s1.root_hex.len(), 64);
+        assert_eq!(s1.dirs, s2.dirs);
+        assert!(s1.dirs.contains_key("notes"));
+    }
+
+    #[test]
+    fn diff_skips_identical_subtrees_and_counts_changed_chunks() {
+        let mut old_files = BTreeMap::new();
+        old_files.insert(
+            "archive/2025/a.md".to_string(),
+            build_file_meta("archive/2025/a.md", 10, 1, None, &[chunk("H1", "one")], "m"),
+        );
+        old_files.insert(
+            "archive/2025/b.md".to_string(),
+            build_file_meta("archive/2025/b.md", 10, 1, None, &[chunk("H1", "two")], "m"),
+        );
+        old_files.insert(
+            "active/note.md".to_string(),
+            build_file_meta(
+                "active/note.md",
+                50,
+                1,
+                Some("tags: [a]"),
+                &[chunk("H1", "c1"), chunk("H2", "c2"), chunk("H3", "c3")],
+                "m",
+            ),
+        );
+        old_files.insert(
+            "active/old.md".to_string(),
+            build_file_meta("active/old.md", 10, 1, None, &[chunk("H1", "bye")], "m"),
+        );
+
+        let mut new_files = old_files.clone();
+        new_files.remove("active/old.md");
+        new_files.insert(
+            "active/new.md".to_string(),
+            build_file_meta("active/new.md", 12, 2, None, &[chunk("H1", "hi")], "m"),
+        );
+        new_files.insert(
+            "active/note.md".to_string(),
+            build_file_meta(
+                "active/note.md",
+                52,
+                2,
+                Some("tags: [a]"),
+                &[
+                    chunk("H1", "c1"),
+                    chunk("H2", "c2-edited"),
+                    chunk("H3", "c3"),
+                ],
+                "m",
+            ),
+        );
+
+        let old_snap = build_merkle_snapshot(old_files, 100);
+        let new_snap = build_merkle_snapshot(new_files, 200);
+
+        assert_eq!(old_snap.dirs.get("archive"), new_snap.dirs.get("archive"));
+        assert_eq!(
+            old_snap.dirs.get("archive/2025"),
+            new_snap.dirs.get("archive/2025")
+        );
+        assert_ne!(old_snap.dirs.get("active"), new_snap.dirs.get("active"));
+
+        let diff = diff_snapshots(&old_snap, &new_snap);
+        assert_eq!(diff.added_files, vec!["active/new.md"]);
+        assert_eq!(diff.deleted_files, vec!["active/old.md"]);
+        assert_eq!(diff.unchanged_files, 2);
+        assert_eq!(
+            diff.modified_files,
+            vec![FileChunkDiff {
+                rel_path: "active/note.md".to_string(),
+                changed_chunks: 1,
+                total_chunks: 3,
+            }]
+        );
+    }
+
+    #[test]
+    fn history_ring_buffer_bounds_and_prefix_lookup() {
+        let mut hist = MerkleHistory::new();
+        assert!(hist.is_empty());
+        assert_eq!(hist.len(), 0);
+        assert!(hist.latest().is_none());
+
+        for i in 0..60u64 {
+            let mut files = BTreeMap::new();
+            files.insert(
+                "n.md".to_string(),
+                build_file_meta(
+                    "n.md",
+                    i,
+                    i128::from(i),
+                    None,
+                    &[chunk("H", &format!("body-{i}"))],
+                    "m",
+                ),
+            );
+            hist.push(build_merkle_snapshot(files, i128::from(i)));
+        }
+
+        assert_eq!(hist.len(), MAX_MERKLE_HISTORY);
+        assert!(!hist.is_empty());
+
+        let latest = hist.latest().expect("latest exists");
+        let prefix = &latest.root_hex[..8];
+        let found = hist.get_by_prefix(&prefix.to_uppercase()).expect("found");
+        assert_eq!(found.root_hash, latest.root_hash);
+        assert!(hist.get_by_prefix("").is_none());
+    }
+}

@@ -1,0 +1,1331 @@
+//! Read-only MCP tool implementations (`vault_overview`, `read_note`, `search_vault`,
+//! `query_graph`, `inspect_visual`, `read_canvas`, `query_base`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rmcp::{
+    ErrorData as McpError,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, ContentBlock},
+    tool, tool_router,
+};
+
+use crate::config::resolve_daily_note_path;
+use crate::error::{VaultError, VaultResult};
+use crate::index::VaultEngine;
+use crate::index::hybrid::{SearchFilters, SearchMode, SearchRequest};
+use crate::mcp::server::ObsidianServer;
+use crate::mcp::types::{
+    GraphBacklinkDto, GraphOutlinkDto, GraphQueryType, HubEntryDto, InspectVisualOutput,
+    InspectVisualParams, NoteLinksDto, PropertySchemaEntryDto, QueryBaseOutput, QueryBaseParams,
+    QueryGraphOutput, QueryGraphParams, ReadCanvasOutput, ReadCanvasParams, ReadNoteItemDto,
+    ReadNoteOutput, ReadNoteParams, ReadNoteView, RecentFileDto, SearchVaultOutput,
+    SearchVaultParams, SectionTargetType, TagCountDto, TreeEntryDto, UnresolvedLinkDto,
+    VaultOverviewMode, VaultOverviewOutput, VaultOverviewParams, VisualKindDto,
+};
+use crate::parsers::base::{evaluate_base_view, parse_base};
+use crate::parsers::canvas::{parse_canvas, to_semantic};
+use crate::parsers::excalidraw::parse_excalidraw;
+use crate::parsers::markdown::{extract_section_text, parse_markdown_note};
+use crate::parsers::visual::{
+    MAX_VISUAL_LONG_EDGE, read_vault_image_as_png, render_excalidraw_with_companions,
+};
+use crate::security::VaultJail;
+
+const MAX_FULL_NOTE_CHARS: usize = 200_000;
+const MAX_BATCH_NOTE_PATHS: usize = 20;
+const DEFAULT_OVERVIEW_LIMIT: usize = 50;
+const DEFAULT_RECENT_LIMIT: usize = 20;
+const MAX_OVERVIEW_LIMIT: usize = 500;
+const DEFAULT_GRAPH_LIMIT: usize = 50;
+const MAX_GRAPH_LIMIT: usize = 500;
+const DEFAULT_BASE_LIMIT: usize = 50;
+const MAX_BASE_LIMIT: usize = 500;
+const MIN_VISUAL_PX: u32 = 200;
+const MAX_VISUAL_PX: u32 = 2048;
+
+#[tool_router(router = read_tool_router, vis = "pub(crate)")]
+impl ObsidianServer {
+    /// Inspect vault structure, statistics, recent files, tags, frontmatter properties,
+    /// configured vaults, or Merkle changes since a prior snapshot.
+    #[tool(
+        name = "vault_overview",
+        description = "Inspect vault overview: stats (default), directory tree, recent files, tags, frontmatter properties, configured vaults, or Merkle changes since a hash.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<VaultOverviewOutput>(),
+        annotations(
+            title = "Vault Overview",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn vault_overview(
+        &self,
+        Parameters(params): Parameters<VaultOverviewParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let mode = params.mode.unwrap_or(VaultOverviewMode::Stats);
+
+        if mode == VaultOverviewMode::Vaults {
+            let vaults = self.list_vault_infos();
+            let count = vaults.len();
+            let output = VaultOverviewOutput {
+                mode,
+                vault_name: None,
+                vault_hash: None,
+                tree: None,
+                total_entries: Some(count),
+                next_cursor: None,
+                recent: None,
+                stats: None,
+                tags: None,
+                properties: None,
+                vaults: Some(vaults),
+                changes: None,
+            };
+            return Self::ok_structured(&output, format!("Listed {count} configured vault(s)."));
+        }
+
+        let engine = match self.resolve_vault(params.vault.as_deref()) {
+            Ok(engine) => engine,
+            Err(err) => return Self::err_result(err),
+        };
+        let vault_name = engine.descriptor().name.clone();
+        let vault_hash = engine.vault_hash();
+
+        match mode {
+            VaultOverviewMode::Tree => {
+                let max_depth = params.depth.unwrap_or(2).clamp(1, 6);
+                let limit = params
+                    .limit
+                    .unwrap_or(DEFAULT_OVERVIEW_LIMIT)
+                    .clamp(1, MAX_OVERVIEW_LIMIT);
+                let offset = match parse_cursor_offset(params.cursor.as_deref()) {
+                    Ok(offset) => offset,
+                    Err(err) => return Self::err_result(err),
+                };
+
+                let mut entries = Vec::new();
+                let start_dir = params.folder.as_deref().unwrap_or("");
+                if let Err(err) =
+                    collect_tree_entries(engine.jail(), start_dir, 1, max_depth, &mut entries)
+                {
+                    return Self::err_result(err);
+                }
+
+                let total_entries = entries.len();
+                let page: Vec<TreeEntryDto> =
+                    entries.into_iter().skip(offset).take(limit).collect();
+                let next_idx = offset + page.len();
+                let next_cursor = (next_idx < total_entries).then(|| next_idx.to_string());
+                let returned = page.len();
+
+                let output = VaultOverviewOutput {
+                    mode,
+                    vault_name: Some(vault_name.clone()),
+                    vault_hash: Some(vault_hash),
+                    tree: Some(page),
+                    total_entries: Some(total_entries),
+                    next_cursor,
+                    recent: None,
+                    stats: None,
+                    tags: None,
+                    properties: None,
+                    vaults: None,
+                    changes: None,
+                };
+                Self::ok_structured(
+                    &output,
+                    format!(
+                        "Vault '{vault_name}' tree: returned {returned} of {total_entries} entries (depth <= {max_depth})."
+                    ),
+                )
+            }
+            VaultOverviewMode::Recent => {
+                let limit = params
+                    .limit
+                    .unwrap_or(DEFAULT_RECENT_LIMIT)
+                    .clamp(1, MAX_OVERVIEW_LIMIT);
+                let recent: Vec<RecentFileDto> = engine
+                    .recent_files(params.folder.as_deref(), limit)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                let count = recent.len();
+                let output = VaultOverviewOutput {
+                    mode,
+                    vault_name: Some(vault_name.clone()),
+                    vault_hash: Some(vault_hash),
+                    tree: None,
+                    total_entries: Some(count),
+                    next_cursor: None,
+                    recent: Some(recent),
+                    stats: None,
+                    tags: None,
+                    properties: None,
+                    vaults: None,
+                    changes: None,
+                };
+                Self::ok_structured(
+                    &output,
+                    format!("Vault '{vault_name}': {count} recent file(s)."),
+                )
+            }
+            VaultOverviewMode::Stats => {
+                let stats = engine.stats();
+                let summary = format!(
+                    "Vault '{vault_name}': {} notes, {} excalidraw, {} canvas, {} base, {} images, {} chunks.",
+                    stats.note_count,
+                    stats.excalidraw_count,
+                    stats.canvas_count,
+                    stats.base_count,
+                    stats.image_count,
+                    stats.chunk_count
+                );
+                let output = VaultOverviewOutput {
+                    mode,
+                    vault_name: Some(vault_name),
+                    vault_hash: Some(vault_hash),
+                    tree: None,
+                    total_entries: None,
+                    next_cursor: None,
+                    recent: None,
+                    stats: Some(stats.into()),
+                    tags: None,
+                    properties: None,
+                    vaults: None,
+                    changes: None,
+                };
+                Self::ok_structured(&output, summary)
+            }
+            VaultOverviewMode::Tags => {
+                let limit = params
+                    .limit
+                    .unwrap_or(DEFAULT_OVERVIEW_LIMIT)
+                    .clamp(1, MAX_OVERVIEW_LIMIT);
+                let tags: Vec<TagCountDto> = engine
+                    .list_tags(params.tag_prefix.as_deref(), limit)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                let count = tags.len();
+                let output = VaultOverviewOutput {
+                    mode,
+                    vault_name: Some(vault_name.clone()),
+                    vault_hash: Some(vault_hash),
+                    tree: None,
+                    total_entries: Some(count),
+                    next_cursor: None,
+                    recent: None,
+                    stats: None,
+                    tags: Some(tags),
+                    properties: None,
+                    vaults: None,
+                    changes: None,
+                };
+                Self::ok_structured(
+                    &output,
+                    format!("Vault '{vault_name}': {count} matching tag(s)."),
+                )
+            }
+            VaultOverviewMode::Properties => {
+                let limit = params
+                    .limit
+                    .unwrap_or(DEFAULT_OVERVIEW_LIMIT)
+                    .clamp(1, MAX_OVERVIEW_LIMIT);
+                let properties: Vec<PropertySchemaEntryDto> = engine
+                    .list_properties(limit)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                let count = properties.len();
+                let output = VaultOverviewOutput {
+                    mode,
+                    vault_name: Some(vault_name.clone()),
+                    vault_hash: Some(vault_hash),
+                    tree: None,
+                    total_entries: Some(count),
+                    next_cursor: None,
+                    recent: None,
+                    stats: None,
+                    tags: None,
+                    properties: Some(properties),
+                    vaults: None,
+                    changes: None,
+                };
+                Self::ok_structured(
+                    &output,
+                    format!("Vault '{vault_name}': {count} frontmatter property schema(s)."),
+                )
+            }
+            VaultOverviewMode::Changes => {
+                let diff = match engine.diff_since(params.since_hash.as_deref()) {
+                    Ok(report) => report,
+                    Err(err) => return Self::err_result(err),
+                };
+                let summary = format!(
+                    "Vault '{vault_name}' diff ({} -> {}): +{} added, ~{} modified, -{} deleted, {} unchanged.",
+                    short_hash_prefix(&diff.since_hash),
+                    short_hash_prefix(&diff.current_hash),
+                    diff.added_files.len(),
+                    diff.modified_files.len(),
+                    diff.deleted_files.len(),
+                    diff.unchanged_files
+                );
+                let output = VaultOverviewOutput {
+                    mode,
+                    vault_name: Some(vault_name),
+                    vault_hash: Some(vault_hash),
+                    tree: None,
+                    total_entries: None,
+                    next_cursor: None,
+                    recent: None,
+                    stats: None,
+                    tags: None,
+                    properties: None,
+                    vaults: None,
+                    changes: Some(diff.into()),
+                };
+                Self::ok_structured(&output, summary)
+            }
+            VaultOverviewMode::Vaults => unreachable!("handled before vault resolution"),
+        }
+    }
+
+    /// Read one note, a daily note, or up to 20 notes in batch with view projection.
+    #[tool(
+        name = "read_note",
+        description = "Read a note, daily note, or batch of up to 20 notes with views (full, outline, frontmatter, section, lines) and optional graph links.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<ReadNoteOutput>(),
+        annotations(
+            title = "Read Note",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn read_note(
+        &self,
+        Parameters(params): Parameters<ReadNoteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let engine = match self.resolve_vault(params.vault.as_deref()) {
+            Ok(engine) => engine,
+            Err(err) => return Self::err_result(err),
+        };
+
+        if let Err(err) = validate_read_note_params(&params) {
+            return Self::err_result(err);
+        }
+
+        let view = params.view.unwrap_or_default();
+        let vault_hash = engine.vault_hash();
+
+        if params.daily == Some(true) {
+            if params.path.is_some() || params.paths.is_some() {
+                return Self::err_result(VaultError::validation(
+                    "cannot specify 'path' or 'paths' when 'daily' is true",
+                ));
+            }
+            let today = jiff::ZonedDateTime::now().date();
+            let daily_path = match resolve_daily_note_path(
+                &engine.config().daily_notes,
+                params.date.as_deref(),
+                today,
+            ) {
+                Ok(p) => p,
+                Err(err) => return Self::err_result(err),
+            };
+            let item = match read_single_note_item(engine, &daily_path, &params) {
+                Ok(item) => item,
+                Err(err) => return Self::err_result(err),
+            };
+            let rel_path = item.rel_path.clone();
+            let output = ReadNoteOutput {
+                view,
+                vault_hash,
+                notes: vec![item],
+                error_count: 0,
+            };
+            return Self::ok_structured(&output, format!("Read daily note '{rel_path}'."));
+        }
+
+        if let Some(paths) = &params.paths {
+            if params.path.is_some() {
+                return Self::err_result(VaultError::validation(
+                    "cannot specify both 'path' and 'paths'",
+                ));
+            }
+            if paths.is_empty() {
+                return Self::err_result(VaultError::validation(
+                    "'paths' must contain at least one note path",
+                ));
+            }
+            if paths.len() > MAX_BATCH_NOTE_PATHS {
+                return Self::err_result(VaultError::limit_exceeded(format!(
+                    "batch 'paths' exceeds maximum of {MAX_BATCH_NOTE_PATHS} notes"
+                )));
+            }
+
+            let mut notes = Vec::with_capacity(paths.len());
+            let mut error_count = 0_usize;
+            for raw_path in paths {
+                match read_single_note_item(engine, raw_path, &params) {
+                    Ok(item) => notes.push(item),
+                    Err(err) => {
+                        error_count += 1;
+                        notes.push(ReadNoteItemDto {
+                            rel_path: raw_path.clone(),
+                            content_hash: None,
+                            size: None,
+                            mtime_ns: None,
+                            content: None,
+                            truncated: None,
+                            start_line: None,
+                            end_line: None,
+                            total_lines: None,
+                            title: None,
+                            frontmatter: None,
+                            raw_frontmatter: None,
+                            frontmatter_keys: None,
+                            headings: None,
+                            blocks: None,
+                            task_count: None,
+                            open_task_count: None,
+                            completed_task_count: None,
+                            tags: None,
+                            aliases: None,
+                            links: None,
+                            error: Some(err.to_string()),
+                            error_code: Some(err.code.to_string()),
+                        });
+                    }
+                }
+            }
+
+            let ok_count = notes.len() - error_count;
+            let output = ReadNoteOutput {
+                view,
+                vault_hash,
+                notes,
+                error_count,
+            };
+            return Self::ok_structured(
+                &output,
+                format!("Batch read: {ok_count} succeeded, {error_count} failed."),
+            );
+        }
+
+        let Some(path) = params.path.as_deref() else {
+            return Self::err_result(VaultError::validation(
+                "must specify 'path', 'paths', or 'daily: true'",
+            ));
+        };
+
+        let item = match read_single_note_item(engine, path, &params) {
+            Ok(item) => item,
+            Err(err) => return Self::err_result(err),
+        };
+        let rel_path = item.rel_path.clone();
+        let output = ReadNoteOutput {
+            view,
+            vault_hash,
+            notes: vec![item],
+            error_count: 0,
+        };
+        Self::ok_structured(&output, format!("Read note '{rel_path}'."))
+    }
+
+    /// Search the vault using hybrid RRF, BM25F, semantic vector similarity, exact substring,
+    /// or linear-time regex with metadata filters.
+    #[tool(
+        name = "search_vault",
+        description = "Search notes, diagrams, canvases, and bases via hybrid (BM25F + vector + graph), bm25, semantic, exact, or regex modes with folder/tag/frontmatter/task filters.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<SearchVaultOutput>(),
+        annotations(
+            title = "Search Vault",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn search_vault(
+        &self,
+        Parameters(params): Parameters<SearchVaultParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let engine = match self.resolve_vault(params.vault.as_deref()) {
+            Ok(engine) => engine,
+            Err(err) => return Self::err_result(err),
+        };
+
+        let mode: SearchMode = params.mode.unwrap_or_default().into();
+        let req = SearchRequest {
+            query: params.query,
+            mode,
+            filters: SearchFilters {
+                folder: params.folder,
+                tags: params.tags.unwrap_or_default(),
+                frontmatter: params.frontmatter.unwrap_or_default(),
+                doc_type: params.doc_type.map(Into::into),
+                tasks: params.tasks.map(Into::into),
+                modified_after: params.modified_after,
+                modified_before: params.modified_before,
+            },
+            limit: params.limit.unwrap_or(20),
+            cursor: params.cursor,
+            max_matches_per_file: params.max_matches_per_file.unwrap_or(5),
+            include_snippets: params.include_snippets.unwrap_or(true),
+        };
+
+        let resp = match engine.search(&req) {
+            Ok(resp) => resp,
+            Err(err) => return Self::err_result(err),
+        };
+
+        let hit_count = resp.hits.len();
+        let total = resp.total_candidates;
+        let output: SearchVaultOutput = resp.into();
+        Self::ok_structured(
+            &output,
+            format!("Found {total} candidate(s); returning {hit_count} hit(s)."),
+        )
+    }
+
+    /// Query the vault link knowledge graph for backlinks, outlinks, k-hop neighborhoods,
+    /// orphans, hubs, unresolved links, or shortest paths.
+    #[tool(
+        name = "query_graph",
+        description = "Query the vault knowledge graph: backlinks, outlinks (flat & grouped by source), neighborhood, orphans, hubs, unresolved links, or shortest_path.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<QueryGraphOutput>(),
+        annotations(
+            title = "Query Knowledge Graph",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn query_graph(
+        &self,
+        Parameters(params): Parameters<QueryGraphParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let engine = match self.resolve_vault(params.vault.as_deref()) {
+            Ok(engine) => engine,
+            Err(err) => return Self::err_result(err),
+        };
+
+        let vault_hash = engine.vault_hash();
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_GRAPH_LIMIT)
+            .clamp(1, MAX_GRAPH_LIMIT);
+
+        match params.query {
+            GraphQueryType::Backlinks => {
+                let Some(path) = params.path.as_deref() else {
+                    return Self::err_result(VaultError::validation(
+                        "'path' is required for query='backlinks'",
+                    ));
+                };
+                let all = match engine.backlinks(path) {
+                    Ok(items) => items,
+                    Err(err) => return Self::err_result(err),
+                };
+                let total_count = all.len();
+                let backlinks: Vec<GraphBacklinkDto> =
+                    all.into_iter().take(limit).map(Into::into).collect();
+                let returned = backlinks.len();
+                let output = QueryGraphOutput {
+                    query: params.query,
+                    vault_hash,
+                    total_count: Some(total_count),
+                    backlinks: Some(backlinks),
+                    outlinks: None,
+                    outlinks_by_source: None,
+                    neighborhood: None,
+                    orphans: None,
+                    hubs: None,
+                    unresolved: None,
+                    shortest_path: None,
+                    path_found: None,
+                };
+                Self::ok_structured(
+                    &output,
+                    format!("'{path}': {returned} of {total_count} backlink(s)."),
+                )
+            }
+            GraphQueryType::Outlinks => {
+                let Some(path) = params.path.as_deref() else {
+                    return Self::err_result(VaultError::validation(
+                        "'path' is required for query='outlinks'",
+                    ));
+                };
+                let all = match engine.outlinks(path) {
+                    Ok(items) => items,
+                    Err(err) => return Self::err_result(err),
+                };
+                let total_count = all.len();
+                let outlinks: Vec<GraphOutlinkDto> =
+                    all.into_iter().take(limit).map(Into::into).collect();
+                let mut by_source: BTreeMap<String, Vec<GraphOutlinkDto>> = BTreeMap::new();
+                for link in &outlinks {
+                    by_source
+                        .entry(link.source.group_key())
+                        .or_default()
+                        .push(link.clone());
+                }
+                let returned = outlinks.len();
+                let output = QueryGraphOutput {
+                    query: params.query,
+                    vault_hash,
+                    total_count: Some(total_count),
+                    backlinks: None,
+                    outlinks: Some(outlinks),
+                    outlinks_by_source: Some(by_source),
+                    neighborhood: None,
+                    orphans: None,
+                    hubs: None,
+                    unresolved: None,
+                    shortest_path: None,
+                    path_found: None,
+                };
+                Self::ok_structured(
+                    &output,
+                    format!("'{path}': {returned} of {total_count} outlink(s)."),
+                )
+            }
+            GraphQueryType::Neighborhood => {
+                let Some(path) = params.path.as_deref() else {
+                    return Self::err_result(VaultError::validation(
+                        "'path' is required for query='neighborhood'",
+                    ));
+                };
+                let hops = params.hops.unwrap_or(1).clamp(1, 3);
+                let hood = match engine.neighborhood(path, hops, limit) {
+                    Ok(h) => h,
+                    Err(err) => return Self::err_result(err),
+                };
+                let node_count = hood.nodes.len();
+                let edge_count = hood.edges.len();
+                let output = QueryGraphOutput {
+                    query: params.query,
+                    vault_hash,
+                    total_count: Some(node_count),
+                    backlinks: None,
+                    outlinks: None,
+                    outlinks_by_source: None,
+                    neighborhood: Some(hood.into()),
+                    orphans: None,
+                    hubs: None,
+                    unresolved: None,
+                    shortest_path: None,
+                    path_found: None,
+                };
+                Self::ok_structured(
+                    &output,
+                    format!(
+                        "Neighborhood of '{path}' ({hops} hop(s)): {node_count} node(s), {edge_count} edge(s)."
+                    ),
+                )
+            }
+            GraphQueryType::Orphans => {
+                let all = engine.orphans();
+                let total_count = all.len();
+                let orphans: Vec<String> = all.into_iter().take(limit).collect();
+                let returned = orphans.len();
+                let output = QueryGraphOutput {
+                    query: params.query,
+                    vault_hash,
+                    total_count: Some(total_count),
+                    backlinks: None,
+                    outlinks: None,
+                    outlinks_by_source: None,
+                    neighborhood: None,
+                    orphans: Some(orphans),
+                    hubs: None,
+                    unresolved: None,
+                    shortest_path: None,
+                    path_found: None,
+                };
+                Self::ok_structured(
+                    &output,
+                    format!("Orphans: returning {returned} of {total_count} isolated document(s)."),
+                )
+            }
+            GraphQueryType::Hubs => {
+                let hubs: Vec<HubEntryDto> =
+                    engine.hubs(limit).into_iter().map(Into::into).collect();
+                let count = hubs.len();
+                let output = QueryGraphOutput {
+                    query: params.query,
+                    vault_hash,
+                    total_count: Some(count),
+                    backlinks: None,
+                    outlinks: None,
+                    outlinks_by_source: None,
+                    neighborhood: None,
+                    orphans: None,
+                    hubs: Some(hubs),
+                    unresolved: None,
+                    shortest_path: None,
+                    path_found: None,
+                };
+                Self::ok_structured(&output, format!("Top {count} hub document(s)."))
+            }
+            GraphQueryType::Unresolved => {
+                let all = engine.unresolved();
+                let total_count = all.len();
+                let unresolved: Vec<UnresolvedLinkDto> =
+                    all.into_iter().take(limit).map(Into::into).collect();
+                let returned = unresolved.len();
+                let output = QueryGraphOutput {
+                    query: params.query,
+                    vault_hash,
+                    total_count: Some(total_count),
+                    backlinks: None,
+                    outlinks: None,
+                    outlinks_by_source: None,
+                    neighborhood: None,
+                    orphans: None,
+                    hubs: None,
+                    unresolved: Some(unresolved),
+                    shortest_path: None,
+                    path_found: None,
+                };
+                Self::ok_structured(
+                    &output,
+                    format!("Unresolved links: returning {returned} of {total_count} link(s)."),
+                )
+            }
+            GraphQueryType::ShortestPath => {
+                let Some(from) = params.path.as_deref() else {
+                    return Self::err_result(VaultError::validation(
+                        "'path' is required as the source for query='shortest_path'",
+                    ));
+                };
+                let Some(to) = params.to.as_deref() else {
+                    return Self::err_result(VaultError::validation(
+                        "'to' is required as the target for query='shortest_path'",
+                    ));
+                };
+                let path_opt = match engine.shortest_path(from, to) {
+                    Ok(p) => p,
+                    Err(err) => return Self::err_result(err),
+                };
+                let path_found = path_opt.is_some();
+                let summary = match &path_opt {
+                    Some(nodes) => format!(
+                        "Shortest path from '{from}' to '{to}' ({} step(s)): {}",
+                        nodes.len().saturating_sub(1),
+                        nodes.join(" -> ")
+                    ),
+                    None => format!("No path found between '{from}' and '{to}'."),
+                };
+                let output = QueryGraphOutput {
+                    query: params.query,
+                    vault_hash,
+                    total_count: path_opt.as_ref().map(Vec::len),
+                    backlinks: None,
+                    outlinks: None,
+                    outlinks_by_source: None,
+                    neighborhood: None,
+                    orphans: None,
+                    hubs: None,
+                    unresolved: None,
+                    shortest_path: path_opt,
+                    path_found: Some(path_found),
+                };
+                Self::ok_structured(&output, summary)
+            }
+        }
+    }
+
+    /// Inspect an Excalidraw diagram semantically (with optional PNG preview) or read/rasterize
+    /// a vault image (PNG, JPEG, WebP, GIF, or SVG rasterized to PNG) with embedding backlinks.
+    #[tool(
+        name = "inspect_visual",
+        description = "Inspect an Excalidraw drawing (.excalidraw.md/.excalidraw) as a semantic graph with optional PNG rendering, or inspect a vault image (.png/.jpg/.webp/.gif/.svg rasterized to PNG) with embedding notes.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<InspectVisualOutput>(),
+        annotations(
+            title = "Inspect Visual Asset",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn inspect_visual(
+        &self,
+        Parameters(params): Parameters<InspectVisualParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let engine = match self.resolve_vault(params.vault.as_deref()) {
+            Ok(engine) => engine,
+            Err(err) => return Self::err_result(err),
+        };
+
+        let vault_hash = engine.vault_hash();
+        let max_px = params
+            .max_px
+            .unwrap_or(MAX_VISUAL_LONG_EDGE)
+            .clamp(MIN_VISUAL_PX, MAX_VISUAL_PX);
+        let lower_path = params.path.trim().to_ascii_lowercase();
+
+        if lower_path.ends_with(".excalidraw.md") || lower_path.ends_with(".excalidraw") {
+            let read = match engine.jail().read_text(&params.path) {
+                Ok(r) => r,
+                Err(err) => return Self::err_result(err),
+            };
+            let parsed = match parse_excalidraw(&read.rel_path, &read.content) {
+                Ok(p) => p,
+                Err(err) => return Self::err_result(err),
+            };
+
+            let include_image = params.include_image.unwrap_or(false);
+            let rendered_opt = if include_image {
+                match render_excalidraw_with_companions(
+                    engine.jail(),
+                    &read.rel_path,
+                    read.mtime_ns,
+                    &parsed,
+                    params.frame.as_deref(),
+                    max_px,
+                ) {
+                    Ok(img) => Some(img),
+                    Err(err) => return Self::err_result(err),
+                }
+            } else {
+                None
+            };
+
+            let embedded_by = collect_visual_embedders(engine, &read.rel_path);
+            let node_count = parsed.graph.nodes.len();
+            let edge_count = parsed.graph.edges.len();
+            let frame_count = parsed.graph.frames.len();
+            let rel_path = read.rel_path.clone();
+
+            let mut output = InspectVisualOutput {
+                rel_path: read.rel_path,
+                kind: VisualKindDto::Excalidraw,
+                content_hash: read.content_hash,
+                vault_hash,
+                image_included: rendered_opt.is_some(),
+                image_width: rendered_opt.as_ref().map(|r| r.width),
+                image_height: rendered_opt.as_ref().map(|r| r.height),
+                image_source: rendered_opt.as_ref().map(|r| r.source.to_string()),
+                frames: Some(parsed.graph.frames.into_iter().map(Into::into).collect()),
+                nodes: Some(parsed.graph.nodes.into_iter().map(Into::into).collect()),
+                edges: Some(parsed.graph.edges.into_iter().map(Into::into).collect()),
+                standalone_text: Some(
+                    parsed
+                        .graph
+                        .standalone_text
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                ),
+                vault_links: Some(parsed.graph.vault_links),
+                mermaid: Some(parsed.graph.mermaid),
+                back_of_note: (!parsed.back_of_note.is_empty()).then_some(parsed.back_of_note),
+                embedded_by: Some(embedded_by),
+                size: Some(read.size),
+            };
+
+            let summary = format!(
+                "Excalidraw '{rel_path}': {frame_count} frame(s), {node_count} node(s), {edge_count} edge(s)."
+            );
+
+            if let Some(rendered) = rendered_opt {
+                let b64 = STANDARD.encode(&rendered.png_bytes);
+                return Self::ok_with_blocks(
+                    &output,
+                    vec![
+                        ContentBlock::text(summary),
+                        ContentBlock::image(b64, "image/png"),
+                    ],
+                );
+            }
+
+            output.image_included = false;
+            return Self::ok_structured(&output, summary);
+        }
+
+        if is_supported_image_ext(&lower_path) {
+            let stat = match engine.jail().stat(&params.path, true) {
+                Ok(s) => s,
+                Err(err) => return Self::err_result(err),
+            };
+            let include_image = params.include_image.unwrap_or(true);
+            let rendered = match read_vault_image_as_png(engine.jail(), &stat.rel_path, max_px) {
+                Ok(img) => img,
+                Err(err) => return Self::err_result(err),
+            };
+            let embedded_by = collect_visual_embedders(engine, &stat.rel_path);
+            let rel_path = stat.rel_path.clone();
+            let width = rendered.width;
+            let height = rendered.height;
+
+            let output = InspectVisualOutput {
+                rel_path: stat.rel_path,
+                kind: VisualKindDto::Image,
+                content_hash: stat.content_hash.unwrap_or_default(),
+                vault_hash,
+                image_included: include_image,
+                image_width: Some(width),
+                image_height: Some(height),
+                image_source: Some(rendered.source.to_string()),
+                frames: None,
+                nodes: None,
+                edges: None,
+                standalone_text: None,
+                vault_links: None,
+                mermaid: None,
+                back_of_note: None,
+                embedded_by: Some(embedded_by.clone()),
+                size: Some(stat.size),
+            };
+
+            let summary = format!(
+                "Image '{rel_path}' ({width}x{height} PNG, embedded by {} note(s)).",
+                embedded_by.len()
+            );
+
+            if include_image {
+                let b64 = STANDARD.encode(&rendered.png_bytes);
+                return Self::ok_with_blocks(
+                    &output,
+                    vec![
+                        ContentBlock::text(summary),
+                        ContentBlock::image(b64, "image/png"),
+                    ],
+                );
+            }
+
+            return Self::ok_structured(&output, summary);
+        }
+
+        Self::err_result(VaultError::validation(
+            "unsupported visual file type; expected .excalidraw.md, .excalidraw, .png, .jpg, .jpeg, .webp, .gif, or .svg",
+        ))
+    }
+
+    /// Read a JSON Canvas (`.canvas`) file as a compact semantic graph of nodes and edges.
+    #[tool(
+        name = "read_canvas",
+        description = "Read an Obsidian JSON Canvas (.canvas) file as a semantic graph of nodes, edges, and referenced vault files, optionally including layout coordinates.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<ReadCanvasOutput>(),
+        annotations(
+            title = "Read JSON Canvas",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn read_canvas(
+        &self,
+        Parameters(params): Parameters<ReadCanvasParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let engine = match self.resolve_vault(params.vault.as_deref()) {
+            Ok(engine) => engine,
+            Err(err) => return Self::err_result(err),
+        };
+
+        let read = match engine.jail().read_text(&params.path) {
+            Ok(r) => r,
+            Err(err) => return Self::err_result(err),
+        };
+
+        if !read.rel_path.to_ascii_lowercase().ends_with(".canvas") {
+            return Self::err_result(VaultError::validation(format!(
+                "'{}' is not a .canvas file",
+                read.rel_path
+            )));
+        }
+
+        let doc = match parse_canvas(&read.content) {
+            Ok(doc) => doc,
+            Err(err) => return Self::err_result(err),
+        };
+
+        let semantic = to_semantic(&doc, params.include_layout.unwrap_or(false));
+        let output = ReadCanvasOutput::from_semantic(
+            read.rel_path.clone(),
+            read.content_hash,
+            engine.vault_hash(),
+            semantic,
+        );
+        let summary = format!(
+            "Canvas '{}': {} node(s), {} edge(s), {} referenced file(s).",
+            output.rel_path,
+            output.node_count,
+            output.edge_count,
+            output.referenced_files.len()
+        );
+        Self::ok_structured(&output, summary)
+    }
+
+    /// Evaluate an Obsidian Bases (`.base`) view query over indexed vault notes.
+    #[tool(
+        name = "query_base",
+        description = "Parse and evaluate an Obsidian Bases (.base) YAML view query over indexed vault notes with filtering, sorting, column projection, and pagination.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<QueryBaseOutput>(),
+        annotations(
+            title = "Query Obsidian Base",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn query_base(
+        &self,
+        Parameters(params): Parameters<QueryBaseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let engine = match self.resolve_vault(params.vault.as_deref()) {
+            Ok(engine) => engine,
+            Err(err) => return Self::err_result(err),
+        };
+
+        let read = match engine.jail().read_text(&params.path) {
+            Ok(r) => r,
+            Err(err) => return Self::err_result(err),
+        };
+
+        if !read.rel_path.to_ascii_lowercase().ends_with(".base") {
+            return Self::err_result(VaultError::validation(format!(
+                "'{}' is not a .base file",
+                read.rel_path
+            )));
+        }
+
+        let base = match parse_base(&read.content) {
+            Ok(b) => b,
+            Err(err) => return Self::err_result(err),
+        };
+
+        let available_views: Vec<String> =
+            base.views.iter().filter_map(|v| v.name.clone()).collect();
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_BASE_LIMIT)
+            .clamp(1, MAX_BASE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
+        let records = engine.base_records();
+
+        let result =
+            match evaluate_base_view(&base, params.view.as_deref(), &records, limit, offset) {
+                Ok(res) => res,
+                Err(err) => return Self::err_result(err),
+            };
+
+        let row_count = result.rows.len();
+        let total_matches = result.total_matches;
+        let view_label = result
+            .view_name
+            .clone()
+            .unwrap_or_else(|| "(default)".to_string());
+
+        let output = QueryBaseOutput {
+            rel_path: read.rel_path.clone(),
+            content_hash: read.content_hash,
+            vault_hash: engine.vault_hash(),
+            view_name: result.view_name,
+            available_views,
+            total_matches,
+            columns: result.columns,
+            rows: result.rows.into_iter().map(Into::into).collect(),
+        };
+
+        Self::ok_structured(
+            &output,
+            format!(
+                "Base '{}' view '{view_label}': returned {row_count} of {total_matches} matching note(s).",
+                output.rel_path
+            ),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn parse_cursor_offset(cursor: Option<&str>) -> VaultResult<usize> {
+    match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => raw.parse::<usize>().map_err(|_| {
+            VaultError::validation(format!(
+                "invalid pagination cursor '{raw}'; expected a non-negative integer"
+            ))
+        }),
+        None => Ok(0),
+    }
+}
+
+fn short_hash_prefix(hash: &str) -> &str {
+    hash.get(..8).unwrap_or(hash)
+}
+
+fn collect_tree_entries(
+    jail: &VaultJail,
+    rel_dir: &str,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<TreeEntryDto>,
+) -> VaultResult<()> {
+    let entries = jail.list_dir_entries(rel_dir)?;
+    for entry in entries {
+        let is_dir = entry.is_dir;
+        let child_dir = entry.rel_path.clone();
+        out.push(TreeEntryDto::from_dir_entry(entry, depth));
+        if is_dir && depth < max_depth {
+            collect_tree_entries(jail, &child_dir, depth + 1, max_depth, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_read_note_params(params: &ReadNoteParams) -> VaultResult<()> {
+    let view = params.view.unwrap_or_default();
+    match view {
+        ReadNoteView::Section => {
+            if params.target_type.is_none() {
+                return Err(VaultError::validation(
+                    "'target_type' ('heading' or 'block') is required when view='section'",
+                ));
+            }
+            if params.target.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                return Err(VaultError::validation(
+                    "'target' is required when view='section'",
+                ));
+            }
+        }
+        ReadNoteView::Lines => {
+            if params.start_line == Some(0) || params.end_line == Some(0) {
+                return Err(VaultError::validation(
+                    "line numbers are 1-based and must be >= 1",
+                ));
+            }
+            if let (Some(start), Some(end)) = (params.start_line, params.end_line)
+                && start > end
+            {
+                return Err(VaultError::validation(
+                    "'start_line' must not exceed 'end_line'",
+                ));
+            }
+        }
+        ReadNoteView::Full | ReadNoteView::Outline | ReadNoteView::Frontmatter => {}
+    }
+    Ok(())
+}
+
+fn read_single_note_item(
+    engine: &VaultEngine,
+    raw_path: &str,
+    params: &ReadNoteParams,
+) -> VaultResult<ReadNoteItemDto> {
+    let read = engine.jail().read_text(raw_path)?;
+    let view = params.view.unwrap_or_default();
+    let lines = split_lines_preserving_trailing(&read.content);
+    let total_lines = lines.len();
+
+    let links = if params.include_links == Some(true) {
+        let outlinks: Vec<GraphOutlinkDto> = engine
+            .outlinks(&read.rel_path)
+            .unwrap_or_default()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let backlinks: Vec<GraphBacklinkDto> = engine
+            .backlinks(&read.rel_path)
+            .unwrap_or_default()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        Some(NoteLinksDto {
+            outlink_count: outlinks.len(),
+            backlink_count: backlinks.len(),
+            outlinks,
+            backlinks,
+        })
+    } else {
+        None
+    };
+
+    let mut item = ReadNoteItemDto {
+        rel_path: read.rel_path.clone(),
+        content_hash: Some(read.content_hash),
+        size: Some(read.size),
+        mtime_ns: Some(read.mtime_ns),
+        content: None,
+        truncated: None,
+        start_line: None,
+        end_line: None,
+        total_lines: Some(total_lines),
+        title: None,
+        frontmatter: None,
+        raw_frontmatter: None,
+        frontmatter_keys: None,
+        headings: None,
+        blocks: None,
+        task_count: None,
+        open_task_count: None,
+        completed_task_count: None,
+        tags: None,
+        aliases: None,
+        links,
+        error: None,
+        error_code: None,
+    };
+
+    match view {
+        ReadNoteView::Full => {
+            let (content, truncated) = truncate_chars(&read.content, MAX_FULL_NOTE_CHARS);
+            item.content = Some(content);
+            item.truncated = Some(truncated);
+        }
+        ReadNoteView::Outline => {
+            let parsed = parse_markdown_note(&read.rel_path, &read.content)?;
+            let mut fm_keys: Vec<String> = parsed
+                .frontmatter
+                .as_ref()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            fm_keys.sort();
+
+            let task_count = parsed.tasks.len();
+            let completed_task_count = parsed.tasks.iter().filter(|t| t.completed).count();
+            let open_task_count = task_count - completed_task_count;
+
+            item.title = Some(parsed.title);
+            item.frontmatter_keys = Some(fm_keys);
+            item.headings = Some(parsed.headings.into_iter().map(Into::into).collect());
+            item.blocks = Some(parsed.blocks.into_iter().map(Into::into).collect());
+            item.task_count = Some(task_count);
+            item.open_task_count = Some(open_task_count);
+            item.completed_task_count = Some(completed_task_count);
+            item.tags = Some(parsed.tags);
+            item.aliases = Some(parsed.aliases);
+        }
+        ReadNoteView::Frontmatter => {
+            let parsed = parse_markdown_note(&read.rel_path, &read.content)?;
+            let fm_map = parsed
+                .frontmatter
+                .map(|m| m.into_iter().collect::<BTreeMap<_, _>>());
+            item.frontmatter = fm_map;
+            item.raw_frontmatter = parsed.raw_frontmatter;
+        }
+        ReadNoteView::Section => {
+            let target_type = match params.target_type {
+                Some(SectionTargetType::Heading) => "heading",
+                Some(SectionTargetType::Block) => "block",
+                None => {
+                    return Err(VaultError::validation(
+                        "'target_type' ('heading' or 'block') is required when view='section'",
+                    ));
+                }
+            };
+            let target = params
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| {
+                    VaultError::validation("'target' is required when view='section'")
+                })?;
+
+            let parsed = parse_markdown_note(&read.rel_path, &read.content)?;
+            let (start_line, end_line, section_text) =
+                extract_section_text(&parsed, &read.content, target_type, target)?;
+            item.content = Some(section_text);
+            item.start_line = Some(start_line);
+            item.end_line = Some(end_line);
+        }
+        ReadNoteView::Lines => {
+            let start = params.start_line.unwrap_or(1);
+            if total_lines == 0 {
+                if start > 1 {
+                    return Err(VaultError::validation(format!(
+                        "start_line {start} exceeds file line count (0)"
+                    )));
+                }
+                item.content = Some(String::new());
+                item.start_line = Some(1);
+                item.end_line = Some(0);
+            } else {
+                if start > total_lines {
+                    return Err(VaultError::validation(format!(
+                        "start_line {start} exceeds file line count ({total_lines})"
+                    )));
+                }
+                let end = params.end_line.unwrap_or(total_lines).min(total_lines);
+                item.content = Some(lines[start - 1..end].join("\n"));
+                item.start_line = Some(start);
+                item.end_line = Some(end);
+            }
+        }
+    }
+
+    Ok(item)
+}
+
+fn split_lines_preserving_trailing(raw: &str) -> Vec<String> {
+    let s = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let body = s.strip_suffix('\n').unwrap_or(s);
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    if s == "\n" || s == "\r\n" {
+        return vec![String::new()];
+    }
+    body.split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (text[..byte_idx].to_string(), true),
+        None => (text.to_string(), false),
+    }
+}
+
+fn is_supported_image_ext(lower_path: &str) -> bool {
+    lower_path.ends_with(".png")
+        || lower_path.ends_with(".jpg")
+        || lower_path.ends_with(".jpeg")
+        || lower_path.ends_with(".webp")
+        || lower_path.ends_with(".gif")
+        || lower_path.ends_with(".svg")
+}
+
+fn collect_visual_embedders(engine: &VaultEngine, rel_path: &str) -> Vec<String> {
+    let mut sources = BTreeSet::new();
+    if let Ok(backlinks) = engine.backlinks(rel_path) {
+        for bl in backlinks {
+            sources.insert(bl.source_path);
+        }
+    }
+
+    // Binary images are stored outside graph document nodes, so their embeds appear in unresolved links.
+    let rel_lower = rel_path.to_lowercase();
+    let basename_lower = rel_lower.rsplit('/').next().unwrap_or(&rel_lower);
+    for link in engine.unresolved() {
+        let target_clean = link
+            .target
+            .split_once('#')
+            .map_or(link.target.as_str(), |(left, _)| left)
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_lowercase();
+        if target_clean == rel_lower || target_clean == basename_lower {
+            sources.insert(link.source_path);
+        }
+    }
+
+    sources.into_iter().collect()
+}
