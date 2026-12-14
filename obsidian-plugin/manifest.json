@@ -1,0 +1,9 @@
+{
+  "id": "obsidian-mcp",
+  "name": "Obsidian MCP Workspace",
+  "version": "0.2.0",
+  "minAppVersion": "1.5.0",
+  "description": "Native interactive Kanban board, bi-temporal scratchpads, hybrid search dashboard, reminders, and knowledge graph powered by local obsidian-mcp.",
+  "author": "obsidian-mcp",
+  "isDesktopOnly": true
+}

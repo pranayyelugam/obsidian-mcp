@@ -1,0 +1,320 @@
+import * as path from "node:path";
+
+export type TaskStatus = "todo" | "in_progress" | "blocked" | "done" | "cancelled";
+export type TaskPriority = "low" | "medium" | "high" | "urgent";
+
+export interface SpaceDto {
+  id: string;
+  slug: string;
+  name: string;
+  description?: string;
+  archived: boolean;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ProjectDto {
+  id: string;
+  space_id: string;
+  parent_project_id?: string;
+  slug: string;
+  name: string;
+  description?: string;
+  status: "active" | "paused" | "archived";
+  include_subproject_tasks: boolean;
+  primary_notes: string[];
+  tags: string[];
+  archived: boolean;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface WorkIntervalDto {
+  started_at_ms: number;
+  ended_at_ms?: number;
+}
+
+export interface TaskDto {
+  id: string;
+  title: string;
+  description?: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  space_id?: string;
+  project_id?: string;
+  note_ref?: string;
+  tags: string[];
+  due_at_ms?: number;
+  estimated_mins?: number;
+  active_ms: number;
+  active_secs: number;
+  started_at_ms?: number;
+  completed_at_ms?: number;
+  intervals: WorkIntervalDto[];
+  blocked_by: string[];
+  created_at_ms: number;
+  updated_at_ms: number;
+  deleted: boolean;
+}
+
+export interface GraphNodeInput {
+  id: string;
+  label?: string;
+  in_degree?: number;
+  out_degree?: number;
+  total_degree?: number;
+  hop?: number;
+}
+
+export interface GraphEdgeInput {
+  from: string;
+  to: string;
+}
+
+export interface GraphLayoutNode extends GraphNodeInput {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+}
+
+export interface GraphLayoutResult {
+  nodes: GraphLayoutNode[];
+  edges: GraphEdgeInput[];
+  viewBox: { x: number; y: number; width: number; height: number };
+}
+
+/** Format a duration in whole seconds cleanly (`0s`, `45s`, `12m 05s`, `1h 23m`). */
+export function formatDurationSecs(totalSecs: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(totalSecs) ? totalSecs : 0));
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hours > 0) {
+    return `${hours}h ${String(mins).padStart(2, "0")}m`;
+  }
+  if (mins > 0) {
+    return `${mins}m ${String(secs).padStart(2, "0")}s`;
+  }
+  return `${secs}s`;
+}
+
+/**
+ * Compute live elapsed seconds for a task as of `nowMs`, combining closed intervals
+ * (`active_ms`) and any open `in_progress` interval (`started_at_ms`).
+ */
+export function effectiveActiveSecs(task: TaskDto, nowMs: number = Date.now()): number {
+  let ms = Math.max(0, task.active_ms || 0);
+  if (task.status === "in_progress") {
+    const openInterval = task.intervals.find((iv) => iv.ended_at_ms == null);
+    const openStart = openInterval?.started_at_ms ?? task.started_at_ms;
+    if (typeof openStart === "number" && Number.isFinite(openStart) && nowMs > openStart) {
+      ms += nowMs - openStart;
+    }
+  }
+  const computed = Math.floor(ms / 1000);
+  if (task.status !== "in_progress" && typeof task.active_secs === "number") {
+    return Math.max(computed, task.active_secs);
+  }
+  return computed;
+}
+
+/** Format a due timestamp relative to `nowMs` (`Due in 2h`, `Overdue 1d`, etc.). */
+export function formatDueLabel(
+  dueAtMs: number | undefined,
+  nowMs: number = Date.now(),
+): { text: string; overdue: boolean } | null {
+  if (typeof dueAtMs !== "number" || !Number.isFinite(dueAtMs)) {
+    return null;
+  }
+  const deltaMs = dueAtMs - nowMs;
+  const overdue = deltaMs < 0;
+  const absMins = Math.floor(Math.abs(deltaMs) / 60_000);
+  const absHours = Math.floor(absMins / 60);
+  const absDays = Math.floor(absHours / 24);
+
+  let span: string;
+  if (absMins < 60) {
+    span = `${Math.max(1, absMins)}m`;
+  } else if (absHours < 48) {
+    span = `${absHours}h`;
+  } else {
+    span = `${absDays}d`;
+  }
+
+  return {
+    text: overdue ? `Overdue ${span}` : `Due ${span}`,
+    overdue,
+  };
+}
+
+/**
+ * Build human-readable hierarchical project labels (e.g. `Personal / Health › Mom's Health`)
+ * keyed by `project.id`, guarded against cycles or missing parents.
+ */
+export function buildProjectHierarchyLabels(
+  spaces: SpaceDto[],
+  projects: ProjectDto[],
+): Map<string, string> {
+  const spaceById = new Map<string, SpaceDto>(spaces.map((s) => [s.id, s]));
+  const projectById = new Map<string, ProjectDto>(projects.map((p) => [p.id, p]));
+  const out = new Map<string, string>();
+
+  for (const proj of projects) {
+    const chain: string[] = [];
+    const visited = new Set<string>();
+    let cur: ProjectDto | undefined = proj;
+
+    while (cur && !visited.has(cur.id) && chain.length < 8) {
+      visited.add(cur.id);
+      chain.unshift(cur.name);
+      cur = cur.parent_project_id ? projectById.get(cur.parent_project_id) : undefined;
+    }
+
+    const spaceName = spaceById.get(proj.space_id)?.name;
+    const projectPath = chain.join(" › ");
+    out.set(proj.id, spaceName ? `${spaceName} / ${projectPath}` : projectPath);
+  }
+
+  return out;
+}
+
+/** Compute a deterministic force-directed SVG layout with rest-length springs and fit viewBox. */
+export function computeGraphLayout(
+  nodes: GraphNodeInput[],
+  edges: GraphEdgeInput[],
+): GraphLayoutResult {
+  const count = nodes.length;
+  const layoutNodes: GraphLayoutNode[] = nodes.map((n, i) => {
+    const angle = i * 2.399963229728653;
+    const radius = i === 0 && count > 3 ? 20 : 85 + Math.sqrt(i + 1) * 48;
+    return {
+      ...n,
+      x: Math.cos(angle) * radius,
+      y: Math.sin(angle) * radius,
+      vx: 0,
+      vy: 0,
+    };
+  });
+
+  const byId = new Map<string, GraphLayoutNode>(layoutNodes.map((n) => [n.id, n]));
+  const REST = 92;
+
+  for (let iter = 0; iter < 160; iter++) {
+    for (let i = 0; i < layoutNodes.length; i++) {
+      for (let j = i + 1; j < layoutNodes.length; j++) {
+        const a = layoutNodes[i];
+        const b = layoutNodes[j];
+        const dx = a.x - b.x || 0.1;
+        const dy = a.y - b.y || 0.1;
+        const d2 = dx * dx + dy * dy + 120;
+        const f = 14000 / d2;
+        const dist = Math.sqrt(d2);
+        const fx = (dx / dist) * f;
+        const fy = (dy / dist) * f;
+        a.vx += fx;
+        a.vy += fy;
+        b.vx -= fx;
+        b.vy -= fy;
+      }
+    }
+
+    for (const e of edges) {
+      const a = byId.get(e.from);
+      const b = byId.get(e.to);
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 0.1;
+      const sf = (dist - REST) * 0.055;
+      const fx = (dx / dist) * sf;
+      const fy = (dy / dist) * sf;
+      a.vx += fx;
+      a.vy += fy;
+      b.vx -= fx;
+      b.vy -= fy;
+    }
+
+    for (const n of layoutNodes) {
+      n.vx = (n.vx - n.x * 0.008) * 0.78;
+      n.vy = (n.vy - n.y * 0.008) * 0.78;
+      n.x += n.vx;
+      n.y += n.vy;
+    }
+  }
+
+  let viewBox = { x: -320, y: -210, width: 640, height: 420 };
+  if (layoutNodes.length > 0) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of layoutNodes) {
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.y > maxY) maxY = n.y;
+    }
+    const pad = 70;
+    const width = Math.max(320, maxX - minX + pad * 2);
+    const height = Math.max(220, maxY - minY + pad * 2);
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    viewBox = {
+      x: cx - width / 2,
+      y: cy - height / 2,
+      width,
+      height,
+    };
+  }
+
+  return { nodes: layoutNodes, edges: [...edges], viewBox };
+}
+
+/** Return deduplicated ordered candidate `obsidian-mcp` binary paths/names. */
+export function resolveBinaryCandidates(
+  configuredPath: string,
+  homeDir: string,
+  platform: string = process.platform,
+): string[] {
+  const exeName = platform === "win32" ? "obsidian-mcp.exe" : "obsidian-mcp";
+  const raw: string[] = [];
+
+  const trimmed = configuredPath.trim();
+  if (trimmed.length > 0) {
+    raw.push(trimmed);
+  }
+  raw.push(exeName);
+
+  if (homeDir.trim().length > 0) {
+    raw.push(path.join(homeDir, ".cargo", "bin", exeName));
+    raw.push(path.join(homeDir, ".local", "bin", exeName));
+  }
+
+  if (platform === "darwin") {
+    raw.push("/opt/homebrew/bin/obsidian-mcp");
+    raw.push("/usr/local/bin/obsidian-mcp");
+  } else if (platform !== "win32") {
+    raw.push("/usr/local/bin/obsidian-mcp");
+    raw.push("/usr/bin/obsidian-mcp");
+  }
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const candidate of raw) {
+    if (candidate && !seen.has(candidate)) {
+      seen.add(candidate);
+      out.push(candidate);
+    }
+  }
+  return out;
+}
+
+/** Slugify a user string for filenames when promoting scratchpads. */
+export function slugifyFilename(input: string): string {
+  const cleaned = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || "scratchpad-note";
+}

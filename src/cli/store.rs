@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -7,14 +6,95 @@ use serde::Serialize;
 use crate::config::discover_vaults;
 use crate::error::{VaultError, VaultResult};
 use crate::index::VaultEngine;
-use crate::index::vector::NoopEmbedder;
-use crate::mcp::types::{ReminderDto, StoreStatsDto, TaskDto, parse_timestamp_or_relative_ms};
+use crate::mcp::types::{
+    ProjectDto, ReminderDto, SpaceDto, StoreStatsDto, TaskDto, parse_timestamp_or_relative_ms,
+};
 use crate::security::VaultJail;
 use crate::store::projection::format_duration_ms;
 use crate::store::{
-    MergeReport, ReminderRecord, ReminderRecurrence, ReminderTrigger, StoreStats, TaskPriority,
-    TaskRecord, TaskStatus, now_epoch_ms,
+    MergeReport, ProjectRecord, ReminderRecord, ReminderRecurrence, ReminderTrigger, SpaceRecord,
+    StoreStats, TaskPriority, TaskRecord, TaskStatus, now_epoch_ms,
 };
+
+/// CLI arguments for `obsidian-mcp spaces`.
+#[derive(Debug, Clone, Args)]
+pub struct SpacesArgs {
+    #[command(subcommand)]
+    pub command: SpacesCommand,
+}
+
+/// Subcommands under `obsidian-mcp spaces`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum SpacesCommand {
+    /// List spaces stored in the vault.
+    List {
+        #[arg(long, value_name = "PATH")]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        include_archived: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new workspace space in the vault store.
+    Create {
+        name: String,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        no_projections: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// CLI arguments for `obsidian-mcp projects`.
+#[derive(Debug, Clone, Args)]
+pub struct ProjectsArgs {
+    #[command(subcommand)]
+    pub command: ProjectsCommand,
+}
+
+/// Subcommands under `obsidian-mcp projects`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ProjectsCommand {
+    /// List projects stored in the vault.
+    List {
+        #[arg(long, value_name = "PATH")]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        space: Option<String>,
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long)]
+        include_archived: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new project inside a workspace space.
+    Create {
+        name: String,
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long)]
+        include_subproject_tasks: bool,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        no_projections: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
 
 /// CLI arguments for `obsidian-mcp tasks`.
 #[derive(Debug, Clone, Args)]
@@ -131,6 +211,8 @@ pub enum RemindersCommand {
         #[arg(long)]
         on_project: Option<String>,
         #[arg(long)]
+        space: Option<String>,
+        #[arg(long)]
         task: Option<String>,
         #[arg(long)]
         lead_mins: Option<i32>,
@@ -188,6 +270,22 @@ pub enum StoreCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Reconcile Obsidian checkbox edits and generate Markdown projections in Spaces/.
+    Sync {
+        #[arg(long, value_name = "PATH")]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// JSON summary emitted by `obsidian-mcp store sync --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoreSyncOutput {
+    pub reconciled_tasks: usize,
+    pub files_written: usize,
+    pub files: Vec<String>,
+    pub merkle_hex: String,
 }
 
 /// JSON summary emitted by `obsidian-mcp store merge --json`.
@@ -216,7 +314,8 @@ impl StoreMergeOutput {
     }
 }
 
-/// Open a single resolved vault engine for CLI store operations.
+/// Open a single resolved vault engine cleanly in store-only mode for CLI store operations
+/// (skips full Markdown walk/parse/BM25/graph indexing).
 pub fn open_cli_vault(
     vault: Option<&Path>,
     read_only: bool,
@@ -230,15 +329,7 @@ pub fn open_cli_vault(
         .next()
         .ok_or_else(|| VaultError::not_found("No Obsidian vault resolved"))?;
 
-    VaultEngine::open_with_options(
-        &desc,
-        read_only,
-        false,
-        None,
-        Arc::new(NoopEmbedder),
-        false,
-        !no_projections,
-    )
+    VaultEngine::open_store_only(&desc, read_only, !no_projections)
 }
 
 /// Parse a CLI task status string (`todo`, `in_progress`, `blocked`, `done`, `cancelled`).
@@ -503,11 +594,17 @@ pub fn run_reminders(args: RemindersArgs) -> VaultResult<()> {
             at,
             on_note,
             on_project,
+            space,
             task,
             lead_mins,
             no_projections,
             json,
         } => {
+            if space.is_some() && on_project.is_none() {
+                return Err(VaultError::validation(
+                    "--space can only be used together with --on-project",
+                ));
+            }
             let spec = parse_reminder_trigger_spec(
                 at.as_deref(),
                 on_note.as_deref(),
@@ -536,7 +633,7 @@ pub fn run_reminders(args: RemindersArgs) -> VaultResult<()> {
                         None,
                     ),
                     ReminderTriggerSpec::OnProjectOpen { project } => {
-                        let resolved = store.get_project(project, None)?;
+                        let resolved = store.get_project(project, space.as_deref())?;
                         let project_id = resolved.id.clone();
                         (
                             ReminderTrigger::OnProjectOpen {
@@ -584,7 +681,7 @@ pub fn run_reminders(args: RemindersArgs) -> VaultResult<()> {
     }
 }
 
-/// Execute `obsidian-mcp store <status|compact|merge>`.
+/// Execute `obsidian-mcp store <status|compact|merge|sync>`.
 pub fn run_store(args: StoreArgs) -> VaultResult<()> {
     match args.command {
         StoreCommand::Status { vault, json } => {
@@ -642,6 +739,200 @@ pub fn run_store(args: StoreArgs) -> VaultResult<()> {
             }
             Ok(())
         }
+        StoreCommand::Sync { vault, json } => {
+            // Defer projection sync until sync_projections() so reconciled & written counts reflect all work.
+            let engine = open_cli_vault(vault.as_deref(), false, true)?;
+            let vault_name = engine.descriptor().name.clone();
+            let report = engine.sync_projections()?;
+            let merkle_hex = engine.with_store(|store| Ok(store.merkle_hex()))?;
+            if json {
+                print_json(&StoreSyncOutput {
+                    reconciled_tasks: report.reconciled_tasks,
+                    files_written: report.files_written,
+                    files: report.files,
+                    merkle_hex,
+                })?;
+            } else {
+                println!("Synced projections for vault '{vault_name}':");
+                println!("  Reconciled tasks: {}", report.reconciled_tasks);
+                println!("  Files written:    {}", report.files_written);
+                for file in &report.files {
+                    println!("    - {file}");
+                }
+                println!("  Merkle root:      {merkle_hex}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Execute `obsidian-mcp spaces <list|create>`.
+pub fn run_spaces(args: SpacesArgs) -> VaultResult<()> {
+    match args.command {
+        SpacesCommand::List {
+            vault,
+            include_archived,
+            json,
+        } => {
+            let engine = open_cli_vault(vault.as_deref(), true, true)?;
+            let spaces = engine.with_store(|store| {
+                Ok(store
+                    .list_spaces(include_archived)
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>())
+            })?;
+            if json {
+                let dtos: Vec<SpaceDto> = spaces.into_iter().map(Into::into).collect();
+                print_json(&dtos)?;
+            } else {
+                print_spaces_table(&spaces);
+            }
+            Ok(())
+        }
+        SpacesCommand::Create {
+            name,
+            slug,
+            description,
+            vault,
+            no_projections,
+            json,
+        } => {
+            let engine = open_cli_vault(vault.as_deref(), false, no_projections)?;
+            let desc = description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty());
+            let space = engine
+                .mutate_store(|store, _jail| store.create_space(&name, slug.as_deref(), desc))?;
+            if json {
+                print_json(&SpaceDto::from(space))?;
+            } else {
+                println!("Created space {} [{}] {}", space.id, space.slug, space.name);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Execute `obsidian-mcp projects <list|create>`.
+pub fn run_projects(args: ProjectsArgs) -> VaultResult<()> {
+    match args.command {
+        ProjectsCommand::List {
+            vault,
+            space,
+            parent,
+            include_archived,
+            json,
+        } => {
+            let engine = open_cli_vault(vault.as_deref(), true, true)?;
+            let (projects, parent_slugs) = engine.with_store(|store| {
+                let list = store
+                    .list_projects(space.as_deref(), None, parent.as_deref(), include_archived)?
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let slugs: std::collections::BTreeMap<String, String> = store
+                    .footer()
+                    .projects
+                    .iter()
+                    .map(|(id, p)| (id.clone(), p.slug.clone()))
+                    .collect();
+                Ok((list, slugs))
+            })?;
+            if json {
+                let dtos: Vec<ProjectDto> = projects.into_iter().map(Into::into).collect();
+                print_json(&dtos)?;
+            } else {
+                print_projects_table(&projects, &parent_slugs);
+            }
+            Ok(())
+        }
+        ProjectsCommand::Create {
+            name,
+            space,
+            parent,
+            include_subproject_tasks,
+            slug,
+            description,
+            vault,
+            no_projections,
+            json,
+        } => {
+            let engine = open_cli_vault(vault.as_deref(), false, no_projections)?;
+            let desc = description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty());
+            let project = engine.mutate_store(|store, _jail| {
+                store.create_project(
+                    &space,
+                    &name,
+                    slug.as_deref(),
+                    desc,
+                    vec![],
+                    vec![],
+                    parent.as_deref(),
+                    include_subproject_tasks,
+                )
+            })?;
+            if json {
+                print_json(&ProjectDto::from(project))?;
+            } else {
+                println!(
+                    "Created project {} [{} | status={}] {}",
+                    project.id, project.slug, project.status, project.name
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_spaces_table(spaces: &[SpaceRecord]) {
+    if spaces.is_empty() {
+        println!("No spaces found.");
+        return;
+    }
+
+    println!("{:<26}  {:<20}  {:<8}  NAME", "ID", "SLUG", "ARCHIVED");
+    for sp in spaces {
+        println!(
+            "{:<26}  {:<20}  {:<8}  {}",
+            sp.id,
+            sp.slug,
+            if sp.archived { "yes" } else { "no" },
+            sp.name
+        );
+    }
+}
+
+fn print_projects_table(
+    projects: &[ProjectRecord],
+    parent_slugs: &std::collections::BTreeMap<String, String>,
+) {
+    if projects.is_empty() {
+        println!("No projects found.");
+        return;
+    }
+
+    println!(
+        "{:<26}  {:<20}  {:<9}  {:<18}  {:<26}  NAME",
+        "ID", "SLUG", "STATUS", "PARENT", "SPACE_ID"
+    );
+    for pr in projects {
+        let parent_col = pr
+            .parent_project_id
+            .as_deref()
+            .and_then(|pid| parent_slugs.get(pid).map(String::as_str))
+            .unwrap_or("-");
+        println!(
+            "{:<26}  {:<20}  {:<9}  {:<18}  {:<26}  {}",
+            pr.id,
+            pr.slug,
+            pr.status.as_str(),
+            parent_col,
+            pr.space_id,
+            pr.name
+        );
     }
 }
 
@@ -796,6 +1087,8 @@ mod tests {
 
     #[derive(Debug, Subcommand)]
     enum TestSubcommand {
+        Spaces(SpacesArgs),
+        Projects(ProjectsArgs),
         Tasks(TasksArgs),
         Reminders(RemindersArgs),
         Store(StoreArgs),
@@ -942,6 +1235,105 @@ mod tests {
             }) => {
                 assert_eq!(from, PathBuf::from("/tmp/other.obsp"));
                 assert!(no_projections);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let sync_cmd =
+            TestCli::try_parse_from(["test", "store", "sync", "--vault", "/tmp/v", "--json"])
+                .expect("store sync");
+        match sync_cmd.cmd {
+            TestSubcommand::Store(StoreArgs {
+                command: StoreCommand::Sync { vault, json },
+            }) => {
+                assert_eq!(vault, Some(PathBuf::from("/tmp/v")));
+                assert!(json);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let sp_create = TestCli::try_parse_from([
+            "test",
+            "spaces",
+            "create",
+            "Learning",
+            "--slug",
+            "learning",
+            "--description",
+            "Study notes",
+            "--json",
+        ])
+        .expect("spaces create");
+        match sp_create.cmd {
+            TestSubcommand::Spaces(SpacesArgs {
+                command:
+                    SpacesCommand::Create {
+                        name,
+                        slug,
+                        description,
+                        json,
+                        ..
+                    },
+            }) => {
+                assert_eq!(name, "Learning");
+                assert_eq!(slug.as_deref(), Some("learning"));
+                assert_eq!(description.as_deref(), Some("Study notes"));
+                assert!(json);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let pr_create = TestCli::try_parse_from([
+            "test",
+            "projects",
+            "create",
+            "Mom",
+            "--space",
+            "personal",
+            "--parent",
+            "health",
+            "--include-subproject-tasks",
+            "--no-projections",
+        ])
+        .expect("projects create");
+        match pr_create.cmd {
+            TestSubcommand::Projects(ProjectsArgs {
+                command:
+                    ProjectsCommand::Create {
+                        name,
+                        space,
+                        parent,
+                        include_subproject_tasks,
+                        no_projections,
+                        ..
+                    },
+            }) => {
+                assert_eq!(name, "Mom");
+                assert_eq!(space, "personal");
+                assert_eq!(parent.as_deref(), Some("health"));
+                assert!(include_subproject_tasks);
+                assert!(no_projections);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let pr_list = TestCli::try_parse_from([
+            "test", "projects", "list", "--space", "personal", "--parent", "health", "--json",
+        ])
+        .expect("projects list");
+        match pr_list.cmd {
+            TestSubcommand::Projects(ProjectsArgs {
+                command:
+                    ProjectsCommand::List {
+                        space,
+                        parent,
+                        json,
+                        ..
+                    },
+            }) => {
+                assert_eq!(space.as_deref(), Some("personal"));
+                assert_eq!(parent.as_deref(), Some("health"));
+                assert!(json);
             }
             other => panic!("unexpected: {other:?}"),
         }

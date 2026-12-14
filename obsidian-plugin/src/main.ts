@@ -1,0 +1,436 @@
+import { FileSystemAdapter, Notice, Plugin, type WorkspaceLeaf } from "obsidian";
+import { effectiveActiveSecs, formatDurationSecs, type TaskDto } from "./helpers";
+import { CreateOrEditTaskModal, CreateReminderModal, CreateScratchpadModal } from "./modals";
+import { McpStdioClient, type McpNotificationEvent } from "./protocol";
+import { DEFAULT_SETTINGS, ObsidianMcpSettingTab, type ObsidianMcpSettings } from "./settings";
+import { VIEW_TYPE_DASHBOARD, WorkspaceDashboardView } from "./views/dashboard_view";
+import { GraphExplorerView, VIEW_TYPE_GRAPH } from "./views/graph_view";
+import { KanbanBoardView, VIEW_TYPE_KANBAN } from "./views/kanban_view";
+
+export default class ObsidianMcpPlugin extends Plugin {
+  settings: ObsidianMcpSettings = { ...DEFAULT_SETTINGS };
+  private client: McpStdioClient | null = null;
+  private statusBarEl: HTMLElement | null = null;
+  private activeTask: TaskDto | null = null;
+  private refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private unloading = false;
+
+  async onload(): Promise<void> {
+    this.unloading = false;
+    await this.loadSettings();
+
+    this.registerView(VIEW_TYPE_KANBAN, (leaf) => new KanbanBoardView(leaf, this));
+    this.registerView(VIEW_TYPE_DASHBOARD, (leaf) => new WorkspaceDashboardView(leaf, this));
+    this.registerView(VIEW_TYPE_GRAPH, (leaf) => new GraphExplorerView(leaf, this));
+
+    this.addRibbonIcon("kanban-square", "Open MCP Kanban Board", () => {
+      void this.activateKanban();
+    });
+    this.addRibbonIcon("layout-dashboard", "Open MCP Workspace Dashboard", () => {
+      void this.activateDashboard();
+    });
+    this.addRibbonIcon("git-fork", "Open MCP Knowledge Graph", () => {
+      void this.activateGraph();
+    });
+
+    this.addCommand({
+      id: "open-kanban-board",
+      name: "Open Kanban Board",
+      icon: "kanban-square",
+      callback: () => {
+        void this.activateKanban();
+      },
+    });
+
+    this.addCommand({
+      id: "open-workspace-dashboard",
+      name: "Open Workspace Dashboard",
+      icon: "layout-dashboard",
+      callback: () => {
+        void this.activateDashboard();
+      },
+    });
+
+    this.addCommand({
+      id: "open-knowledge-graph",
+      name: "Open Knowledge Graph",
+      icon: "git-fork",
+      callback: () => {
+        void this.activateGraph();
+      },
+    });
+
+    this.addCommand({
+      id: "new-task",
+      name: "New Task",
+      icon: "check-square",
+      callback: () => {
+        void this.openQuickTaskModal();
+      },
+    });
+
+    this.addCommand({
+      id: "new-scratchpad-entry",
+      name: "New Scratchpad Entry",
+      icon: "sticky-note",
+      callback: () => {
+        void this.openQuickScratchpadModal();
+      },
+    });
+
+    this.addCommand({
+      id: "new-reminder",
+      name: "New Reminder",
+      icon: "bell-plus",
+      callback: () => {
+        void this.openQuickReminderModal();
+      },
+    });
+
+    this.addCommand({
+      id: "sync-projections",
+      name: "Sync Markdown Boards",
+      icon: "refresh-cw",
+      callback: () => {
+        void this.runSyncProjections();
+      },
+    });
+
+    this.addCommand({
+      id: "graph-neighborhood-active-note",
+      name: "Open Graph Neighborhood for Active Note",
+      icon: "git-fork",
+      checkCallback: (checking) => {
+        const active = this.app.workspace.getActiveFile();
+        if (!active) return false;
+        if (!checking) {
+          void this.activateGraph(active.path);
+        }
+        return true;
+      },
+    });
+
+    this.addSettingTab(new ObsidianMcpSettingTab(this.app, this));
+
+    this.registerObsidianProtocolHandler("obsidian-mcp", (params) => {
+      void this.handleProtocolUri(params);
+    });
+
+    this.statusBarEl = this.addStatusBarItem();
+    this.statusBarEl.addClass("omcp-statusbar");
+    this.statusBarEl.addEventListener("click", () => {
+      void this.activateKanban();
+    });
+    this.updateStatusBar();
+
+    this.registerInterval(
+      window.setInterval(() => {
+        this.updateStatusBar();
+      }, 1000),
+    );
+
+    // Connect lazily in background without blocking Obsidian startup.
+    void this.ensureClient()
+      .then(() => this.syncActiveTimerStatus())
+      .catch(() => {
+        this.updateStatusBar();
+      });
+  }
+
+  onunload(): void {
+    this.unloading = true;
+    if (this.refreshDebounceTimer) {
+      clearTimeout(this.refreshDebounceTimer);
+      this.refreshDebounceTimer = null;
+    }
+    if (this.client) {
+      const c = this.client;
+      this.client = null;
+      void c.stop();
+    }
+  }
+
+  async loadSettings(): Promise<void> {
+    const raw = (await this.loadData()) as Partial<ObsidianMcpSettings> | null;
+    this.settings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
+  }
+
+  async saveSettings(): Promise<void> {
+    await this.saveData(this.settings);
+  }
+
+  getVaultBasePath(): string {
+    const adapter = this.app.vault.adapter;
+    if (
+      adapter instanceof FileSystemAdapter ||
+      typeof (adapter as FileSystemAdapter).getBasePath === "function"
+    ) {
+      return (adapter as FileSystemAdapter).getBasePath();
+    }
+    throw new Error("Obsidian MCP Workspace requires a desktop local filesystem vault.");
+  }
+
+  async ensureClient(): Promise<McpStdioClient> {
+    if (!this.client) {
+      this.client = this.createClient();
+    }
+    if (this.client.getState() !== "connected") {
+      await this.client.start();
+      this.reconnectAttempts = 0;
+    }
+    return this.client;
+  }
+
+  async reconnectClient(): Promise<McpStdioClient> {
+    if (this.client) {
+      await this.client.stop();
+      this.client = null;
+    }
+    this.reconnectAttempts = 0;
+    return this.ensureClient();
+  }
+
+  private createClient(): McpStdioClient {
+    const client = new McpStdioClient({
+      binaryPath: this.settings.binaryPath,
+      vaultPath: this.getVaultBasePath(),
+      autoSyncProjections: this.settings.autoSyncProjections,
+      modelDir: this.settings.modelDir,
+    });
+
+    client.onStateChange((state) => {
+      this.updateStatusBar();
+      if (state === "disconnected" && !this.unloading && this.reconnectAttempts < 3) {
+        this.reconnectAttempts += 1;
+        const delayMs = 800 * this.reconnectAttempts;
+        setTimeout(() => {
+          if (!this.unloading && this.client === client && client.getState() === "disconnected") {
+            void client.start().then(() => this.syncActiveTimerStatus()).catch(() => {});
+          }
+        }, delayMs);
+      }
+    });
+
+    client.onNotification((ev) => {
+      this.handleMcpNotification(ev);
+    });
+
+    return client;
+  }
+
+  private handleMcpNotification(ev: McpNotificationEvent): void {
+    if (ev.method === "notifications/message") {
+      const logger = typeof ev.params.logger === "string" ? ev.params.logger : "";
+      const data = ev.params.data as Record<string, unknown> | string | undefined;
+      let text = "";
+      if (typeof data === "string") {
+        text = data;
+      } else if (data && typeof data === "object") {
+        text =
+          (typeof data.message === "string" && data.message) ||
+          JSON.stringify(data);
+      }
+      if (logger === "obsidian-mcp.reminders" && this.settings.showReminderToasts && text) {
+        new Notice(`🔔 Reminder: ${text}`, 8000);
+        this.scheduleRefreshAllViews();
+      }
+      return;
+    }
+
+    if (ev.method === "notifications/resources/updated" && this.settings.refreshOnExternalChange) {
+      this.scheduleRefreshAllViews();
+    }
+  }
+
+  private scheduleRefreshAllViews(): void {
+    if (this.refreshDebounceTimer) {
+      clearTimeout(this.refreshDebounceTimer);
+    }
+    this.refreshDebounceTimer = setTimeout(() => {
+      this.refreshDebounceTimer = null;
+      void this.refreshAllViews();
+    }, 300);
+  }
+
+  async refreshAllViews(): Promise<void> {
+    await this.syncActiveTimerStatus();
+    const leaves: WorkspaceLeaf[] = [
+      ...this.app.workspace.getLeavesOfType(VIEW_TYPE_KANBAN),
+      ...this.app.workspace.getLeavesOfType(VIEW_TYPE_DASHBOARD),
+      ...this.app.workspace.getLeavesOfType(VIEW_TYPE_GRAPH),
+    ];
+
+    await Promise.all(
+      leaves.map(async (leaf) => {
+        const view = leaf.view;
+        if (
+          view instanceof KanbanBoardView ||
+          view instanceof WorkspaceDashboardView ||
+          view instanceof GraphExplorerView
+        ) {
+          await view.refresh();
+        }
+      }),
+    );
+  }
+
+  private async syncActiveTimerStatus(): Promise<void> {
+    if (!this.client || this.client.getState() !== "connected") {
+      this.activeTask = null;
+      this.updateStatusBar();
+      return;
+    }
+    try {
+      const res = await this.client.callTool<{ active_task?: TaskDto }>("tasks_and_reminders", {
+        action: "active_timer",
+      });
+      this.activeTask = res.active_task ?? null;
+    } catch {
+      this.activeTask = null;
+    }
+    this.updateStatusBar();
+  }
+
+  private updateStatusBar(): void {
+    if (!this.statusBarEl) return;
+    const state = this.client?.getState() ?? "disconnected";
+    if (state === "connected" && this.activeTask) {
+      const secs = effectiveActiveSecs(this.activeTask, Date.now());
+      this.statusBarEl.setText(`⏱ ${this.activeTask.title} (${formatDurationSecs(secs)})`);
+      return;
+    }
+    if (state === "connected") {
+      this.statusBarEl.setText("MCP ● Ready");
+    } else if (state === "connecting") {
+      this.statusBarEl.setText("MCP ◐ Connecting");
+    } else if (state === "error") {
+      this.statusBarEl.setText("MCP ✕ Error");
+    } else {
+      this.statusBarEl.setText("MCP ○ Idle");
+    }
+  }
+
+  private async activateLeaf(viewType: string): Promise<WorkspaceLeaf> {
+    const existing = this.app.workspace.getLeavesOfType(viewType);
+    if (existing.length > 0) {
+      this.app.workspace.revealLeaf(existing[0]);
+      return existing[0];
+    }
+    const leaf = this.app.workspace.getLeaf("tab");
+    await leaf.setViewState({ type: viewType, active: true });
+    this.app.workspace.revealLeaf(leaf);
+    return leaf;
+  }
+
+  async activateKanban(filter?: { space?: string; project?: string }): Promise<void> {
+    const leaf = await this.activateLeaf(VIEW_TYPE_KANBAN);
+    if (filter && leaf.view instanceof KanbanBoardView) {
+      await leaf.view.setFilter(filter);
+    }
+  }
+
+  async activateDashboard(): Promise<void> {
+    await this.activateLeaf(VIEW_TYPE_DASHBOARD);
+  }
+
+  async activateGraph(centerPath?: string): Promise<void> {
+    const leaf = await this.activateLeaf(VIEW_TYPE_GRAPH);
+    if (centerPath && leaf.view instanceof GraphExplorerView) {
+      await leaf.view.openCenter(centerPath, 1);
+    }
+  }
+
+  private async handleProtocolUri(params: Record<string, string>): Promise<void> {
+    const view = (params.view || "dashboard").toLowerCase();
+    if (view === "board" || view === "kanban") {
+      await this.activateKanban({
+        space: params.space || undefined,
+        project: params.project || undefined,
+      });
+    } else if (view === "graph") {
+      await this.activateGraph(params.path || undefined);
+    } else {
+      await this.activateDashboard();
+    }
+  }
+
+  private async openQuickTaskModal(): Promise<void> {
+    try {
+      const client = await this.ensureClient();
+      const [spacesRes, projectsRes] = await Promise.all([
+        client.listSpaces(false),
+        client.listProjects({ include_archived: false }),
+      ]);
+      const activeFile = this.app.workspace.getActiveFile()?.path;
+      new CreateOrEditTaskModal(this.app, {
+        client,
+        spaces: spacesRes.spaces ?? [],
+        projects: projectsRes.projects ?? [],
+        defaultNotePath: activeFile,
+        onSaved: () => this.refreshAllViews(),
+      }).open();
+    } catch (err) {
+      new Notice(`Cannot open task modal: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async openQuickScratchpadModal(): Promise<void> {
+    try {
+      const client = await this.ensureClient();
+      const [spacesRes, projectsRes] = await Promise.all([
+        client.listSpaces(false),
+        client.listProjects({ include_archived: false }),
+      ]);
+      const activeFile = this.app.workspace.getActiveFile()?.path;
+      new CreateScratchpadModal(
+        this.app,
+        client,
+        spacesRes.spaces ?? [],
+        projectsRes.projects ?? [],
+        undefined,
+        activeFile,
+        () => this.refreshAllViews(),
+      ).open();
+    } catch (err) {
+      new Notice(`Cannot open scratchpad modal: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async openQuickReminderModal(): Promise<void> {
+    try {
+      const client = await this.ensureClient();
+      const [spacesRes, projectsRes] = await Promise.all([
+        client.listSpaces(false),
+        client.listProjects({ include_archived: false }),
+      ]);
+      const activeFile = this.app.workspace.getActiveFile()?.path;
+      new CreateReminderModal(
+        this.app,
+        client,
+        spacesRes.spaces ?? [],
+        projectsRes.projects ?? [],
+        activeFile,
+        () => this.refreshAllViews(),
+      ).open();
+    } catch (err) {
+      new Notice(`Cannot open reminder modal: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async runSyncProjections(): Promise<void> {
+    try {
+      const client = await this.ensureClient();
+      const res = await client.syncProjections();
+      const sync = res.projection_sync;
+      new Notice(
+        sync
+          ? `Synced ${sync.reconciled_tasks} task(s), ${sync.files_written} file(s).`
+          : "Projections synced.",
+      );
+      await this.refreshAllViews();
+    } catch (err) {
+      new Notice(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}

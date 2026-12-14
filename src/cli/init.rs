@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{Args, ValueEnum};
@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{VaultError, VaultResult};
 
+const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Supported MCP client harnesses for `obsidian-mcp init`.
@@ -365,6 +366,127 @@ pub fn render_harness_config(harness: Harness, opts: &InitOptions) -> String {
     }
 }
 
+/// Strip JSONC (`//`, `/* */` comments outside strings) and trailing commas before `}` or `]`.
+fn strip_jsonc(raw: &str) -> VaultResult<String> {
+    let mut no_comments = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while let Some(ch) = chars.next() {
+        if in_string {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+            continue;
+        }
+
+        if ch == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            no_comments.push('\n');
+                            break;
+                        }
+                        if c == '\r' {
+                            no_comments.push('\r');
+                            if chars.peek() == Some(&'\n') {
+                                no_comments.push(chars.next().unwrap());
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut closed = false;
+                    while let Some(c) = chars.next() {
+                        if c == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            no_comments.push(' ');
+                            closed = true;
+                            break;
+                        }
+                        if c == '\n' {
+                            no_comments.push('\n');
+                        }
+                    }
+                    if !closed {
+                        return Err(VaultError::validation(
+                            "Existing JSON configuration has an unterminated block comment",
+                        ));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        no_comments.push(ch);
+    }
+
+    // Second pass: strip trailing commas before `}` or `]` outside strings.
+    let mut out = String::with_capacity(no_comments.len());
+    let bytes = no_comments.as_bytes();
+    let mut i = 0;
+    in_string = false;
+    escaped = false;
+
+    while i < bytes.len() {
+        let ch = no_comments[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch_len;
+            continue;
+        }
+
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+
+        if ch == ',' {
+            let mut j = i + ch_len;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'}' || bytes[j] == b']') {
+                i += ch_len;
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += ch_len;
+    }
+
+    Ok(out)
+}
+
 /// Merge a single MCP server entry into an existing (or empty) JSON configuration file,
 /// preserving all unrelated top-level keys and existing server entries.
 pub fn merge_json_server_config(
@@ -373,7 +495,12 @@ pub fn merge_json_server_config(
     entry_key: &str,
     entry_val: Value,
 ) -> VaultResult<String> {
-    let mut root_map = match existing.map(str::trim).filter(|s| !s.is_empty()) {
+    let stripped = match existing {
+        Some(raw) => Some(strip_jsonc(raw)?),
+        None => None,
+    };
+
+    let mut root_map = match stripped.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => Map::new(),
         Some(raw) => {
             let parsed: Value = serde_json::from_str(raw).map_err(|err| {
@@ -408,9 +535,262 @@ pub fn merge_json_server_config(
     Ok(rendered)
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct TomlScanState {
+    in_ml_basic: bool,
+    in_ml_literal: bool,
+    array_depth: usize,
+    brace_depth: usize,
+}
+
+impl TomlScanState {
+    const fn is_top_level(self) -> bool {
+        !self.in_ml_basic && !self.in_ml_literal && self.array_depth == 0 && self.brace_depth == 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TomlTableHeader {
+    is_array_of_tables: bool,
+    keys: Vec<String>,
+}
+
+fn trim_toml_line_end(line: &str) -> &str {
+    line.strip_suffix('\n')
+        .unwrap_or(line)
+        .strip_suffix('\r')
+        .unwrap_or_else(|| line.strip_suffix('\n').unwrap_or(line))
+}
+
+fn skip_toml_ws(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t'])
+}
+
+fn parse_toml_basic_key(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, &rest[idx + 1..])),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\x08'),
+                    'f' => out.push('\x0C'),
+                    'u' => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            hex.push(chars.next()?.1);
+                        }
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    'U' => {
+                        let mut hex = String::with_capacity(8);
+                        for _ in 0..8 {
+                            hex.push(chars.next()?.1);
+                        }
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
+                }
+            }
+            c if (c as u32) < 0x20 || c == '\x7f' => return None,
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+fn parse_toml_literal_key(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix('\'')?;
+    let end = rest.find('\'')?;
+    let key = &rest[..end];
+    if key.chars().any(|c| (c as u32) < 0x20 || c == '\x7f') {
+        return None;
+    }
+    Some((key.to_string(), &rest[end + 1..]))
+}
+
+fn parse_toml_bare_key(s: &str) -> Option<(String, &str)> {
+    let end = s
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        .unwrap_or(s.len());
+    if end == 0 {
+        return None;
+    }
+    Some((s[..end].to_string(), &s[end..]))
+}
+
+fn parse_toml_dotted_keys(mut s: &str) -> Option<(Vec<String>, &str)> {
+    let mut keys = Vec::new();
+    loop {
+        s = skip_toml_ws(s);
+        let (key, after) = if s.starts_with('"') {
+            parse_toml_basic_key(s)?
+        } else if s.starts_with('\'') {
+            parse_toml_literal_key(s)?
+        } else {
+            parse_toml_bare_key(s)?
+        };
+        keys.push(key);
+        s = skip_toml_ws(after);
+        if let Some(rest) = s.strip_prefix('.') {
+            s = rest;
+        } else {
+            return Some((keys, s));
+        }
+    }
+}
+
+fn parse_toml_table_header(line_no_eol: &str) -> Option<TomlTableHeader> {
+    let s = skip_toml_ws(line_no_eol);
+    let (is_array_of_tables, inner) = if let Some(rest) = s.strip_prefix("[[") {
+        (true, rest)
+    } else {
+        let rest = s.strip_prefix('[')?;
+        (false, rest)
+    };
+
+    let (keys, after_keys) = parse_toml_dotted_keys(inner)?;
+    let after_close = if is_array_of_tables {
+        after_keys.strip_prefix("]]")?
+    } else {
+        after_keys.strip_prefix(']')?
+    };
+    let trailing = skip_toml_ws(after_close);
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return None;
+    }
+
+    Some(TomlTableHeader {
+        is_array_of_tables,
+        keys,
+    })
+}
+
+fn parse_toml_assignment_key(line_no_eol: &str) -> Option<Vec<String>> {
+    let s = skip_toml_ws(line_no_eol);
+    if s.is_empty() || s.starts_with('#') {
+        return None;
+    }
+    let (keys, after_keys) = parse_toml_dotted_keys(s)?;
+    if skip_toml_ws(after_keys).starts_with('=') {
+        Some(keys)
+    } else {
+        None
+    }
+}
+
+fn scan_toml_line(line_no_eol: &str, state: &mut TomlScanState) {
+    let bytes = line_no_eol.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if state.in_ml_basic {
+            if bytes[i] == b'\\' {
+                if i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if bytes[i..].starts_with(b"\"\"\"") {
+                i += 3;
+                let mut extra = 0;
+                while extra < 2 && i < bytes.len() && bytes[i] == b'"' {
+                    i += 1;
+                    extra += 1;
+                }
+                state.in_ml_basic = false;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if state.in_ml_literal {
+            if bytes[i..].starts_with(b"'''") {
+                i += 3;
+                let mut extra = 0;
+                while extra < 2 && i < bytes.len() && bytes[i] == b'\'' {
+                    i += 1;
+                    extra += 1;
+                }
+                state.in_ml_literal = false;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        match bytes[i] {
+            b'#' => break,
+            b'"' => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state.in_ml_basic = true;
+                    i += 3;
+                } else {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            b'\'' => {
+                if bytes[i..].starts_with(b"'''") {
+                    state.in_ml_literal = true;
+                    i += 3;
+                } else {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            b'[' => {
+                state.array_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                state.array_depth = state.array_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'{' => {
+                state.brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                state.brace_depth = state.brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+}
+
 /// Merge a `[mcp_servers.<server_name>]` table into an existing (or empty) Codex `config.toml`,
-/// replacing an existing matching section in-place or appending cleanly while preserving all
-/// other keys, tables, and comments.
+/// replacing `command` and `args` in-place while preserving sibling keys (`env`, timeouts, etc.),
+/// other tables, multi-line strings/arrays, and comments.
 pub fn merge_toml_codex_config(
     existing: Option<&str>,
     server_name: &str,
@@ -424,11 +804,9 @@ pub fn merge_toml_codex_config(
         .map(|arg| toml_escape_string(arg))
         .collect::<Vec<_>>()
         .join(", ");
-
-    let section_block = format!(
-        "{target_header}\ncommand = {}\nargs = [{rendered_args}]\n",
-        toml_escape_string(command)
-    );
+    let command_line = format!("command = {}\n", toml_escape_string(command));
+    let args_line = format!("args = [{rendered_args}]\n");
+    let section_block = format!("{target_header}\n{command_line}{args_line}");
 
     let Some(raw) = existing else {
         return section_block;
@@ -437,29 +815,99 @@ pub fn merge_toml_codex_config(
         return section_block;
     }
 
-    let lines: Vec<&str> = raw.lines().collect();
-    if let Some(start_idx) = lines
-        .iter()
-        .position(|line| is_toml_section_header(line, &target_header))
-    {
-        let mut end_idx = lines.len();
-        for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
-            if is_any_toml_table_header(line) {
-                end_idx = idx;
-                break;
+    let lines: Vec<&str> = raw.split_inclusive('\n').collect();
+    let mut headers: Vec<(usize, TomlTableHeader)> = Vec::new();
+    let mut state = TomlScanState::default();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no_eol = trim_toml_line_end(line);
+        if state.is_top_level()
+            && let Some(hdr) = parse_toml_table_header(line_no_eol)
+        {
+            headers.push((idx, hdr));
+            continue;
+        }
+        scan_toml_line(line_no_eol, &mut state);
+    }
+
+    let target_keys = ["mcp_servers", server_name];
+    if let Some(hdr_pos) = headers.iter().position(|(_, h)| {
+        !h.is_array_of_tables && h.keys.iter().map(String::as_str).eq(target_keys)
+    }) {
+        let start_idx = headers[hdr_pos].0;
+        let end_idx = headers
+            .get(hdr_pos + 1)
+            .map_or(lines.len(), |(idx, _)| *idx);
+
+        // Scan section body to drop existing `command` and `args` statements while preserving
+        // all sibling keys (e.g. `env`, timeouts, comments) and multi-line statements.
+        let mut preserved_body: Vec<String> = Vec::new();
+        let mut insert_pos: Option<usize> = None;
+        let mut sec_state = TomlScanState::default();
+        let mut idx = start_idx + 1;
+
+        while idx < end_idx {
+            let line = lines[idx];
+            let line_no_eol = trim_toml_line_end(line);
+            let is_replaced_key = if sec_state.is_top_level()
+                && let Some(keys) = parse_toml_assignment_key(line_no_eol)
+            {
+                keys.len() == 1 && (keys[0] == "command" || keys[0] == "args")
+            } else {
+                false
+            };
+
+            scan_toml_line(line_no_eol, &mut sec_state);
+            if is_replaced_key {
+                if insert_pos.is_none() {
+                    insert_pos = Some(preserved_body.len());
+                }
+                idx += 1;
+                while idx < end_idx && !sec_state.is_top_level() {
+                    let cont_no_eol = trim_toml_line_end(lines[idx]);
+                    scan_toml_line(cont_no_eol, &mut sec_state);
+                    idx += 1;
+                }
+            } else {
+                let mut owned = line.to_string();
+                if !owned.ends_with('\n') {
+                    owned.push('\n');
+                }
+                preserved_body.push(owned);
+                idx += 1;
+                while idx < end_idx && !sec_state.is_top_level() {
+                    let cont = lines[idx];
+                    let cont_no_eol = trim_toml_line_end(cont);
+                    scan_toml_line(cont_no_eol, &mut sec_state);
+                    let mut cont_owned = cont.to_string();
+                    if !cont_owned.ends_with('\n') {
+                        cont_owned.push('\n');
+                    }
+                    preserved_body.push(cont_owned);
+                    idx += 1;
+                }
             }
         }
 
-        let mut out = String::new();
-        for line in &lines[..start_idx] {
+        let insert_at = insert_pos.unwrap_or(0);
+        let mut out = String::with_capacity(raw.len() + section_block.len());
+        for line in &lines[..=start_idx] {
             out.push_str(line);
-            out.push('\n');
+            if !line.ends_with('\n') {
+                out.push('\n');
+            }
         }
-        out.push_str(&section_block);
-        if end_idx < lines.len() {
-            out.push('\n');
-            for line in &lines[end_idx..] {
-                out.push_str(line);
+        for line in &preserved_body[..insert_at] {
+            out.push_str(line);
+        }
+        out.push_str(&command_line);
+        out.push_str(&args_line);
+        for line in &preserved_body[insert_at..] {
+            out.push_str(line);
+        }
+        for line in &lines[end_idx..] {
+            out.push_str(line);
+            if !line.ends_with('\n') {
                 out.push('\n');
             }
         }
@@ -509,34 +957,127 @@ fn toml_escape_string(s: &str) -> String {
     out
 }
 
-fn strip_toml_comment_outside_quotes(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_double && !in_single => return &line[..idx],
-            _ => {}
+#[allow(clippy::disallowed_methods)]
+fn validate_target_config_path(target_path: &Path, project_root: Option<&Path>) -> VaultResult<()> {
+    if let Some(root) = project_root
+        && let Ok(rel) = target_path.strip_prefix(root)
+    {
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            if let Component::Normal(part) = comp {
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(VaultError::policy_denied(format!(
+                                "Refusing to follow symlinked project path component: {}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => break,
+                    Err(e) => {
+                        return Err(VaultError::internal(format!(
+                            "Failed to inspect project path {}: {e}",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
         }
     }
-    line
+
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(VaultError::policy_denied(format!(
+                        "Refusing to follow symlinked config directory: {}",
+                        parent.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(VaultError::validation(format!(
+                        "Target config parent is not a directory: {}",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(VaultError::internal(format!(
+                    "Failed to inspect config directory {}: {e}",
+                    parent.display()
+                )));
+            }
+        }
+    }
+
+    match std::fs::symlink_metadata(target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(VaultError::policy_denied(format!(
+                    "Refusing to read or overwrite symlinked config file: {}",
+                    target_path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(VaultError::validation(format!(
+                    "Target config path is not a regular file: {}",
+                    target_path.display()
+                )));
+            }
+            if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
+                return Err(VaultError::limit_exceeded(format!(
+                    "Existing config at {} exceeds maximum allowed size of {} bytes",
+                    target_path.display(),
+                    MAX_CONFIG_FILE_BYTES
+                )));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(VaultError::internal(format!(
+                "Failed to inspect existing config at {}: {e}",
+                target_path.display()
+            )));
+        }
+    }
+
+    Ok(())
 }
 
-fn is_any_toml_table_header(line: &str) -> bool {
-    let trimmed = strip_toml_comment_outside_quotes(line).trim();
-    trimmed.starts_with('[') && trimmed.ends_with(']')
-}
+fn prepare_harness_config_for_path(
+    target_path: &Path,
+    harness: Harness,
+    opts: &InitOptions,
+    project_root: Option<&Path>,
+) -> VaultResult<String> {
+    if harness == Harness::All {
+        return Err(VaultError::validation(
+            "Cannot apply Harness::All to a single target file path",
+        ));
+    }
 
-fn is_toml_section_header(line: &str, target_header: &str) -> bool {
-    let trimmed = strip_toml_comment_outside_quotes(line).trim();
-    trimmed == target_header
+    validate_target_config_path(target_path, project_root)?;
+    let existing = read_optional_config_file(target_path)?;
+    match harness {
+        Harness::Codex => {
+            let args = opts.server_args();
+            Ok(merge_toml_codex_config(
+                existing.as_deref(),
+                "obsidian",
+                &opts.command,
+                &args,
+            ))
+        }
+        _ => {
+            let (root_key, entry_val) = json_spec_for_harness(harness, opts);
+            merge_json_server_config(existing.as_deref(), root_key, "obsidian", entry_val)
+        }
+    }
 }
 
 /// Merge and atomically write the configuration for `harness` to `target_path`.
@@ -545,37 +1086,78 @@ pub fn apply_harness_config_to_path(
     harness: Harness,
     opts: &InitOptions,
 ) -> VaultResult<()> {
-    if harness == Harness::All {
-        return Err(VaultError::validation(
-            "Cannot apply Harness::All to a single target file path",
-        ));
-    }
-
-    let existing = read_optional_config_file(target_path)?;
-    let merged = match harness {
-        Harness::Codex => {
-            let args = opts.server_args();
-            merge_toml_codex_config(existing.as_deref(), "obsidian", &opts.command, &args)
-        }
-        _ => {
-            let (root_key, entry_val) = json_spec_for_harness(harness, opts);
-            merge_json_server_config(existing.as_deref(), root_key, "obsidian", entry_val)?
-        }
+    let project_root = if opts.project {
+        opts.config_dir_override
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+    } else {
+        None
     };
-
+    let merged =
+        prepare_harness_config_for_path(target_path, harness, opts, project_root.as_deref())?;
     write_config_atomic(target_path, merged.as_bytes())
 }
 
 #[allow(clippy::disallowed_methods)]
 fn read_optional_config_file(path: &Path) -> VaultResult<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(VaultError::internal(format!(
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(VaultError::internal(format!(
+                "Failed to inspect existing config at {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(VaultError::policy_denied(format!(
+            "Refusing to read symlinked config file: {}",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(VaultError::validation(format!(
+            "Target config path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
+        return Err(VaultError::limit_exceeded(format!(
+            "Existing config at {} exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_CONFIG_FILE_BYTES
+        )));
+    }
+
+    let file = std::fs::File::open(path).map_err(|err| {
+        VaultError::internal(format!(
+            "Failed to open existing config at {}: {err}",
+            path.display()
+        ))
+    })?;
+    let mut bounded = file.take(MAX_CONFIG_FILE_BYTES as u64 + 1);
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_CONFIG_FILE_BYTES));
+    bounded.read_to_end(&mut bytes).map_err(|err| {
+        VaultError::internal(format!(
             "Failed to read existing config at {}: {err}",
             path.display()
-        ))),
+        ))
+    })?;
+    if bytes.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(VaultError::limit_exceeded(format!(
+            "Existing config at {} exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_CONFIG_FILE_BYTES
+        )));
     }
+    let content = String::from_utf8(bytes).map_err(|err| {
+        VaultError::validation(format!(
+            "Existing config at {} is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(content))
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -587,17 +1169,42 @@ fn write_config_atomic(target_path: &Path, bytes: &[u8]) -> VaultResult<()> {
         ))
     })?;
     if !parent.as_os_str().is_empty() {
+        if let Ok(meta) = std::fs::symlink_metadata(parent)
+            && meta.file_type().is_symlink()
+        {
+            return Err(VaultError::policy_denied(format!(
+                "Refusing to write inside symlinked config directory: {}",
+                parent.display()
+            )));
+        }
         std::fs::create_dir_all(parent).map_err(|e| {
             VaultError::internal(format!(
                 "Failed to create config directory {}: {e}",
                 parent.display()
             ))
         })?;
+        if let Ok(meta) = std::fs::symlink_metadata(parent)
+            && meta.file_type().is_symlink()
+        {
+            return Err(VaultError::policy_denied(format!(
+                "Refusing to write inside symlinked config directory: {}",
+                parent.display()
+            )));
+        }
     }
 
-    let existing_perms = std::fs::metadata(target_path)
-        .ok()
-        .map(|meta| meta.permissions());
+    let existing_perms = match std::fs::symlink_metadata(target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(VaultError::policy_denied(format!(
+                    "Refusing to overwrite symlinked config file: {}",
+                    target_path.display()
+                )));
+            }
+            Some(meta.permissions())
+        }
+        Err(_) => None,
+    };
 
     let pid = std::process::id();
     for _ in 0..16 {
@@ -657,6 +1264,21 @@ fn write_config_atomic(target_path: &Path, bytes: &[u8]) -> VaultResult<()> {
     ))
 }
 
+#[allow(clippy::disallowed_methods)]
+fn resolve_project_root_for_opts(opts: &InitOptions) -> VaultResult<Option<PathBuf>> {
+    if !opts.project {
+        return Ok(None);
+    }
+    if let Some(base) = opts.config_dir_override.as_deref() {
+        return Ok(Some(base.to_path_buf()));
+    }
+    std::env::current_dir().map(Some).map_err(|e| {
+        VaultError::internal(format!(
+            "Failed to determine current working directory: {e}"
+        ))
+    })
+}
+
 /// Execute `obsidian-mcp init`.
 pub fn run_init(args: InitArgs) -> VaultResult<()> {
     let opts = InitOptions::from_args(&args);
@@ -667,10 +1289,24 @@ pub fn run_init(args: InitArgs) -> VaultResult<()> {
     };
 
     if opts.apply {
+        let project_root = resolve_project_root_for_opts(&opts)?;
+        // Phase 1: Validate and prepare all target configs in memory before writing any file.
+        let mut prepared = Vec::with_capacity(harnesses.len());
         for &harness in harnesses {
             let target_path =
                 resolve_harness_path(harness, opts.project, opts.config_dir_override.as_deref())?;
-            apply_harness_config_to_path(&target_path, harness, &opts)?;
+            let merged = prepare_harness_config_for_path(
+                &target_path,
+                harness,
+                &opts,
+                project_root.as_deref(),
+            )?;
+            prepared.push((harness, target_path, merged));
+        }
+
+        // Phase 2: Atomically write all validated configs to disk.
+        for (harness, target_path, merged) in prepared {
+            write_config_atomic(&target_path, merged.as_bytes())?;
             println!(
                 "Applied {} config to {}",
                 harness.as_str(),
@@ -949,5 +1585,179 @@ mod tests {
             resolve_harness_path_with_roots(Harness::Codex, true, home, cfg, proj),
             PathBuf::from("/work/repo/.codex/config.toml")
         );
+    }
+
+    #[test]
+    fn merge_json_handles_jsonc_comments_and_trailing_commas() {
+        let jsonc = r#"{
+            // Line comment with "quotes"
+            "editor.fontSize": 14,
+            "note": "https://example.com/a/*not-a-comment*/",
+            /* Multi-line
+               block comment */
+            "servers": {
+                "other": {
+                    "command": "node",
+                    "args": ["server.js",],
+                },
+            },
+        }"#;
+
+        let merged = merge_json_server_config(
+            Some(jsonc),
+            "servers",
+            "obsidian",
+            serde_json::json!({"type": "stdio", "command": "obsidian-mcp", "args": []}),
+        )
+        .expect("JSONC merge must succeed");
+
+        let parsed: Value = serde_json::from_str(&merged).expect("valid JSON output");
+        assert_eq!(parsed["editor.fontSize"], 14);
+        assert_eq!(parsed["note"], "https://example.com/a/*not-a-comment*/");
+        assert_eq!(parsed["servers"]["other"]["command"], "node");
+        assert_eq!(parsed["servers"]["obsidian"]["command"], "obsidian-mcp");
+
+        let unterminated = merge_json_server_config(
+            Some("{ /* unterminated "),
+            "servers",
+            "obsidian",
+            serde_json::json!({}),
+        )
+        .expect_err("unterminated block comment must fail");
+        assert_eq!(unterminated.code, crate::error::ErrorCode::ValidationError);
+    }
+
+    #[test]
+    fn merge_toml_codex_handles_multiline_strings_arrays_quotes_and_preserves_siblings() {
+        let initial = concat!(
+            "prompt = \"\"\"\n",
+            "[mcp_servers.obsidian]\n",
+            "command = \"decoy-in-multiline-basic\"\n",
+            "\"\"\"\n",
+            "literal = '''\n",
+            "[mcp_servers.obsidian]\n",
+            "command = \"decoy-in-multiline-literal\"\n",
+            "'''\n",
+            "decoy_array = [\n",
+            "  \"[mcp_servers.obsidian]\",\n",
+            "]\n\n",
+            "[ mcp_servers . \"obsidian\" ] # user comment\n",
+            "env = { OBSIDIAN_TOKEN = \"secret\" }\n",
+            "command = \"old-bin\"\n",
+            "args = [\n",
+            "  \"--vault\",\n",
+            "  \"[not_a_section]\",\n",
+            "]\n",
+            "startup_timeout_sec = 45\n\n",
+            "[mcp_servers.obsidian.env]\n",
+            "EXTRA = \"1\"\n\n",
+            "[mcp_servers.'other']\n",
+            "command = \"other-bin\"\n",
+        );
+
+        let args = vec!["--all-vaults".to_string(), "--read-only".to_string()];
+        let merged = merge_toml_codex_config(Some(initial), "obsidian", "/opt/obsidian-mcp", &args);
+
+        assert!(merged.contains("decoy-in-multiline-basic"));
+        assert!(merged.contains("decoy-in-multiline-literal"));
+        assert!(merged.contains("\"[mcp_servers.obsidian]\""));
+        assert!(merged.contains("env = { OBSIDIAN_TOKEN = \"secret\" }"));
+        assert!(merged.contains("startup_timeout_sec = 45"));
+        assert!(merged.contains("[mcp_servers.obsidian.env]\nEXTRA = \"1\""));
+        assert!(merged.contains("[mcp_servers.'other']\ncommand = \"other-bin\""));
+        assert!(!merged.contains("old-bin"));
+        assert!(!merged.contains("[not_a_section]"));
+        assert!(merged.contains("command = \"/opt/obsidian-mcp\""));
+        assert!(merged.contains("args = [\"--all-vaults\", \"--read-only\"]"));
+        assert_eq!(merged.matches("startup_timeout_sec = 45").count(), 1);
+    }
+
+    #[test]
+    fn merge_toml_codex_matches_single_quoted_section_name() {
+        let initial = "[mcp_servers.'obsidian']\ntool_timeout_sec = 60\ncommand = \"old\"\n";
+        let args = vec!["--read-only".to_string()];
+        let merged = merge_toml_codex_config(Some(initial), "obsidian", "obsidian-mcp", &args);
+        assert!(merged.contains("tool_timeout_sec = 60"));
+        assert!(merged.contains("command = \"obsidian-mcp\""));
+        assert!(merged.contains("args = [\"--read-only\"]"));
+        assert!(!merged.contains("command = \"old\""));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn read_optional_config_rejects_oversized_and_symlinked_paths() {
+        let dir = TempDir::new().unwrap();
+        let big = dir.path().join("big.json");
+        std::fs::write(&big, vec![b' '; MAX_CONFIG_FILE_BYTES + 1]).unwrap();
+        let err = read_optional_config_file(&big).expect_err("oversized config must fail");
+        assert_eq!(err.code, crate::error::ErrorCode::LimitExceeded);
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.json");
+            std::fs::write(&real, b"{}").unwrap();
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err_link = apply_harness_config_to_path(&link, Harness::Cursor, &sample_opts())
+                .expect_err("symlinked target file must fail");
+            assert_eq!(err_link.code, crate::error::ErrorCode::PolicyDenied);
+
+            // Symlinked project subdirectory (e.g., .cursor -> outside) must be refused.
+            let proj = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            std::os::unix::fs::symlink(outside.path(), proj.path().join(".cursor")).unwrap();
+            let mut opts = sample_opts();
+            opts.project = true;
+            opts.apply = true;
+            opts.config_dir_override = Some(proj.path().to_path_buf());
+            let err_dir = run_init(InitArgs {
+                harness: Harness::Cursor,
+                vault: opts.vault,
+                all_vaults: opts.all_vaults,
+                read_only: opts.read_only,
+                command: Some(opts.command),
+                project: true,
+                apply: true,
+                config_dir_override: opts.config_dir_override,
+            })
+            .expect_err("symlinked project subdirectory must fail");
+            assert_eq!(err_dir.code, crate::error::ErrorCode::PolicyDenied);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn init_all_apply_validates_all_before_writing_any_file() {
+        let dir = TempDir::new().unwrap();
+        // Put a valid config in ClaudeCode and an invalid JSON config in Zed.
+        let claude_path =
+            resolve_harness_path(Harness::ClaudeCode, false, Some(dir.path())).unwrap();
+        let original_claude = r#"{"mcpServers":{"keep":{"command":"keep-bin"}}}"#;
+        std::fs::write(&claude_path, original_claude).unwrap();
+
+        let zed_path = resolve_harness_path(Harness::Zed, false, Some(dir.path())).unwrap();
+        std::fs::create_dir_all(zed_path.parent().unwrap()).unwrap();
+        std::fs::write(&zed_path, "{broken json").unwrap();
+
+        let err = run_init(InitArgs {
+            harness: Harness::All,
+            vault: None,
+            all_vaults: false,
+            read_only: true,
+            command: Some("obsidian-mcp".to_string()),
+            project: false,
+            apply: true,
+            config_dir_override: Some(dir.path().to_path_buf()),
+        })
+        .expect_err("Harness::All --apply must fail on broken Zed config");
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+
+        // ClaudeCode must remain completely untouched, and Cursor must not have been created.
+        assert_eq!(
+            std::fs::read_to_string(&claude_path).unwrap(),
+            original_claude
+        );
+        let cursor_path = resolve_harness_path(Harness::Cursor, false, Some(dir.path())).unwrap();
+        assert!(!cursor_path.exists());
     }
 }

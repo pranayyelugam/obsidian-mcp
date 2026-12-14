@@ -6,3 +6,4 @@
 .env.*
 .vscode/
 .idea/
+obsidian-plugin/node_modules/

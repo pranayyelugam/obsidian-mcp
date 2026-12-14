@@ -1,0 +1,10 @@
+{
+  "name": "obsidian-mcp-plugin",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Native Obsidian companion plugin for obsidian-mcp",
+  "scripts": {
+    "build": "bun build src/main.ts --outfile=main.js --target=node --format=cjs --external=obsidian",
+    "test": "bun test"
+  }
+}

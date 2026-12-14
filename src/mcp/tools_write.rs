@@ -1,41 +1,44 @@
-//! Mutating MCP tool implementations (`create_note`, `edit_note`, `update_frontmatter`,
-//! `move_note`, `delete_note`, `edit_excalidraw`, `edit_canvas`, `manage_trash`,
-//! `manage_workspace`, `manage_tasks`, `manage_reminders`).
+//! Mutating MCP tool implementations (`create_note`, `edit_note`, `batch_edit_notes`,
+//! `update_frontmatter`, `move_note`, `delete_note`, `edit_excalidraw`, `edit_canvas`,
+//! `manage_trash`, `manage_workspace`, `manage_tasks`, `manage_reminders`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use jiff::ZonedDateTime;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use regex::RegexBuilder;
 use rmcp::{
-    ErrorData as McpError, handler::server::wrapper::Parameters, model::CallToolResult, tool,
-    tool_router,
+    ErrorData as McpError, RoleServer, handler::server::wrapper::Parameters, model::CallToolResult,
+    service::RequestContext, tool, tool_router,
 };
+use rustc_hash::FxHashSet;
 
 use crate::config::{NewFileLocation, NewLinkFormat, resolve_daily_note_path};
 use crate::error::{ErrorCode, VaultError, VaultResult};
 use crate::index::VaultEngine;
-use crate::index::graph::DocKind;
+use crate::index::graph::{DocKind, LinkSource};
 use crate::mcp::server::ObsidianServer;
 use crate::mcp::types::{
+    BatchEditNoteItem, BatchEditNoteResultDto, BatchEditNotesOutput, BatchEditNotesParams,
     CreateNoteOutput, CreateNoteParams, DeleteNoteOutput, DeleteNoteParams, EditCanvasOutput,
     EditCanvasParams, EditExcalidrawOutput, EditExcalidrawParams, EditNoteMode, EditNoteOutput,
     EditNoteParams, ExcalidrawEditAction, ManageRemindersAction, ManageRemindersOutput,
     ManageRemindersParams, ManageTasksAction, ManageTasksOutput, ManageTasksParams,
     ManageTrashAction, ManageTrashOutput, ManageTrashParams, ManageWorkspaceAction,
     ManageWorkspaceOutput, ManageWorkspaceParams, MoveNoteOutput, MoveNoteParams,
-    ReminderRecurrenceDto, ReminderTriggerTypeDto, RestoredFileDto, ScratchpadSummaryDto,
-    SectionTargetType, TaskDto, TrashEntryDto, UpdateFrontmatterOutput, UpdateFrontmatterParams,
-    UpdatedLinkFileDto, parse_timestamp_or_relative_ms,
+    ProjectionSyncDto, ReminderRecurrenceDto, ReminderTriggerTypeDto, RestoredFileDto,
+    ScratchpadSummaryDto, SectionOpDto, SectionTargetType, TaskDto, TrashEntryDto,
+    UpdateFrontmatterOutput, UpdateFrontmatterParams, UpdatedLinkFileDto, parse_timestamp_ms,
+    parse_timestamp_or_relative_ms,
 };
 use crate::parsers::canvas::{CanvasOp, apply_canvas_ops, parse_canvas};
 use crate::parsers::diff::{DiffSummary, compute_unified_diff};
 use crate::parsers::excalidraw::{
-    ExcalidrawEdgeSpec, ExcalidrawNodeSpec, ExcalidrawPatchOp, ParsedExcalidraw,
-    create_excalidraw_md, parse_excalidraw, patch_excalidraw_md,
+    ExcalidrawEdgeSpec, ExcalidrawNodeSpec, ExcalidrawPatchOp, create_excalidraw_md,
+    parse_excalidraw, patch_excalidraw_md, serialize_parsed_excalidraw,
 };
-use crate::parsers::lz_string;
 use crate::parsers::markdown::{
     FrontmatterPatch, SectionOp, mutate_frontmatter, parse_markdown_note, patch_markdown_section,
     split_frontmatter,
@@ -43,7 +46,7 @@ use crate::parsers::markdown::{
 use crate::security::PathOp;
 use crate::store::{ReminderTrigger, ScratchpadKind, TaskPriority, TaskStatus, now_epoch_ms};
 
-const EXCALIDRAW_BANNER: &str = "==⚠  Switch to EXCALIDRAW VIEW in the MORE OPTIONS menu of this document. ⚠== You can decompress Drawing data with the command palette: 'Decompress current Excalidraw file'. For more info check in plugin settings under 'Saving'";
+const MAX_BATCH_EDITS: usize = 25;
 
 #[tool_router(router = write_tool_router, vis = "pub(crate)")]
 impl ObsidianServer {
@@ -70,167 +73,144 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        let target_raw = if params.daily == Some(true) {
-            if params.path.is_some() {
-                return Self::err_result(VaultError::validation(
-                    "cannot specify 'path' when 'daily' is true",
-                ));
-            }
-            let today = ZonedDateTime::now().date();
-            match resolve_daily_note_path(
-                &engine.config().daily_notes,
-                params.date.as_deref(),
-                today,
-            ) {
-                Ok(p) => p,
-                Err(err) => return Self::err_result(err),
-            }
-        } else {
-            let Some(raw_path) = params
-                .path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Self::err_result(VaultError::validation(
-                    "must specify 'path' or 'daily: true'",
-                ));
-            };
-            let app = &engine.config().app;
-            let folder = app.new_file_folder_path.trim().trim_matches('/');
-            if !raw_path.contains('/')
-                && app.new_file_location == NewFileLocation::Folder
-                && !folder.is_empty()
-            {
-                format!("{folder}/{raw_path}")
+        let res = Self::run_blocking(move || -> VaultResult<(CreateNoteOutput, String)> {
+            let is_daily = params.daily == Some(true);
+            let target_raw = if is_daily {
+                if params.path.is_some() {
+                    return Err(VaultError::validation(
+                        "cannot specify 'path' when 'daily' is true",
+                    ));
+                }
+                let today = ZonedDateTime::now().date();
+                resolve_daily_note_path(
+                    &engine.config().daily_notes,
+                    params.date.as_deref(),
+                    today,
+                )?
             } else {
-                raw_path.to_string()
-            }
-        };
-
-        let validated = match engine
-            .jail()
-            .path_gate()
-            .validate(&target_raw, PathOp::WriteText)
-        {
-            Ok(v) => v,
-            Err(err) => return Self::err_result(err),
-        };
-
-        let stem = note_file_stem(validated.as_str());
-        let user_content = params.content.as_deref().unwrap_or("");
-        let mut final_content = if let Some(tmpl_path) = params
-            .template
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let tmpl = match engine.jail().read_text(tmpl_path) {
-                Ok(t) => t,
-                Err(err) => return Self::err_result(err),
-            };
-            let now = ZonedDateTime::now();
-            let date_str = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
-            let time_str = format!("{:02}:{:02}", now.hour(), now.minute());
-            let rendered = tmpl
-                .content
-                .replace("{{date}}", &date_str)
-                .replace("{{time}}", &time_str)
-                .replace("{{title}}", stem);
-
-            if user_content.is_empty() {
-                rendered
-            } else if rendered.is_empty() || rendered.ends_with('\n') {
-                format!("{rendered}{user_content}")
-            } else {
-                format!("{rendered}\n{user_content}")
-            }
-        } else {
-            user_content.to_string()
-        };
-
-        if let Some(fm) = params.frontmatter
-            && !fm.is_empty()
-        {
-            let fm_map: serde_json::Map<String, serde_json::Value> = fm.into_iter().collect();
-            final_content =
-                match mutate_frontmatter(&final_content, &[FrontmatterPatch::Set(fm_map)]) {
-                    Ok(updated) => updated,
-                    Err(err) => return Self::err_result(err),
+                let Some(raw_path) = trimmed_non_empty(params.path.as_deref()) else {
+                    return Err(VaultError::validation(
+                        "must specify 'path' or 'daily: true'",
+                    ));
                 };
-        }
-
-        let overwrite = params.overwrite.unwrap_or(false);
-        let existed = match engine.jail().exists(validated.as_str()) {
-            Ok(e) => e,
-            Err(err) => return Self::err_result(err),
-        };
-
-        let expected_opt = params
-            .expected_hash
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let (create_only, expected_hash, created, before_content) = if !overwrite {
-            (true, None, true, None)
-        } else if existed {
-            let Some(expected) = expected_opt else {
-                return Self::err_result(VaultError::validation(
-                    "overwrite=true on an existing file requires expected_hash from read_note",
-                ));
+                let app = &engine.config().app;
+                let folder = app.new_file_folder_path.trim().trim_matches('/');
+                if !raw_path.contains('/')
+                    && app.new_file_location == NewFileLocation::Folder
+                    && !folder.is_empty()
+                {
+                    format!("{folder}/{raw_path}")
+                } else {
+                    raw_path.to_string()
+                }
             };
-            let prev = engine
+
+            let validated = engine
                 .jail()
-                .read_text(validated.as_str())
-                .ok()
-                .map(|r| r.content);
-            (false, Some(expected), false, prev)
-        } else if let Some(expected) = expected_opt {
-            (false, Some(expected), false, None)
-        } else {
-            (true, None, true, None)
-        };
+                .path_gate()
+                .validate(&target_raw, PathOp::WriteText)?;
 
-        let wr = match engine.jail().write_atomic(
-            validated.as_str(),
-            &final_content,
-            create_only,
-            expected_hash,
-        ) {
-            Ok(r) => r,
-            Err(err) => return Self::err_result(err),
-        };
+            let stem = note_file_stem(validated.as_str());
+            let user_content = params.content.as_deref().unwrap_or("");
+            let explicit_template = trimmed_non_empty(params.template.as_deref());
+            let template_content = if let Some(tmpl_path) = explicit_template {
+                Some(engine.jail().read_text(tmpl_path)?.content)
+            } else if is_daily {
+                resolve_configured_daily_template(&engine)
+            } else {
+                None
+            };
 
-        if let Err(err) = engine.refresh() {
-            return Self::err_result(err);
+            let mut final_content = if let Some(raw_tmpl) = template_content {
+                let now = ZonedDateTime::now();
+                let date_str = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
+                let time_str = format!("{:02}:{:02}", now.hour(), now.minute());
+                let rendered = raw_tmpl
+                    .replace("{{date}}", &date_str)
+                    .replace("{{time}}", &time_str)
+                    .replace("{{title}}", stem);
+
+                if user_content.is_empty() {
+                    rendered
+                } else if rendered.is_empty() || rendered.ends_with('\n') {
+                    format!("{rendered}{user_content}")
+                } else {
+                    format!("{rendered}\n{user_content}")
+                }
+            } else {
+                user_content.to_string()
+            };
+
+            if let Some(fm) = params.frontmatter
+                && !fm.is_empty()
+            {
+                let fm_map: serde_json::Map<String, serde_json::Value> = fm.into_iter().collect();
+                final_content =
+                    mutate_frontmatter(&final_content, &[FrontmatterPatch::Set(fm_map)])?;
+            }
+
+            let overwrite = params.overwrite.unwrap_or(false);
+            let existed = engine.jail().exists(validated.as_str())?;
+            let expected_opt = trimmed_non_empty(params.expected_hash.as_deref());
+
+            let (create_only, expected_hash, created, before_content) = if !overwrite {
+                (true, None, true, None)
+            } else if existed {
+                let Some(expected) = expected_opt else {
+                    return Err(VaultError::validation(
+                        "overwrite=true on an existing file requires expected_hash from read_note",
+                    ));
+                };
+                let prev = engine
+                    .jail()
+                    .read_text(validated.as_str())
+                    .ok()
+                    .map(|r| r.content);
+                (false, Some(expected), false, prev)
+            } else if let Some(expected) = expected_opt {
+                (false, Some(expected), false, None)
+            } else {
+                (true, None, true, None)
+            };
+
+            let wr = engine.jail().write_atomic(
+                validated.as_str(),
+                &final_content,
+                create_only,
+                expected_hash,
+            )?;
+            upsert_or_refresh(&engine, &wr.rel_path)?;
+
+            let diff_summary = before_content
+                .as_deref()
+                .map(|prev| write_diff_summary(prev, &final_content));
+
+            let output = CreateNoteOutput {
+                rel_path: wr.rel_path.clone(),
+                content_hash: wr.content_hash,
+                vault_hash: engine.vault_hash(),
+                size: wr.size,
+                created,
+                diff: diff_summary.as_ref().map(|d| d.diff.clone()),
+                lines_added: diff_summary.as_ref().map(|d| d.lines_added),
+                lines_removed: diff_summary.as_ref().map(|d| d.lines_removed),
+                diff_truncated: diff_summary.as_ref().map(|d| d.truncated),
+            };
+
+            let verb = if created { "Created" } else { "Overwrote" };
+            let msg = format!("{verb} note '{}' ({} bytes).", wr.rel_path, wr.size);
+            Ok((output, msg))
+        })
+        .await?;
+
+        match res {
+            Ok((output, msg)) => Self::ok_structured(&output, msg),
+            Err(err) => Self::err_result(err),
         }
-
-        let diff_summary = before_content
-            .as_deref()
-            .map(|prev| write_diff_summary(prev, &final_content));
-
-        let output = CreateNoteOutput {
-            rel_path: wr.rel_path.clone(),
-            content_hash: wr.content_hash,
-            vault_hash: engine.vault_hash(),
-            size: wr.size,
-            created,
-            diff: diff_summary.as_ref().map(|d| d.diff.clone()),
-            lines_added: diff_summary.as_ref().map(|d| d.lines_added),
-            lines_removed: diff_summary.as_ref().map(|d| d.lines_removed),
-            diff_truncated: diff_summary.as_ref().map(|d| d.truncated),
-        };
-
-        let verb = if created { "Created" } else { "Overwrote" };
-        Self::ok_structured(
-            &output,
-            format!("{verb} note '{}' ({} bytes).", wr.rel_path, wr.size),
-        )
     }
 
     /// Edit an existing Markdown note via `replace`, `patch_section`, `append`, or `prepend`.
@@ -255,183 +235,183 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        let target_path = if params.daily == Some(true) {
-            if params.path.is_some() {
-                return Self::err_result(VaultError::validation(
-                    "cannot specify 'path' when 'daily' is true",
-                ));
-            }
-            let today = ZonedDateTime::now().date();
-            match resolve_daily_note_path(
-                &engine.config().daily_notes,
-                params.date.as_deref(),
-                today,
-            ) {
-                Ok(p) => p,
-                Err(err) => return Self::err_result(err),
-            }
-        } else {
-            let Some(path) = params
-                .path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Self::err_result(VaultError::validation(
-                    "must specify 'path' or 'daily: true'",
-                ));
+        let res = Self::run_blocking(move || -> VaultResult<(EditNoteOutput, String)> {
+            let target_path = if params.daily == Some(true) {
+                if params.path.is_some() {
+                    return Err(VaultError::validation(
+                        "cannot specify 'path' when 'daily' is true",
+                    ));
+                }
+                let today = ZonedDateTime::now().date();
+                resolve_daily_note_path(
+                    &engine.config().daily_notes,
+                    params.date.as_deref(),
+                    today,
+                )?
+            } else {
+                let Some(path) = trimmed_non_empty(params.path.as_deref()) else {
+                    return Err(VaultError::validation(
+                        "must specify 'path' or 'daily: true'",
+                    ));
+                };
+                path.to_string()
             };
-            path.to_string()
-        };
 
-        let rd = match engine.jail().read_text(&target_path) {
-            Ok(r) => r,
+            let spec = NoteEditSpec {
+                path: &target_path,
+                mode: params.mode,
+                old_string: params.old_string.as_deref(),
+                new_string: params.new_string.as_deref(),
+                replace_all: params.replace_all.unwrap_or(false),
+                is_regex: params.is_regex.unwrap_or(false),
+                include_frontmatter: params.include_frontmatter.unwrap_or(false),
+                target_type: params.target_type,
+                target: params.target.as_deref(),
+                operation: params.operation,
+                content: params.content.as_deref(),
+                expected_hash: trimmed_non_empty(params.expected_hash.as_deref()),
+            };
+            let outcome = apply_single_note_edit(&engine, &spec)?;
+            upsert_or_refresh(&engine, &outcome.rel_path)?;
+
+            let output = EditNoteOutput {
+                rel_path: outcome.rel_path.clone(),
+                mode: params.mode,
+                content_hash: outcome.content_hash,
+                vault_hash: engine.vault_hash(),
+                size: outcome.size,
+                replacements: outcome.replacements,
+                diff: Some(outcome.diff.diff),
+                lines_added: Some(outcome.diff.lines_added),
+                lines_removed: Some(outcome.diff.lines_removed),
+                diff_truncated: Some(outcome.diff.truncated),
+            };
+            let summary = match outcome.replacements {
+                Some(n) => format!(
+                    "Edited '{}' ({n} replacement(s), {} bytes).",
+                    outcome.rel_path, outcome.size
+                ),
+                None => format!("Edited '{}' ({} bytes).", outcome.rel_path, outcome.size),
+            };
+            Ok((output, summary))
+        })
+        .await?;
+
+        match res {
+            Ok((output, summary)) => Self::ok_structured(&output, summary),
+            Err(err) => Self::err_result(err),
+        }
+    }
+
+    /// Apply a batch of up to 25 Markdown note edits sequentially with incremental index updates.
+    #[tool(
+        name = "batch_edit_notes",
+        description = "Apply up to 25 ordered edits (replace, patch_section, append, prepend) across one or more Markdown notes using incremental indexing and optional stop_on_error.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<BatchEditNotesOutput>(),
+        annotations(
+            title = "Batch Edit Notes",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn batch_edit_notes(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(params): Parameters<BatchEditNotesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if self.read_only {
+            return Self::err_result(VaultError::read_only("server is running in read-only mode"));
+        }
+
+        let engine = match self.resolve_vault(params.vault.as_deref()) {
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        if let Some(expected) = params.expected_hash.as_deref()
-            && expected != rd.content_hash
-        {
-            return Self::err_result(VaultError::conflict(
-                "expected_hash mismatch; file was modified concurrently",
+        if params.edits.is_empty() {
+            return Self::err_result(VaultError::validation(
+                "'edits' must contain at least 1 item",
             ));
         }
-
-        let (updated, replacements) = match params.mode {
-            EditNoteMode::Replace => {
-                let Some(old_str) = params.old_string.as_deref().filter(|s| !s.is_empty()) else {
-                    return Self::err_result(VaultError::validation(
-                        "'old_string' must be non-empty for mode='replace'",
-                    ));
-                };
-                let Some(new_str) = params.new_string.as_deref() else {
-                    return Self::err_result(VaultError::validation(
-                        "'new_string' is required for mode='replace'",
-                    ));
-                };
-                let replace_all = params.replace_all.unwrap_or(false);
-                let is_regex = params.is_regex.unwrap_or(false);
-                let include_frontmatter = params.include_frontmatter.unwrap_or(false);
-
-                let res = if include_frontmatter {
-                    apply_note_replace(&rd.content, old_str, new_str, replace_all, is_regex)
-                } else {
-                    match split_frontmatter(&rd.content) {
-                        Ok((_, body_slice, _)) => {
-                            let prefix_len = rd.content.len() - body_slice.len();
-                            let prefix = &rd.content[..prefix_len];
-                            apply_note_replace(body_slice, old_str, new_str, replace_all, is_regex)
-                                .map(|(edited_body, count)| {
-                                    (format!("{prefix}{edited_body}"), count)
-                                })
-                        }
-                        Err(err) => Err(err),
-                    }
-                };
-
-                match res {
-                    Ok((text, count)) => (text, Some(count)),
-                    Err(err) => return Self::err_result(err),
-                }
-            }
-            EditNoteMode::PatchSection => {
-                let target_type = match params.target_type {
-                    Some(SectionTargetType::Heading) => "heading",
-                    Some(SectionTargetType::Block) => "block",
-                    None => {
-                        return Self::err_result(VaultError::validation(
-                            "'target_type' ('heading' or 'block') is required for mode='patch_section'",
-                        ));
-                    }
-                };
-                let Some(target) = params
-                    .target
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return Self::err_result(VaultError::validation(
-                        "'target' is required for mode='patch_section'",
-                    ));
-                };
-                let Some(op) = params.operation else {
-                    return Self::err_result(VaultError::validation(
-                        "'operation' ('append', 'prepend', or 'replace') is required for mode='patch_section'",
-                    ));
-                };
-                let Some(content) = params.content.as_deref() else {
-                    return Self::err_result(VaultError::validation(
-                        "'content' is required for mode='patch_section'",
-                    ));
-                };
-
-                match patch_markdown_section(&rd.content, target_type, target, op.into(), content) {
-                    Ok(text) => (text, None),
-                    Err(err) => return Self::err_result(err),
-                }
-            }
-            EditNoteMode::Append => {
-                let Some(content) = params.content.as_deref() else {
-                    return Self::err_result(VaultError::validation(
-                        "'content' is required for mode='append'",
-                    ));
-                };
-                (append_with_newline(&rd.content, content), None)
-            }
-            EditNoteMode::Prepend => {
-                let Some(content) = params.content.as_deref() else {
-                    return Self::err_result(VaultError::validation(
-                        "'content' is required for mode='prepend'",
-                    ));
-                };
-                let body_slice = match split_frontmatter(&rd.content) {
-                    Ok((_, body, _)) => body,
-                    Err(err) => return Self::err_result(err),
-                };
-                let prefix_len = rd.content.len() - body_slice.len();
-                let prefix = &rd.content[..prefix_len];
-                (prepend_after_prefix(prefix, body_slice, content), None)
-            }
-        };
-
-        let expected = params.expected_hash.as_deref().unwrap_or(&rd.content_hash);
-        let wr = match engine
-            .jail()
-            .write_atomic(&rd.rel_path, &updated, false, Some(expected))
-        {
-            Ok(r) => r,
-            Err(err) => return Self::err_result(err),
-        };
-
-        if let Err(err) = engine.refresh() {
-            return Self::err_result(err);
+        if params.edits.len() > MAX_BATCH_EDITS {
+            return Self::err_result(VaultError::limit_exceeded(format!(
+                "'edits' length ({}) exceeds maximum of {MAX_BATCH_EDITS}",
+                params.edits.len()
+            )));
         }
 
-        let diff_summary = write_diff_summary(&rd.content, &updated);
-        let output = EditNoteOutput {
-            rel_path: wr.rel_path.clone(),
-            mode: params.mode,
-            content_hash: wr.content_hash,
-            vault_hash: engine.vault_hash(),
-            size: wr.size,
-            replacements,
-            diff: Some(diff_summary.diff),
-            lines_added: Some(diff_summary.lines_added),
-            lines_removed: Some(diff_summary.lines_removed),
-            diff_truncated: Some(diff_summary.truncated),
-        };
+        let stop_on_error = params.stop_on_error.unwrap_or(false);
+        let total = params.edits.len();
+        let mut results = Vec::with_capacity(total);
+        let mut succeeded = 0_usize;
+        let mut failed = 0_usize;
 
-        let summary = match replacements {
-            Some(n) => format!(
-                "Edited '{}' ({n} replacement(s), {} bytes).",
-                wr.rel_path, wr.size
-            ),
-            None => format!("Edited '{}' ({} bytes).", wr.rel_path, wr.size),
+        for (idx, item) in params.edits.into_iter().enumerate() {
+            Self::notify_progress_if_requested(
+                &context,
+                idx as f64,
+                Some(total as f64),
+                format!("Editing '{}' ({}/{total})", item.path, idx + 1),
+            )
+            .await;
+
+            let eng = Arc::clone(&engine);
+            let fallback_path = item.path.clone();
+            let outcome = Self::run_blocking(move || run_batch_edit_item(&eng, idx, item)).await?;
+            match outcome {
+                Ok(dto) => {
+                    succeeded += 1;
+                    results.push(dto);
+                }
+                Err(err) => {
+                    failed += 1;
+                    results.push(BatchEditNoteResultDto {
+                        index: idx,
+                        rel_path: fallback_path,
+                        ok: false,
+                        content_hash: None,
+                        size: None,
+                        replacements: None,
+                        diff: None,
+                        lines_added: None,
+                        lines_removed: None,
+                        diff_truncated: None,
+                        error: Some(err.to_string()),
+                        error_code: Some(err.code.to_string()),
+                    });
+                    if stop_on_error {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Self::notify_progress_if_requested(
+            &context,
+            results.len() as f64,
+            Some(total as f64),
+            "Completed batch note edits",
+        )
+        .await;
+
+        let eng_hash = Arc::clone(&engine);
+        let vault_hash = Self::run_blocking(move || eng_hash.vault_hash()).await?;
+        let output = BatchEditNotesOutput {
+            vault_hash,
+            total_edits: total,
+            succeeded,
+            failed,
+            results,
         };
+        let summary = format!(
+            "Batch edit completed: {succeeded} succeeded, {failed} failed (of {total} requested)."
+        );
         Self::ok_structured(&output, summary)
     }
 
@@ -457,115 +437,101 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        let rd = match engine.jail().read_text(&params.path) {
-            Ok(r) => r,
-            Err(err) => return Self::err_result(err),
-        };
+        let res = Self::run_blocking(move || -> VaultResult<(UpdateFrontmatterOutput, String)> {
+            let rd = engine.jail().read_text(&params.path)?;
+            let expected_opt = trimmed_non_empty(params.expected_hash.as_deref());
+            if let Some(expected) = expected_opt
+                && expected != rd.content_hash
+            {
+                return Err(VaultError::conflict(
+                    "expected_hash mismatch; file was modified concurrently",
+                ));
+            }
 
-        if let Some(expected) = params.expected_hash.as_deref()
-            && expected != rd.content_hash
-        {
-            return Self::err_result(VaultError::conflict(
-                "expected_hash mismatch; file was modified concurrently",
-            ));
-        }
+            let mut patches = Vec::new();
+            if let Some(set_map) = params.set
+                && !set_map.is_empty()
+            {
+                let map: serde_json::Map<String, serde_json::Value> = set_map.into_iter().collect();
+                patches.push(FrontmatterPatch::Set(map));
+            }
+            if let Some(del_keys) = params.delete
+                && !del_keys.is_empty()
+            {
+                patches.push(FrontmatterPatch::Delete(del_keys));
+            }
+            if let Some(tags) = params.add_tags
+                && !tags.is_empty()
+            {
+                patches.push(FrontmatterPatch::AddTags(tags));
+            }
+            if let Some(tags) = params.remove_tags
+                && !tags.is_empty()
+            {
+                patches.push(FrontmatterPatch::RemoveTags(tags));
+            }
+            if let Some(aliases) = params.add_aliases
+                && !aliases.is_empty()
+            {
+                patches.push(FrontmatterPatch::AddAliases(aliases));
+            }
+            if let Some(aliases) = params.remove_aliases
+                && !aliases.is_empty()
+            {
+                patches.push(FrontmatterPatch::RemoveAliases(aliases));
+            }
 
-        let mut patches = Vec::new();
-        if let Some(set_map) = params.set
-            && !set_map.is_empty()
-        {
-            let map: serde_json::Map<String, serde_json::Value> = set_map.into_iter().collect();
-            patches.push(FrontmatterPatch::Set(map));
-        }
-        if let Some(del_keys) = params.delete
-            && !del_keys.is_empty()
-        {
-            patches.push(FrontmatterPatch::Delete(del_keys));
-        }
-        if let Some(tags) = params.add_tags
-            && !tags.is_empty()
-        {
-            patches.push(FrontmatterPatch::AddTags(tags));
-        }
-        if let Some(tags) = params.remove_tags
-            && !tags.is_empty()
-        {
-            patches.push(FrontmatterPatch::RemoveTags(tags));
-        }
-        if let Some(aliases) = params.add_aliases
-            && !aliases.is_empty()
-        {
-            patches.push(FrontmatterPatch::AddAliases(aliases));
-        }
-        if let Some(aliases) = params.remove_aliases
-            && !aliases.is_empty()
-        {
-            patches.push(FrontmatterPatch::RemoveAliases(aliases));
-        }
+            if patches.is_empty() {
+                return Err(VaultError::validation(
+                    "at least one frontmatter operation (set, delete, add_tags, remove_tags, add_aliases, remove_aliases) must be specified",
+                ));
+            }
 
-        if patches.is_empty() {
-            return Self::err_result(VaultError::validation(
-                "at least one frontmatter operation (set, delete, add_tags, remove_tags, add_aliases, remove_aliases) must be specified",
-            ));
-        }
+            let updated = mutate_frontmatter(&rd.content, &patches)?;
+            let parsed = parse_markdown_note(&rd.rel_path, &updated)?;
+            let expected = expected_opt.unwrap_or(&rd.content_hash);
+            let wr = engine
+                .jail()
+                .write_atomic(&rd.rel_path, &updated, false, Some(expected))?;
+            upsert_or_refresh(&engine, &wr.rel_path)?;
 
-        let updated = match mutate_frontmatter(&rd.content, &patches) {
-            Ok(s) => s,
-            Err(err) => return Self::err_result(err),
-        };
-
-        let parsed = match parse_markdown_note(&rd.rel_path, &updated) {
-            Ok(p) => p,
-            Err(err) => return Self::err_result(err),
-        };
-
-        let expected = params.expected_hash.as_deref().unwrap_or(&rd.content_hash);
-        let wr = match engine
-            .jail()
-            .write_atomic(&rd.rel_path, &updated, false, Some(expected))
-        {
-            Ok(r) => r,
-            Err(err) => return Self::err_result(err),
-        };
-
-        if let Err(err) = engine.refresh() {
-            return Self::err_result(err);
-        }
-
-        let frontmatter: BTreeMap<String, serde_json::Value> = parsed
-            .frontmatter
-            .map(|m| m.into_iter().collect())
-            .unwrap_or_default();
-        let tags = parsed.frontmatter_tags;
-        let aliases = parsed.aliases;
-
-        let diff_summary = write_diff_summary(&rd.content, &updated);
-        let output = UpdateFrontmatterOutput {
-            rel_path: wr.rel_path.clone(),
-            content_hash: wr.content_hash,
-            vault_hash: engine.vault_hash(),
-            frontmatter,
-            tags: tags.clone(),
-            aliases: aliases.clone(),
-            diff: Some(diff_summary.diff),
-            lines_added: Some(diff_summary.lines_added),
-            lines_removed: Some(diff_summary.lines_removed),
-            diff_truncated: Some(diff_summary.truncated),
-        };
-
-        Self::ok_structured(
-            &output,
-            format!(
+            let frontmatter: BTreeMap<String, serde_json::Value> = parsed
+                .frontmatter
+                .map(|m| m.into_iter().collect())
+                .unwrap_or_default();
+            let tags = parsed.frontmatter_tags;
+            let aliases = parsed.aliases;
+            let diff_summary = write_diff_summary(&rd.content, &updated);
+            let summary = format!(
                 "Updated frontmatter on '{}' ({} tag(s), {} alias(es)).",
                 wr.rel_path,
                 tags.len(),
                 aliases.len()
-            ),
-        )
+            );
+            let output = UpdateFrontmatterOutput {
+                rel_path: wr.rel_path,
+                content_hash: wr.content_hash,
+                vault_hash: engine.vault_hash(),
+                frontmatter,
+                tags,
+                aliases,
+                diff: Some(diff_summary.diff),
+                lines_added: Some(diff_summary.lines_added),
+                lines_removed: Some(diff_summary.lines_removed),
+                diff_truncated: Some(diff_summary.truncated),
+            };
+            Ok((output, summary))
+        })
+        .await?;
+
+        match res {
+            Ok((output, summary)) => Self::ok_structured(&output, summary),
+            Err(err) => Self::err_result(err),
+        }
     }
 
     /// Move or rename a note, asset, or folder and automatically rewrite incoming links across
@@ -591,158 +557,141 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        let is_src_dir = match engine.jail().is_dir(&params.from_path) {
-            Ok(v) => v,
-            Err(err) => return Self::err_result(err),
-        };
+        let res = Self::run_blocking(move || -> VaultResult<(MoveNoteOutput, String)> {
+            if engine.jail().is_dir(&params.from_path)? {
+                return execute_folder_move(&engine, params);
+            }
 
-        if is_src_dir {
-            return match execute_folder_move(engine, params) {
-                Ok((output, msg)) => Self::ok_structured(&output, msg),
-                Err(err) => Self::err_result(err),
-            };
-        }
+            let gate = engine.jail().path_gate();
+            let from_val = gate.validate(&params.from_path, PathOp::MoveSource)?;
+            let to_val = gate.validate(&params.to_path, PathOp::MoveDest)?;
 
-        let gate = engine.jail().path_gate();
-        let from_val = match gate.validate(&params.from_path, PathOp::MoveSource) {
-            Ok(v) => v,
-            Err(err) => return Self::err_result(err),
-        };
-        let to_val = match gate.validate(&params.to_path, PathOp::MoveDest) {
-            Ok(v) => v,
-            Err(err) => return Self::err_result(err),
-        };
+            let from_rel = from_val.as_str();
+            let to_rel = to_val.as_str();
+            if from_rel == to_rel {
+                return Err(VaultError::validation(
+                    "source and destination paths must differ",
+                ));
+            }
 
-        let from_rel = from_val.as_str();
-        let to_rel = to_val.as_str();
-        if from_rel == to_rel {
-            return Self::err_result(VaultError::validation(
-                "source and destination paths must differ",
-            ));
-        }
+            let src_stat = engine.jail().stat(from_rel, true)?;
+            let src_hash = src_stat.content_hash.unwrap_or_default();
+            let expected_hash = trimmed_non_empty(params.expected_hash.as_deref());
+            if let Some(expected) = expected_hash
+                && expected != src_hash
+            {
+                return Err(VaultError::conflict(
+                    "expected_hash mismatch; source file was modified concurrently",
+                ));
+            }
 
-        let src_stat = match engine.jail().stat(from_rel, true) {
-            Ok(s) => s,
-            Err(err) => return Self::err_result(err),
-        };
-        let src_hash = src_stat.content_hash.unwrap_or_default();
-
-        if let Some(expected) = params.expected_hash.as_deref()
-            && expected != src_hash
-        {
-            return Self::err_result(VaultError::conflict(
-                "expected_hash mismatch; source file was modified concurrently",
-            ));
-        }
-
-        let overwrite = params.overwrite.unwrap_or(false);
-        if !overwrite {
-            match engine.jail().exists(to_rel) {
-                Ok(true) => {
-                    return Self::err_result(VaultError::conflict(
-                        "destination file already exists",
+            let overwrite = params.overwrite.unwrap_or(false);
+            let dest_expected = trimmed_non_empty(params.dest_expected_hash.as_deref());
+            let dest_exists = engine.jail().exists(to_rel)?;
+            if !overwrite {
+                if dest_exists {
+                    return Err(VaultError::conflict("destination file already exists"));
+                }
+            } else if let Some(dest_exp) = dest_expected
+                && dest_exists
+            {
+                let dst_stat = engine.jail().stat(to_rel, true)?;
+                if dst_stat.content_hash.as_deref() != Some(dest_exp) {
+                    return Err(VaultError::conflict(
+                        "dest_expected_hash mismatch; destination file was modified concurrently",
                     ));
                 }
-                Ok(false) => {}
-                Err(err) => return Self::err_result(err),
             }
-        }
 
-        let update_links = params.update_links.unwrap_or(true);
-        let dry_run = params.dry_run.unwrap_or(false);
+            let update_links = params.update_links.unwrap_or(true);
+            let dry_run = params.dry_run.unwrap_or(false);
+            let rewrites = if update_links {
+                plan_move_link_rewrites(&engine, from_rel, to_rel)?
+            } else {
+                Vec::new()
+            };
 
-        let rewrites = if update_links {
-            match plan_move_link_rewrites(engine, from_rel, to_rel) {
-                Ok(r) => r,
-                Err(err) => return Self::err_result(err),
+            let updated_files: Vec<UpdatedLinkFileDto> = rewrites
+                .iter()
+                .map(|r| UpdatedLinkFileDto {
+                    rel_path: r.rel_path.clone(),
+                    links_updated: r.links_updated,
+                })
+                .collect();
+            let total_links_updated: usize = updated_files.iter().map(|f| f.links_updated).sum();
+
+            if dry_run {
+                let output = MoveNoteOutput {
+                    from_path: from_rel.to_string(),
+                    to_path: to_rel.to_string(),
+                    dry_run: true,
+                    updated_files,
+                    total_links_updated,
+                    content_hash: src_hash,
+                    vault_hash: engine.vault_hash(),
+                    is_folder: None,
+                    moved_files: None,
+                };
+                let msg = format!(
+                    "Dry run: moving '{from_rel}' -> '{to_rel}' would update {total_links_updated} link(s) across {} file(s).",
+                    output.updated_files.len()
+                );
+                return Ok((output, msg));
             }
-        } else {
-            Vec::new()
-        };
 
-        let updated_files: Vec<UpdatedLinkFileDto> = rewrites
-            .iter()
-            .map(|r| UpdatedLinkFileDto {
-                rel_path: r.rel_path.clone(),
-                links_updated: r.links_updated,
-            })
-            .collect();
-        let total_links_updated: usize = updated_files.iter().map(|f| f.links_updated).sum();
+            let mv = engine
+                .jail()
+                .move_file(from_rel, to_rel, overwrite, expected_hash)?;
 
-        if dry_run {
+            let post_res: VaultResult<()> = (|| {
+                for rw in &rewrites {
+                    engine.jail().write_atomic(
+                        &rw.rel_path,
+                        &rw.new_content,
+                        false,
+                        Some(&rw.orig_hash),
+                    )?;
+                }
+                let _ = engine.rewrite_store_note_path(from_rel, &mv.rel_path)?;
+                Ok(())
+            })();
+            let refresh_res = engine.refresh();
+            post_res?;
+            refresh_res?;
+
+            let file_count = updated_files.len();
+            let final_stat = engine.jail().stat(&mv.rel_path, true).ok();
+            let final_hash = final_stat
+                .and_then(|s| s.content_hash)
+                .unwrap_or(mv.content_hash);
             let output = MoveNoteOutput {
                 from_path: from_rel.to_string(),
-                to_path: to_rel.to_string(),
-                dry_run: true,
+                to_path: mv.rel_path.clone(),
+                dry_run: false,
                 updated_files,
                 total_links_updated,
-                content_hash: src_hash,
+                content_hash: final_hash,
                 vault_hash: engine.vault_hash(),
                 is_folder: None,
                 moved_files: None,
             };
-            return Self::ok_structured(
-                &output,
-                format!(
-                    "Dry run: moving '{from_rel}' -> '{to_rel}' would update {total_links_updated} link(s) across {} file(s).",
-                    output.updated_files.len()
-                ),
-            );
-        }
 
-        let mv = match engine.jail().move_file(
-            from_rel,
-            to_rel,
-            overwrite,
-            params.expected_hash.as_deref(),
-        ) {
-            Ok(r) => r,
-            Err(err) => return Self::err_result(err),
-        };
-
-        for rw in &rewrites {
-            if let Err(err) = engine.jail().write_atomic(
-                &rw.rel_path,
-                &rw.new_content,
-                false,
-                Some(&rw.orig_hash),
-            ) {
-                return Self::err_result(err);
-            }
-        }
-
-        if let Err(err) = engine.rewrite_store_note_path(from_rel, &mv.rel_path) {
-            return Self::err_result(err);
-        }
-
-        if let Err(err) = engine.refresh() {
-            return Self::err_result(err);
-        }
-
-        let file_count = updated_files.len();
-        let output = MoveNoteOutput {
-            from_path: from_rel.to_string(),
-            to_path: mv.rel_path.clone(),
-            dry_run: false,
-            updated_files,
-            total_links_updated,
-            content_hash: mv.content_hash,
-            vault_hash: engine.vault_hash(),
-            is_folder: None,
-            moved_files: None,
-        };
-
-        Self::ok_structured(
-            &output,
-            format!(
+            let msg = format!(
                 "Moved '{from_rel}' -> '{}' (updated {total_links_updated} link(s) across {file_count} file(s)).",
                 mv.rel_path
-            ),
-        )
+            );
+            Ok((output, msg))
+        })
+        .await?;
+
+        match res {
+            Ok((output, msg)) => Self::ok_structured(&output, msg),
+            Err(err) => Self::err_result(err),
+        }
     }
 
     /// Delete a vault file safely to `.trash/` (default), permanently when policy allows,
@@ -768,118 +717,94 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        let trimmed_path = params.path.trim();
-        let target_is_dir =
-            trimmed_path.ends_with('/') || engine.jail().is_dir(trimmed_path).unwrap_or(false);
-        let cleanup_parents = params.cleanup_empty_parents.unwrap_or(false);
+        let res = Self::run_blocking(move || -> VaultResult<(DeleteNoteOutput, String)> {
+            let trimmed_path = params.path.trim();
+            let target_is_dir =
+                trimmed_path.ends_with('/') || engine.jail().is_dir(trimmed_path).unwrap_or(false);
+            let cleanup_parents = params.cleanup_empty_parents.unwrap_or(false);
+            let expected_hash = trimmed_non_empty(params.expected_hash.as_deref());
 
-        if target_is_dir {
-            if params
-                .expected_hash
-                .as_deref()
-                .is_some_and(|h| !h.trim().is_empty())
-            {
-                return Self::err_result(VaultError::validation(
-                    "expected_hash is only supported when deleting files, not directories",
-                ));
-            }
-            let removed_dir = match engine.jail().remove_empty_dir(trimmed_path) {
-                Ok(dir_rel) => dir_rel,
-                Err(err) => return Self::err_result(err),
-            };
-            let removed_empty_dirs = if cleanup_parents {
-                match engine.jail().remove_empty_parents(&removed_dir) {
-                    Ok(dirs) => dirs,
-                    Err(err) => return Self::err_result(err),
+            if target_is_dir {
+                if expected_hash.is_some() {
+                    return Err(VaultError::validation(
+                        "expected_hash is only supported when deleting files, not directories",
+                    ));
                 }
+                let removed_dir = engine.jail().remove_empty_dir(trimmed_path)?;
+                let removed_empty_dirs = if cleanup_parents {
+                    engine.jail().remove_empty_parents(&removed_dir)?
+                } else {
+                    Vec::new()
+                };
+                engine.refresh()?;
+                let summary = if removed_empty_dirs.is_empty() {
+                    format!("Removed empty directory '{removed_dir}'.")
+                } else {
+                    format!(
+                        "Removed empty directory '{removed_dir}' (and {} empty parent directory(ies)).",
+                        removed_empty_dirs.len()
+                    )
+                };
+                let output = DeleteNoteOutput {
+                    rel_path: removed_dir,
+                    trashed_to: None,
+                    permanent: true,
+                    removed_empty_dirs,
+                    vault_hash: engine.vault_hash(),
+                };
+                return Ok((output, summary));
+            }
+
+            let del = if params.permanent.unwrap_or(false) {
+                let Some(confirm) = trimmed_non_empty(params.confirm_path.as_deref()) else {
+                    return Err(VaultError::validation(
+                        "'confirm_path' is required when permanent=true",
+                    ));
+                };
+                engine
+                    .jail()
+                    .permanent_delete(&params.path, confirm, expected_hash)?
+            } else {
+                engine.jail().soft_delete(&params.path, expected_hash)?
+            };
+
+            let removed_empty_dirs = if cleanup_parents {
+                engine.jail().remove_empty_parents(&del.rel_path)?
             } else {
                 Vec::new()
             };
-            if let Err(err) = engine.refresh() {
-                return Self::err_result(err);
-            }
-            let summary = if removed_empty_dirs.is_empty() {
-                format!("Removed empty directory '{removed_dir}'.")
-            } else {
-                format!(
-                    "Removed empty directory '{removed_dir}' (and {} empty parent directory(ies)).",
-                    removed_empty_dirs.len()
-                )
+
+            engine.refresh()?;
+
+            let mut summary = match &del.trashed_to {
+                Some(trashed) => format!("Moved '{}' to '{trashed}'.", del.rel_path),
+                None => format!("Permanently deleted '{}'.", del.rel_path),
             };
+            if !removed_empty_dirs.is_empty() {
+                summary.push_str(&format!(
+                    " Removed {} empty parent directory(ies).",
+                    removed_empty_dirs.len()
+                ));
+            }
             let output = DeleteNoteOutput {
-                rel_path: removed_dir,
-                trashed_to: None,
-                permanent: true,
+                rel_path: del.rel_path,
+                trashed_to: del.trashed_to,
+                permanent: del.permanent,
                 removed_empty_dirs,
                 vault_hash: engine.vault_hash(),
             };
-            return Self::ok_structured(&output, summary);
+            Ok((output, summary))
+        })
+        .await?;
+
+        match res {
+            Ok((output, summary)) => Self::ok_structured(&output, summary),
+            Err(err) => Self::err_result(err),
         }
-
-        let del = if params.permanent.unwrap_or(false) {
-            let Some(confirm) = params
-                .confirm_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Self::err_result(VaultError::validation(
-                    "'confirm_path' is required when permanent=true",
-                ));
-            };
-            match engine.jail().permanent_delete(
-                &params.path,
-                confirm,
-                params.expected_hash.as_deref(),
-            ) {
-                Ok(d) => d,
-                Err(err) => return Self::err_result(err),
-            }
-        } else {
-            match engine
-                .jail()
-                .soft_delete(&params.path, params.expected_hash.as_deref())
-            {
-                Ok(d) => d,
-                Err(err) => return Self::err_result(err),
-            }
-        };
-
-        let removed_empty_dirs = if cleanup_parents {
-            match engine.jail().remove_empty_parents(&del.rel_path) {
-                Ok(dirs) => dirs,
-                Err(err) => return Self::err_result(err),
-            }
-        } else {
-            Vec::new()
-        };
-
-        if let Err(err) = engine.refresh() {
-            return Self::err_result(err);
-        }
-
-        let mut summary = match &del.trashed_to {
-            Some(trashed) => format!("Moved '{}' to '{trashed}'.", del.rel_path),
-            None => format!("Permanently deleted '{}'.", del.rel_path),
-        };
-        if !removed_empty_dirs.is_empty() {
-            summary.push_str(&format!(
-                " Removed {} empty parent directory(ies).",
-                removed_empty_dirs.len()
-            ));
-        }
-        let output = DeleteNoteOutput {
-            rel_path: del.rel_path,
-            trashed_to: del.trashed_to,
-            permanent: del.permanent,
-            removed_empty_dirs,
-            vault_hash: engine.vault_hash(),
-        };
-        Self::ok_structured(&output, summary)
     }
 
     /// Create or patch an `.excalidraw.md` diagram using high-level semantic operations.
@@ -904,152 +829,129 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        let validated = match engine
-            .jail()
-            .path_gate()
-            .validate(&params.path, PathOp::WriteText)
-        {
-            Ok(v) => v,
-            Err(err) => return Self::err_result(err),
-        };
+        let res = Self::run_blocking(move || -> VaultResult<(EditExcalidrawOutput, String)> {
+            let validated = engine
+                .jail()
+                .path_gate()
+                .validate(&params.path, PathOp::WriteText)?;
 
-        if !validated
-            .as_str()
-            .to_ascii_lowercase()
-            .ends_with(".excalidraw.md")
-        {
-            return Self::err_result(VaultError::validation(
-                "'path' must end with '.excalidraw.md'",
-            ));
-        }
-
-        let (wr, rendered_content) = match params.action {
-            ExcalidrawEditAction::Create => {
-                let title = params
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| excalidraw_file_stem(validated.as_str()));
-                let frames = params.frames.unwrap_or_default();
-                let nodes: Vec<ExcalidrawNodeSpec> = params
-                    .nodes
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
-                let edges: Vec<ExcalidrawEdgeSpec> = params
-                    .edges
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
-                let compress = params.compress.unwrap_or(true);
-
-                let content = match create_excalidraw_md(
-                    title,
-                    &nodes,
-                    &edges,
-                    &frames,
-                    params.back_of_note.as_deref(),
-                    compress,
-                ) {
-                    Ok(c) => c,
-                    Err(err) => return Self::err_result(err),
-                };
-
-                let (create_only, expected) = match params.expected_hash.as_deref() {
-                    Some(h) => (false, Some(h)),
-                    None => (true, None),
-                };
-                let wr = match engine.jail().write_atomic(
-                    validated.as_str(),
-                    &content,
-                    create_only,
-                    expected,
-                ) {
-                    Ok(r) => r,
-                    Err(err) => return Self::err_result(err),
-                };
-                (wr, content)
+            if !validated
+                .as_str()
+                .to_ascii_lowercase()
+                .ends_with(".excalidraw.md")
+            {
+                return Err(VaultError::validation(
+                    "'path' must end with '.excalidraw.md'",
+                ));
             }
-            ExcalidrawEditAction::Patch => {
-                let rd = match engine.jail().read_text(validated.as_str()) {
-                    Ok(r) => r,
-                    Err(err) => return Self::err_result(err),
-                };
-                if let Some(expected) = params.expected_hash.as_deref()
-                    && expected != rd.content_hash
-                {
-                    return Self::err_result(VaultError::conflict(
-                        "expected_hash mismatch; file was modified concurrently",
-                    ));
-                }
 
-                let ops: Vec<ExcalidrawPatchOp> = params
-                    .ops
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
-                if ops.is_empty() && params.back_of_note.is_none() {
-                    return Self::err_result(VaultError::validation(
-                        "patch action requires at least one operation in 'ops' or 'back_of_note'",
-                    ));
-                }
+            let expected_hash = trimmed_non_empty(params.expected_hash.as_deref());
+            let (wr, rendered_content) = match params.action {
+                ExcalidrawEditAction::Create => {
+                    let title = trimmed_non_empty(params.title.as_deref())
+                        .unwrap_or_else(|| excalidraw_file_stem(validated.as_str()));
+                    let frames = params.frames.unwrap_or_default();
+                    let nodes: Vec<ExcalidrawNodeSpec> = params
+                        .nodes
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(Into::into)
+                        .collect();
+                    let edges: Vec<ExcalidrawEdgeSpec> = params
+                        .edges
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(Into::into)
+                        .collect();
+                    let compress = params.compress.unwrap_or(true);
 
-                let content =
-                    match patch_excalidraw_md(&rd.content, &ops, params.back_of_note.as_deref()) {
-                        Ok(c) => c,
-                        Err(err) => return Self::err_result(err),
+                    let content = create_excalidraw_md(
+                        title,
+                        &nodes,
+                        &edges,
+                        &frames,
+                        params.back_of_note.as_deref(),
+                        compress,
+                    )?;
+
+                    let (create_only, expected) = match expected_hash {
+                        Some(h) => (false, Some(h)),
+                        None => (true, None),
                     };
-
-                let expected = params.expected_hash.as_deref().unwrap_or(&rd.content_hash);
-                let wr =
-                    match engine
-                        .jail()
-                        .write_atomic(&rd.rel_path, &content, false, Some(expected))
+                    let wr = engine.jail().write_atomic(
+                        validated.as_str(),
+                        &content,
+                        create_only,
+                        expected,
+                    )?;
+                    (wr, content)
+                }
+                ExcalidrawEditAction::Patch => {
+                    let rd = engine.jail().read_text(validated.as_str())?;
+                    if let Some(expected) = expected_hash
+                        && expected != rd.content_hash
                     {
-                        Ok(r) => r,
-                        Err(err) => return Self::err_result(err),
-                    };
-                (wr, content)
-            }
-        };
+                        return Err(VaultError::conflict(
+                            "expected_hash mismatch; file was modified concurrently",
+                        ));
+                    }
 
-        let parsed = match parse_excalidraw(&wr.rel_path, &rendered_content) {
-            Ok(p) => p,
-            Err(err) => return Self::err_result(err),
-        };
+                    let ops: Vec<ExcalidrawPatchOp> = params
+                        .ops
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(Into::into)
+                        .collect();
+                    if ops.is_empty() && params.back_of_note.is_none() {
+                        return Err(VaultError::validation(
+                            "patch action requires at least one operation in 'ops' or 'back_of_note'",
+                        ));
+                    }
 
-        if let Err(err) = engine.refresh() {
-            return Self::err_result(err);
+                    let content =
+                        patch_excalidraw_md(&rd.content, &ops, params.back_of_note.as_deref())?;
+
+                    let expected = expected_hash.unwrap_or(&rd.content_hash);
+                    let wr = engine.jail().write_atomic(
+                        &rd.rel_path,
+                        &content,
+                        false,
+                        Some(expected),
+                    )?;
+                    (wr, content)
+                }
+            };
+
+            let parsed = parse_excalidraw(&wr.rel_path, &rendered_content)?;
+            upsert_or_refresh(&engine, &wr.rel_path)?;
+
+            let node_count = parsed.graph.nodes.len();
+            let edge_count = parsed.graph.edges.len();
+            let frame_count = parsed.graph.frames.len();
+            let rel_path = wr.rel_path;
+            let output = EditExcalidrawOutput {
+                rel_path: rel_path.clone(),
+                content_hash: wr.content_hash,
+                vault_hash: engine.vault_hash(),
+                node_count,
+                edge_count,
+                frame_count,
+            };
+            let summary = format!(
+                "Updated Excalidraw '{rel_path}': {frame_count} frame(s), {node_count} node(s), {edge_count} edge(s)."
+            );
+            Ok((output, summary))
+        })
+        .await?;
+
+        match res {
+            Ok((output, summary)) => Self::ok_structured(&output, summary),
+            Err(err) => Self::err_result(err),
         }
-
-        let node_count = parsed.graph.nodes.len();
-        let edge_count = parsed.graph.edges.len();
-        let frame_count = parsed.graph.frames.len();
-
-        let output = EditExcalidrawOutput {
-            rel_path: wr.rel_path.clone(),
-            content_hash: wr.content_hash,
-            vault_hash: engine.vault_hash(),
-            node_count,
-            edge_count,
-            frame_count,
-        };
-
-        Self::ok_structured(
-            &output,
-            format!(
-                "Updated Excalidraw '{}': {frame_count} frame(s), {node_count} node(s), {edge_count} edge(s).",
-                wr.rel_path
-            ),
-        )
     }
 
     /// Create or patch an Obsidian JSON Canvas (`.canvas`) file with deterministic auto-layout.
@@ -1074,101 +976,82 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        let validated = match engine
-            .jail()
-            .path_gate()
-            .validate(&params.path, PathOp::WriteText)
-        {
-            Ok(v) => v,
-            Err(err) => return Self::err_result(err),
-        };
+        let res = Self::run_blocking(move || -> VaultResult<(EditCanvasOutput, String)> {
+            let validated = engine
+                .jail()
+                .path_gate()
+                .validate(&params.path, PathOp::WriteText)?;
 
-        if !validated.as_str().to_ascii_lowercase().ends_with(".canvas") {
-            return Self::err_result(VaultError::validation("'path' must end with '.canvas'"));
-        }
+            if !validated.as_str().to_ascii_lowercase().ends_with(".canvas") {
+                return Err(VaultError::validation("'path' must end with '.canvas'"));
+            }
 
-        if params.ops.is_empty() {
-            return Self::err_result(VaultError::validation(
-                "'ops' must contain at least one canvas operation",
-            ));
-        }
+            if params.ops.is_empty() {
+                return Err(VaultError::validation(
+                    "'ops' must contain at least one canvas operation",
+                ));
+            }
 
-        let existed = match engine.jail().exists(validated.as_str()) {
-            Ok(e) => e,
-            Err(err) => return Self::err_result(err),
-        };
+            let expected_hash_trimmed = trimmed_non_empty(params.expected_hash.as_deref());
+            let existed = engine.jail().exists(validated.as_str())?;
 
-        let (existing_content, create_only, expected_hash) = if existed {
-            let rd = match engine.jail().read_text(validated.as_str()) {
-                Ok(r) => r,
-                Err(err) => return Self::err_result(err),
+            let (existing_content, create_only, expected_hash) = if existed {
+                let rd = engine.jail().read_text(validated.as_str())?;
+                if let Some(expected) = expected_hash_trimmed
+                    && expected != rd.content_hash
+                {
+                    return Err(VaultError::conflict(
+                        "expected_hash mismatch; canvas was modified concurrently",
+                    ));
+                }
+                let expected = expected_hash_trimmed
+                    .map(str::to_string)
+                    .unwrap_or_else(|| rd.content_hash.clone());
+                (Some(rd.content), false, Some(expected))
+            } else {
+                if expected_hash_trimmed.is_some() {
+                    return Err(VaultError::conflict(
+                        "expected_hash provided but target canvas does not exist",
+                    ));
+                }
+                (None, true, None)
             };
-            if let Some(expected) = params.expected_hash.as_deref()
-                && expected != rd.content_hash
-            {
-                return Self::err_result(VaultError::conflict(
-                    "expected_hash mismatch; canvas was modified concurrently",
-                ));
-            }
-            let expected = params
-                .expected_hash
-                .unwrap_or_else(|| rd.content_hash.clone());
-            (Some(rd.content), false, Some(expected))
-        } else {
-            if params.expected_hash.is_some() {
-                return Self::err_result(VaultError::conflict(
-                    "expected_hash provided but target canvas does not exist",
-                ));
-            }
-            (None, true, None)
-        };
 
-        let ops: Vec<CanvasOp> = params.ops.into_iter().map(Into::into).collect();
-        let updated = match apply_canvas_ops(existing_content.as_deref(), &ops) {
-            Ok(s) => s,
-            Err(err) => return Self::err_result(err),
-        };
+            let ops: Vec<CanvasOp> = params.ops.into_iter().map(Into::into).collect();
+            let updated = apply_canvas_ops(existing_content.as_deref(), &ops)?;
+            let doc = parse_canvas(&updated)?;
+            let wr = engine.jail().write_atomic(
+                validated.as_str(),
+                &updated,
+                create_only,
+                expected_hash.as_deref(),
+            )?;
+            upsert_or_refresh(&engine, &wr.rel_path)?;
 
-        let doc = match parse_canvas(&updated) {
-            Ok(d) => d,
-            Err(err) => return Self::err_result(err),
-        };
+            let node_count = doc.nodes.len();
+            let edge_count = doc.edges.len();
+            let rel_path = wr.rel_path;
+            let output = EditCanvasOutput {
+                rel_path: rel_path.clone(),
+                content_hash: wr.content_hash,
+                vault_hash: engine.vault_hash(),
+                node_count,
+                edge_count,
+            };
+            let summary =
+                format!("Updated canvas '{rel_path}': {node_count} node(s), {edge_count} edge(s).");
+            Ok((output, summary))
+        })
+        .await?;
 
-        let wr = match engine.jail().write_atomic(
-            validated.as_str(),
-            &updated,
-            create_only,
-            expected_hash.as_deref(),
-        ) {
-            Ok(r) => r,
-            Err(err) => return Self::err_result(err),
-        };
-
-        if let Err(err) = engine.refresh() {
-            return Self::err_result(err);
+        match res {
+            Ok((output, summary)) => Self::ok_structured(&output, summary),
+            Err(err) => Self::err_result(err),
         }
-
-        let node_count = doc.nodes.len();
-        let edge_count = doc.edges.len();
-        let output = EditCanvasOutput {
-            rel_path: wr.rel_path.clone(),
-            content_hash: wr.content_hash,
-            vault_hash: engine.vault_hash(),
-            node_count,
-            edge_count,
-        };
-
-        Self::ok_structured(
-            &output,
-            format!(
-                "Updated canvas '{}': {node_count} node(s), {edge_count} edge(s).",
-                wr.rel_path
-            ),
-        )
     }
 
     /// List soft-deleted files in `.trash/` or restore a trashed file back into the vault.
@@ -1193,82 +1076,75 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        match params.action {
-            ManageTrashAction::List => {
-                let limit = params.limit.unwrap_or(50).clamp(1, 500);
-                let all = match engine.jail().list_trash() {
-                    Ok(entries) => entries,
-                    Err(err) => return Self::err_result(err),
-                };
-                let total_entries = all.len();
-                let entries: Vec<TrashEntryDto> =
-                    all.into_iter().take(limit).map(Into::into).collect();
-                let returned = entries.len();
-                let output = ManageTrashOutput {
-                    action: ManageTrashAction::List,
-                    vault_hash: engine.vault_hash(),
-                    total_entries: Some(total_entries),
-                    entries: Some(entries),
-                    restored: None,
-                };
-                Self::ok_structured(
-                    &output,
-                    format!("Listed {returned} of {total_entries} item(s) in .trash/."),
-                )
-            }
-            ManageTrashAction::Restore => {
-                let Some(trash_path) = params
-                    .trash_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return Self::err_result(VaultError::validation(
-                        "'trash_path' is required for action='restore'",
-                    ));
-                };
-                let wr = match engine.jail().restore_from_trash(
-                    trash_path,
-                    params.restore_to.as_deref(),
-                    params.overwrite.unwrap_or(false),
-                ) {
-                    Ok(wr) => wr,
-                    Err(err) => return Self::err_result(err),
-                };
-                if let Err(err) = engine.refresh() {
-                    return Self::err_result(err);
+        let res = Self::run_blocking(move || -> VaultResult<(ManageTrashOutput, String)> {
+            match params.action {
+                ManageTrashAction::List => {
+                    let limit = params.limit.unwrap_or(50).clamp(1, 500);
+                    let all = engine.jail().list_trash()?;
+                    let total_entries = all.len();
+                    let entries: Vec<TrashEntryDto> =
+                        all.into_iter().take(limit).map(Into::into).collect();
+                    let returned = entries.len();
+                    let output = ManageTrashOutput {
+                        action: ManageTrashAction::List,
+                        vault_hash: engine.vault_hash(),
+                        total_entries: Some(total_entries),
+                        entries: Some(entries),
+                        restored: None,
+                    };
+                    Ok((
+                        output,
+                        format!("Listed {returned} of {total_entries} item(s) in .trash/."),
+                    ))
                 }
-                let restored = RestoredFileDto {
-                    rel_path: wr.rel_path.clone(),
-                    content_hash: wr.content_hash,
-                    size: wr.size,
-                };
-                let output = ManageTrashOutput {
-                    action: ManageTrashAction::Restore,
-                    vault_hash: engine.vault_hash(),
-                    total_entries: None,
-                    entries: None,
-                    restored: Some(restored),
-                };
-                Self::ok_structured(
-                    &output,
-                    format!(
+                ManageTrashAction::Restore => {
+                    let Some(trash_path) = trimmed_non_empty(params.trash_path.as_deref()) else {
+                        return Err(VaultError::validation(
+                            "'trash_path' is required for action='restore'",
+                        ));
+                    };
+                    let wr = engine.jail().restore_from_trash(
+                        trash_path,
+                        params.restore_to.as_deref(),
+                        params.overwrite.unwrap_or(false),
+                    )?;
+                    upsert_or_refresh(&engine, &wr.rel_path)?;
+                    let restored = RestoredFileDto {
+                        rel_path: wr.rel_path.clone(),
+                        content_hash: wr.content_hash,
+                        size: wr.size,
+                    };
+                    let summary = format!(
                         "Restored '{}' from .trash/ ({} bytes).",
                         wr.rel_path, wr.size
-                    ),
-                )
+                    );
+                    let output = ManageTrashOutput {
+                        action: ManageTrashAction::Restore,
+                        vault_hash: engine.vault_hash(),
+                        total_entries: None,
+                        entries: None,
+                        restored: Some(restored),
+                    };
+                    Ok((output, summary))
+                }
             }
+        })
+        .await?;
+
+        match res {
+            Ok((output, summary)) => Self::ok_structured(&output, summary),
+            Err(err) => Self::err_result(err),
         }
     }
 
-    /// Create or update spaces and projects, manage scratchpads, and compact the `.obsp` store.
+    /// Create or update spaces and projects, manage scratchpads, compact, or sync projections.
     #[tool(
         name = "manage_workspace",
-        description = "Mutate workspace spaces, projects, and scratchpads (create/update space or project, append/update/supersede/pin/promote scratchpad, or compact the .obsp binary store).",
+        description = "Mutate workspace spaces, projects, and scratchpads (create/update space or project, append/update/supersede/pin/promote scratchpad, compact the .obsp binary store, or sync_projections to Spaces/ Markdown & Canvas boards).",
         output_schema = rmcp::handler::server::tool::schema_for_output::<ManageWorkspaceOutput>(),
         annotations(
             title = "Manage Workspace",
@@ -1287,527 +1163,549 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        match params.action {
-            ManageWorkspaceAction::CreateSpace => {
-                let name = match required_str(params.name.as_deref(), "name", "create_space") {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let slug = trimmed_non_empty(params.space.as_deref());
-                let description = params
-                    .description
-                    .map(|d| d.trim().to_string())
-                    .filter(|d| !d.is_empty());
+        let res = Self::run_blocking(move || -> VaultResult<(ManageWorkspaceOutput, String)> {
+            match params.action {
+                ManageWorkspaceAction::CreateSpace => {
+                    let name = required_str(params.name.as_deref(), "name", "create_space")?;
+                    let slug = trimmed_non_empty(params.space.as_deref());
+                    let description = params
+                        .description
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty());
 
-                let space =
-                    match engine.mutate_store(|s, _| s.create_space(name, slug, description)) {
-                        Ok(sp) => sp,
-                        Err(err) => return Self::err_result(err),
+                    let space =
+                        engine.mutate_store(|s, _| s.create_space(name, slug, description))?;
+                    let summary = format!("Created space '{}' ({}).", space.name, space.slug);
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::CreateSpace,
+                        vault_hash: engine.vault_hash(),
+                        space: Some(space.into()),
+                        project: None,
+                        scratchpad: None,
+                        promoted_note_path: None,
+                        stats: None,
+                        projection_sync: None,
+                        preserved_old_folders: None,
                     };
-                let summary = format!("Created space '{}' ({}).", space.name, space.slug);
-                let output = ManageWorkspaceOutput {
-                    action: ManageWorkspaceAction::CreateSpace,
-                    vault_hash: engine.vault_hash(),
-                    space: Some(space.into()),
-                    project: None,
-                    scratchpad: None,
-                    promoted_note_path: None,
-                    stats: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageWorkspaceAction::UpdateSpace => {
-                let space_ref = match required_str(params.space.as_deref(), "space", "update_space")
-                {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let description = optional_clearable_string(params.description);
-                let space = match engine.mutate_store(|s, _| {
-                    s.update_space(
-                        space_ref,
-                        params.name.as_deref(),
-                        description,
-                        params.archived,
-                    )
-                }) {
-                    Ok(sp) => sp,
-                    Err(err) => return Self::err_result(err),
-                };
-                let summary = format!("Updated space '{}' ({}).", space.name, space.slug);
-                let output = ManageWorkspaceOutput {
-                    action: ManageWorkspaceAction::UpdateSpace,
-                    vault_hash: engine.vault_hash(),
-                    space: Some(space.into()),
-                    project: None,
-                    scratchpad: None,
-                    promoted_note_path: None,
-                    stats: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageWorkspaceAction::CreateProject => {
-                let space_ref =
-                    match required_str(params.space.as_deref(), "space", "create_project") {
-                        Ok(v) => v,
-                        Err(err) => return Self::err_result(err),
+                    Ok((output, summary))
+                }
+                ManageWorkspaceAction::UpdateSpace => {
+                    let space_ref = required_str(params.space.as_deref(), "space", "update_space")?;
+                    let description = optional_clearable_string(params.description);
+                    let space = engine.mutate_store(|s, _| {
+                        s.update_space(
+                            space_ref,
+                            params.name.as_deref(),
+                            description,
+                            params.archived,
+                        )
+                    })?;
+                    let summary = format!("Updated space '{}' ({}).", space.name, space.slug);
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::UpdateSpace,
+                        vault_hash: engine.vault_hash(),
+                        space: Some(space.into()),
+                        project: None,
+                        scratchpad: None,
+                        promoted_note_path: None,
+                        stats: None,
+                        projection_sync: None,
+                        preserved_old_folders: None,
                     };
-                let name = match required_str(params.name.as_deref(), "name", "create_project") {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let slug = trimmed_non_empty(params.project.as_deref());
-                let description = params
-                    .description
-                    .map(|d| d.trim().to_string())
-                    .filter(|d| !d.is_empty());
-                let primary_notes = match params
-                    .primary_notes
-                    .map(|ps| normalize_note_refs(engine, ps))
-                    .transpose()
-                {
-                    Ok(v) => v.unwrap_or_default(),
-                    Err(err) => return Self::err_result(err),
-                };
-                let tags = params.tags.unwrap_or_default();
-
-                let project = match engine.mutate_store(|s, _| {
-                    s.create_project(space_ref, name, slug, description, primary_notes, tags)
-                }) {
-                    Ok(p) => p,
-                    Err(err) => return Self::err_result(err),
-                };
-                let summary = format!("Created project '{}' ({}).", project.name, project.slug);
-                let output = ManageWorkspaceOutput {
-                    action: ManageWorkspaceAction::CreateProject,
-                    vault_hash: engine.vault_hash(),
-                    space: None,
-                    project: Some(project.into()),
-                    scratchpad: None,
-                    promoted_note_path: None,
-                    stats: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageWorkspaceAction::UpdateProject => {
-                let project_ref =
-                    match required_str(params.project.as_deref(), "project", "update_project") {
-                        Ok(v) => v,
-                        Err(err) => return Self::err_result(err),
-                    };
-                let space_ref = trimmed_non_empty(params.space.as_deref());
-                let description = optional_clearable_string(params.description);
-                let primary_notes = match params
-                    .primary_notes
-                    .map(|ps| normalize_note_refs(engine, ps))
-                    .transpose()
-                {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let status = params.status.map(Into::into);
-
-                let project = match engine.mutate_store(|s, _| {
-                    s.update_project(
-                        project_ref,
-                        space_ref,
-                        params.name.as_deref(),
-                        description,
-                        status,
-                        primary_notes,
-                        params.tags,
-                        params.archived,
-                    )
-                }) {
-                    Ok(p) => p,
-                    Err(err) => return Self::err_result(err),
-                };
-                let summary = format!("Updated project '{}' ({}).", project.name, project.slug);
-                let output = ManageWorkspaceOutput {
-                    action: ManageWorkspaceAction::UpdateProject,
-                    vault_hash: engine.vault_hash(),
-                    space: None,
-                    project: Some(project.into()),
-                    scratchpad: None,
-                    promoted_note_path: None,
-                    stats: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageWorkspaceAction::AppendScratchpad => {
-                let project_ref =
-                    match required_str(params.project.as_deref(), "project", "append_scratchpad") {
-                        Ok(v) => v,
-                        Err(err) => return Self::err_result(err),
-                    };
-                let title =
-                    match required_str(params.title.as_deref(), "title", "append_scratchpad") {
-                        Ok(v) => v,
-                        Err(err) => return Self::err_result(err),
-                    };
-                let Some(body) = params.body else {
-                    return Self::err_result(VaultError::validation(
-                        "'body' is required for action='append_scratchpad'",
-                    ));
-                };
-                let space_opt = trimmed_non_empty(params.space.as_deref());
-                let kind = params
-                    .kind
-                    .map(Into::into)
-                    .unwrap_or(ScratchpadKind::DesignNote);
-                let tags = params.tags.unwrap_or_default();
-                let note_refs = match params
-                    .note_refs
-                    .map(|refs| normalize_note_refs(engine, refs))
-                    .transpose()
-                {
-                    Ok(v) => v.unwrap_or_default(),
-                    Err(err) => return Self::err_result(err),
-                };
-                let metadata = params.metadata.unwrap_or_default();
-                let pin = params.pin.unwrap_or(false);
-
-                let meta = match engine.mutate_store(|s, _| {
-                    let proj = s.get_project(project_ref, space_opt)?;
-                    let space_id = proj.space_id.clone();
-                    let project_id = proj.id.clone();
-                    s.append_scratchpad(
-                        &space_id,
-                        &project_id,
-                        title,
-                        kind,
-                        body,
-                        tags,
-                        note_refs,
-                        pin,
-                        metadata,
-                        engine.embedder(),
-                    )
-                }) {
-                    Ok(m) => m,
-                    Err(err) => return Self::err_result(err),
-                };
-                let summary = format!("Appended scratchpad '{}' ({}).", meta.title, meta.id);
-                let output = ManageWorkspaceOutput {
-                    action: ManageWorkspaceAction::AppendScratchpad,
-                    vault_hash: engine.vault_hash(),
-                    space: None,
-                    project: None,
-                    scratchpad: Some(ScratchpadSummaryDto::from(meta)),
-                    promoted_note_path: None,
-                    stats: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageWorkspaceAction::UpdateScratchpad => {
-                let id = match required_str(
-                    params.scratchpad_id.as_deref(),
-                    "scratchpad_id",
-                    "update_scratchpad",
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let note_refs = match params
-                    .note_refs
-                    .map(|refs| normalize_note_refs(engine, refs))
-                    .transpose()
-                {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let kind = params.kind.map(Into::into);
-
-                let meta = match engine.mutate_store(|s, jail| {
-                    let effective_body = if params.body.is_none() && params.metadata.is_some() {
-                        Some(s.read_scratchpad(jail, id)?.1.body)
+                    Ok((output, summary))
+                }
+                ManageWorkspaceAction::CreateProject => {
+                    let space_ref =
+                        required_str(params.space.as_deref(), "space", "create_project")?;
+                    let name = required_str(params.name.as_deref(), "name", "create_project")?;
+                    let slug = trimmed_non_empty(params.project.as_deref());
+                    let description = params
+                        .description
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty());
+                    let primary_notes = params
+                        .primary_notes
+                        .map(|ps| normalize_note_refs(&engine, ps))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let tags = params.tags.unwrap_or_default();
+                    let parent_ref = if params.detach_parent == Some(true) {
+                        None
                     } else {
-                        params.body
+                        params
+                            .parent_project
+                            .as_ref()
+                            .and_then(|opt| opt.as_deref())
+                            .and_then(|s| trimmed_non_empty(Some(s)))
                     };
-                    let mut updated = s.update_scratchpad(
-                        id,
-                        params.title.as_deref(),
-                        kind,
-                        effective_body,
-                        params.tags,
-                        note_refs,
-                        params.metadata,
-                        params.archived,
-                        engine.embedder(),
-                    )?;
-                    if let Some(pin) = params.pin {
-                        updated = s.pin_scratchpad(id, pin)?;
-                    }
-                    Ok(updated)
-                }) {
-                    Ok(m) => m,
-                    Err(err) => return Self::err_result(err),
-                };
-                let summary = format!("Updated scratchpad '{}' ({}).", meta.title, meta.id);
-                let output = ManageWorkspaceOutput {
-                    action: ManageWorkspaceAction::UpdateScratchpad,
-                    vault_hash: engine.vault_hash(),
-                    space: None,
-                    project: None,
-                    scratchpad: Some(ScratchpadSummaryDto::from(meta)),
-                    promoted_note_path: None,
-                    stats: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageWorkspaceAction::SupersedeScratchpad => {
-                let old_id = match required_str(
-                    params.scratchpad_id.as_deref(),
-                    "scratchpad_id",
-                    "supersede_scratchpad",
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let title =
-                    match required_str(params.title.as_deref(), "title", "supersede_scratchpad") {
-                        Ok(v) => v,
-                        Err(err) => return Self::err_result(err),
-                    };
-                let Some(body) = params.body else {
-                    return Self::err_result(VaultError::validation(
-                        "'body' is required for action='supersede_scratchpad'",
-                    ));
-                };
-                let space_opt = trimmed_non_empty(params.space.as_deref());
-                let project_opt = trimmed_non_empty(params.project.as_deref());
-                let note_refs_override = match params
-                    .note_refs
-                    .map(|refs| normalize_note_refs(engine, refs))
-                    .transpose()
-                {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let kind_override = params.kind.map(Into::into);
-                let tags_override = params.tags;
-                let metadata = params.metadata.unwrap_or_default();
-                let pin_override = params.pin;
+                    let include_subproject_tasks = params.include_subproject_tasks.unwrap_or(false);
 
-                let new_meta = match engine.mutate_store(|s, _| {
-                    let old_meta = s
-                        .footer()
-                        .scratchpads
-                        .get(old_id)
-                        .ok_or_else(|| {
-                            VaultError::not_found(format!("scratchpad '{old_id}' not found"))
-                        })?
-                        .clone();
-                    let (space_id, project_id) = if let Some(proj_ref) = project_opt {
-                        let proj = s.get_project(proj_ref, space_opt)?;
-                        (proj.space_id.clone(), proj.id.clone())
+                    let project = engine.mutate_store(|s, _| {
+                        s.create_project(
+                            space_ref,
+                            name,
+                            slug,
+                            description,
+                            primary_notes,
+                            tags,
+                            parent_ref,
+                            include_subproject_tasks,
+                        )
+                    })?;
+                    let summary = format!("Created project '{}' ({}).", project.name, project.slug);
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::CreateProject,
+                        vault_hash: engine.vault_hash(),
+                        space: None,
+                        project: Some(project.into()),
+                        scratchpad: None,
+                        promoted_note_path: None,
+                        stats: None,
+                        projection_sync: None,
+                        preserved_old_folders: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageWorkspaceAction::UpdateProject => {
+                    let project_ref =
+                        required_str(params.project.as_deref(), "project", "update_project")?;
+                    let space_ref = trimmed_non_empty(params.space.as_deref());
+                    let description = optional_clearable_string(params.description);
+                    let primary_notes = params
+                        .primary_notes
+                        .map(|ps| normalize_note_refs(&engine, ps))
+                        .transpose()?;
+                    let status = params.status.map(Into::into);
+                    let parent_project_patch = if params.detach_parent == Some(true) {
+                        Some(None)
                     } else {
-                        (old_meta.space_id.clone(), old_meta.project_id.clone())
+                        params
+                            .parent_project
+                            .as_ref()
+                            .map(|opt| opt.as_deref().and_then(|s| trimmed_non_empty(Some(s))))
                     };
-                    let kind = kind_override.unwrap_or(old_meta.kind);
-                    let tags = tags_override.unwrap_or_else(|| old_meta.tags.clone());
-                    let note_refs =
-                        note_refs_override.unwrap_or_else(|| old_meta.note_refs.clone());
-                    let pin = pin_override.unwrap_or(old_meta.pin);
-                    let new_meta = s.append_scratchpad(
-                        &space_id,
-                        &project_id,
-                        title,
-                        kind,
-                        body,
-                        tags,
-                        note_refs,
-                        pin,
-                        metadata,
-                        engine.embedder(),
+
+                    let old_projection_entries =
+                        if parent_project_patch.is_some() && engine.enable_projections() {
+                            engine
+                                .with_store(|s| {
+                                    let target = s.get_project(project_ref, space_ref)?;
+                                    let mut ids = vec![target.id.clone()];
+                                    ids.extend(s.descendant_project_ids(&target.id, true));
+                                    Ok(ids
+                                        .into_iter()
+                                        .filter_map(|pid| {
+                                            let dir = s.project_dir_rel_path(&pid)?;
+                                            let md = s.project_board_md_path(&pid)?;
+                                            let canvas = format!("{dir}/_board.canvas");
+                                            Some((pid, dir, md, canvas))
+                                        })
+                                        .collect::<Vec<_>>())
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+
+                    let project = engine.mutate_store(|s, _| {
+                        s.update_project(
+                            project_ref,
+                            space_ref,
+                            params.name.as_deref(),
+                            description,
+                            status,
+                            primary_notes,
+                            params.tags,
+                            params.archived,
+                            parent_project_patch,
+                            params.include_subproject_tasks,
+                        )
+                    })?;
+
+                    let preserved =
+                        if !old_projection_entries.is_empty() && engine.enable_projections() {
+                            engine
+                                .cleanup_moved_project_projections(&old_projection_entries)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+
+                    let mut summary =
+                        format!("Updated project '{}' ({}).", project.name, project.slug);
+                    if !preserved.is_empty() {
+                        summary.push_str(&format!(
+                            " User files in previous folder(s) ({}) were left untouched.",
+                            preserved.join(", ")
+                        ));
+                    }
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::UpdateProject,
+                        vault_hash: engine.vault_hash(),
+                        space: None,
+                        project: Some(project.into()),
+                        scratchpad: None,
+                        promoted_note_path: None,
+                        stats: None,
+                        projection_sync: None,
+                        preserved_old_folders: if preserved.is_empty() {
+                            None
+                        } else {
+                            Some(preserved)
+                        },
+                    };
+                    Ok((output, summary))
+                }
+                ManageWorkspaceAction::AppendScratchpad => {
+                    let project_ref =
+                        required_str(params.project.as_deref(), "project", "append_scratchpad")?;
+                    let title =
+                        required_str(params.title.as_deref(), "title", "append_scratchpad")?;
+                    let Some(body) = params.body else {
+                        return Err(VaultError::validation(
+                            "'body' is required for action='append_scratchpad'",
+                        ));
+                    };
+                    let space_opt = trimmed_non_empty(params.space.as_deref());
+                    let kind = params
+                        .kind
+                        .map(Into::into)
+                        .unwrap_or(ScratchpadKind::DesignNote);
+                    let tags = params.tags.unwrap_or_default();
+                    let note_refs = params
+                        .note_refs
+                        .map(|refs| normalize_note_refs(&engine, refs))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let metadata = params.metadata.unwrap_or_default();
+                    let pin = params.pin.unwrap_or(false);
+                    let valid_from_ms = trimmed_non_empty(params.valid_from.as_deref())
+                        .map(parse_timestamp_ms)
+                        .transpose()?;
+                    let valid_until_ms = trimmed_non_empty(params.valid_until.as_deref())
+                        .map(parse_timestamp_ms)
+                        .transpose()?;
+
+                    let meta = engine.mutate_store(|s, _| {
+                        let proj = s.get_project(project_ref, space_opt)?;
+                        let space_id = proj.space_id.clone();
+                        let project_id = proj.id.clone();
+                        s.append_scratchpad_bitemporal(
+                            &space_id,
+                            &project_id,
+                            title,
+                            kind,
+                            body,
+                            tags,
+                            note_refs,
+                            pin,
+                            metadata,
+                            valid_from_ms,
+                            valid_until_ms,
+                            engine.embedder(),
+                        )
+                    })?;
+                    let summary = format!("Appended scratchpad '{}' ({}).", meta.title, meta.id);
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::AppendScratchpad,
+                        vault_hash: engine.vault_hash(),
+                        space: None,
+                        project: None,
+                        scratchpad: Some(ScratchpadSummaryDto::from(meta)),
+                        promoted_note_path: None,
+                        stats: None,
+                        projection_sync: None,
+                        preserved_old_folders: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageWorkspaceAction::UpdateScratchpad => {
+                    let id = required_str(
+                        params.scratchpad_id.as_deref(),
+                        "scratchpad_id",
+                        "update_scratchpad",
                     )?;
-                    s.supersede_scratchpad(old_id, &new_meta.id)?;
-                    Ok(new_meta)
-                }) {
-                    Ok(m) => m,
-                    Err(err) => return Self::err_result(err),
-                };
-                let summary = format!(
-                    "Superseded scratchpad '{old_id}' with '{}' ({}).",
-                    new_meta.title, new_meta.id
-                );
-                let output = ManageWorkspaceOutput {
-                    action: ManageWorkspaceAction::SupersedeScratchpad,
-                    vault_hash: engine.vault_hash(),
-                    space: None,
-                    project: None,
-                    scratchpad: Some(ScratchpadSummaryDto::from(new_meta)),
-                    promoted_note_path: None,
-                    stats: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageWorkspaceAction::PinScratchpad => {
-                let id = match required_str(
-                    params.scratchpad_id.as_deref(),
-                    "scratchpad_id",
-                    "pin_scratchpad",
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let pin = params.pin.unwrap_or(true);
-                let meta = match engine.mutate_store(|s, _| s.pin_scratchpad(id, pin)) {
-                    Ok(m) => m,
-                    Err(err) => return Self::err_result(err),
-                };
-                let verb = if pin { "Pinned" } else { "Unpinned" };
-                let summary = format!("{verb} scratchpad '{}' ({}).", meta.title, meta.id);
-                let output = ManageWorkspaceOutput {
-                    action: ManageWorkspaceAction::PinScratchpad,
-                    vault_hash: engine.vault_hash(),
-                    space: None,
-                    project: None,
-                    scratchpad: Some(ScratchpadSummaryDto::from(meta)),
-                    promoted_note_path: None,
-                    stats: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageWorkspaceAction::PromoteScratchpad => {
-                let id = match required_str(
-                    params.scratchpad_id.as_deref(),
-                    "scratchpad_id",
-                    "promote_scratchpad",
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let dest_raw = match required_str(
-                    params.dest_note_path.as_deref(),
-                    "dest_note_path",
-                    "promote_scratchpad",
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let validated = match engine
-                    .jail()
-                    .path_gate()
-                    .validate(dest_raw, PathOp::WriteText)
-                {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                if !validated.as_str().to_ascii_lowercase().ends_with(".md") {
-                    return Self::err_result(VaultError::validation(
-                        "'dest_note_path' must end with '.md'",
-                    ));
-                }
+                    let note_refs = params
+                        .note_refs
+                        .map(|refs| normalize_note_refs(&engine, refs))
+                        .transpose()?;
+                    let kind = params.kind.map(Into::into);
+                    let valid_from_ms = parse_optional_clearable_ts(params.valid_from)?;
+                    let valid_until_ms = parse_optional_clearable_ts(params.valid_until)?;
 
-                let (meta_before, blob) =
-                    match engine.with_store(|s| s.read_scratchpad(engine.jail(), id)) {
-                        Ok(pair) => pair,
-                        Err(err) => return Self::err_result(err),
+                    let meta = engine.mutate_store(|s, jail| {
+                        let mut updated = s.update_scratchpad_with_jail(
+                            Some(jail),
+                            id,
+                            params.title.as_deref(),
+                            kind,
+                            params.body,
+                            params.tags,
+                            note_refs,
+                            params.metadata,
+                            params.archived,
+                            valid_from_ms,
+                            valid_until_ms,
+                            engine.embedder(),
+                        )?;
+                        if let Some(pin) = params.pin {
+                            updated = s.pin_scratchpad(id, pin)?;
+                        }
+                        Ok(updated)
+                    })?;
+                    let summary = format!("Updated scratchpad '{}' ({}).", meta.title, meta.id);
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::UpdateScratchpad,
+                        vault_hash: engine.vault_hash(),
+                        space: None,
+                        project: None,
+                        scratchpad: Some(ScratchpadSummaryDto::from(meta)),
+                        promoted_note_path: None,
+                        stats: None,
+                        projection_sync: None,
+                        preserved_old_folders: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageWorkspaceAction::SupersedeScratchpad => {
+                    let old_id = required_str(
+                        params.scratchpad_id.as_deref(),
+                        "scratchpad_id",
+                        "supersede_scratchpad",
+                    )?;
+                    let title =
+                        required_str(params.title.as_deref(), "title", "supersede_scratchpad")?;
+                    let Some(body) = params.body else {
+                        return Err(VaultError::validation(
+                            "'body' is required for action='supersede_scratchpad'",
+                        ));
+                    };
+                    let space_opt = trimmed_non_empty(params.space.as_deref());
+                    let project_opt = trimmed_non_empty(params.project.as_deref());
+                    let note_refs_override = params
+                        .note_refs
+                        .map(|refs| normalize_note_refs(&engine, refs))
+                        .transpose()?;
+                    let kind_override = params.kind.map(Into::into);
+                    let tags_override = params.tags;
+                    let metadata = params.metadata.unwrap_or_default();
+                    let pin_override = params.pin;
+
+                    let new_meta = engine.mutate_store(|s, _| {
+                        let old_meta = s
+                            .footer()
+                            .scratchpads
+                            .get(old_id)
+                            .ok_or_else(|| {
+                                VaultError::not_found(format!("scratchpad '{old_id}' not found"))
+                            })?
+                            .clone();
+                        let (space_id, project_id) = if let Some(proj_ref) = project_opt {
+                            let proj = s.get_project(proj_ref, space_opt)?;
+                            (proj.space_id.clone(), proj.id.clone())
+                        } else {
+                            (old_meta.space_id.clone(), old_meta.project_id.clone())
+                        };
+                        let kind = kind_override.unwrap_or(old_meta.kind);
+                        let tags = tags_override.unwrap_or_else(|| old_meta.tags.clone());
+                        let note_refs =
+                            note_refs_override.unwrap_or_else(|| old_meta.note_refs.clone());
+                        let pin = pin_override.unwrap_or(old_meta.pin);
+                        let new_meta = s.append_scratchpad(
+                            &space_id,
+                            &project_id,
+                            title,
+                            kind,
+                            body,
+                            tags,
+                            note_refs,
+                            pin,
+                            metadata,
+                            engine.embedder(),
+                        )?;
+                        s.supersede_scratchpad(old_id, &new_meta.id)?;
+                        Ok(new_meta)
+                    })?;
+                    let summary = format!(
+                        "Superseded scratchpad '{old_id}' with '{}' ({}).",
+                        new_meta.title, new_meta.id
+                    );
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::SupersedeScratchpad,
+                        vault_hash: engine.vault_hash(),
+                        space: None,
+                        project: None,
+                        scratchpad: Some(ScratchpadSummaryDto::from(new_meta)),
+                        promoted_note_path: None,
+                        stats: None,
+                        projection_sync: None,
+                        preserved_old_folders: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageWorkspaceAction::PinScratchpad => {
+                    let id = required_str(
+                        params.scratchpad_id.as_deref(),
+                        "scratchpad_id",
+                        "pin_scratchpad",
+                    )?;
+                    let pin = params.pin.unwrap_or(true);
+                    let meta = engine.mutate_store(|s, _| s.pin_scratchpad(id, pin))?;
+                    let verb = if pin { "Pinned" } else { "Unpinned" };
+                    let summary = format!("{verb} scratchpad '{}' ({}).", meta.title, meta.id);
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::PinScratchpad,
+                        vault_hash: engine.vault_hash(),
+                        space: None,
+                        project: None,
+                        scratchpad: Some(ScratchpadSummaryDto::from(meta)),
+                        promoted_note_path: None,
+                        stats: None,
+                        projection_sync: None,
+                        preserved_old_folders: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageWorkspaceAction::PromoteScratchpad => {
+                    let id = required_str(
+                        params.scratchpad_id.as_deref(),
+                        "scratchpad_id",
+                        "promote_scratchpad",
+                    )?;
+                    let dest_raw = required_str(
+                        params.dest_note_path.as_deref(),
+                        "dest_note_path",
+                        "promote_scratchpad",
+                    )?;
+                    let validated = engine
+                        .jail()
+                        .path_gate()
+                        .validate(dest_raw, PathOp::WriteText)?;
+                    if !validated.as_str().to_ascii_lowercase().ends_with(".md") {
+                        return Err(VaultError::validation(
+                            "'dest_note_path' must end with '.md'",
+                        ));
+                    }
+
+                    let (meta_before, blob) =
+                        engine.with_store(|s| s.read_scratchpad(engine.jail(), id))?;
+
+                    let section_body = format!(
+                        "## {}\n\n{}\n",
+                        meta_before.title,
+                        blob.body.trim_end_matches(['\r', '\n'])
+                    );
+                    let section_target = trimmed_non_empty(params.section.as_deref());
+
+                    let written = match engine.jail().read_text(validated.as_str()) {
+                        Ok(existing) => {
+                            let updated = if let Some(heading) = section_target {
+                                patch_markdown_section(
+                                    &existing.content,
+                                    "heading",
+                                    heading,
+                                    SectionOp::Append,
+                                    &section_body,
+                                )?
+                            } else {
+                                append_with_newline(&existing.content, &section_body)
+                            };
+                            engine.jail().write_atomic(
+                                &existing.rel_path,
+                                &updated,
+                                false,
+                                Some(&existing.content_hash),
+                            )?
+                        }
+                        Err(err) if err.code == ErrorCode::NotFound => {
+                            let content = if let Some(heading) = section_target {
+                                format!("# {heading}\n\n{section_body}")
+                            } else {
+                                section_body
+                            };
+                            engine
+                                .jail()
+                                .write_atomic(validated.as_str(), &content, true, None)?
+                        }
+                        Err(err) => return Err(err),
                     };
 
-                let section_body = format!(
-                    "## {}\n\n{}\n",
-                    meta_before.title,
-                    blob.body.trim_end_matches(['\r', '\n'])
-                );
-                let section_target = trimmed_non_empty(params.section.as_deref());
+                    upsert_or_refresh(&engine, &written.rel_path)?;
+                    let meta =
+                        engine.mutate_store(|s, _| s.promote_scratchpad(id, &written.rel_path))?;
 
-                let written = match engine.jail().read_text(validated.as_str()) {
-                    Ok(existing) => {
-                        let updated = if let Some(heading) = section_target {
-                            match patch_markdown_section(
-                                &existing.content,
-                                "heading",
-                                heading,
-                                SectionOp::Append,
-                                &section_body,
-                            ) {
-                                Ok(s) => s,
-                                Err(err) => return Self::err_result(err),
-                            }
-                        } else {
-                            append_with_newline(&existing.content, &section_body)
-                        };
-                        match engine.jail().write_atomic(
-                            &existing.rel_path,
-                            &updated,
-                            false,
-                            Some(&existing.content_hash),
-                        ) {
-                            Ok(w) => w,
-                            Err(err) => return Self::err_result(err),
-                        }
-                    }
-                    Err(err) if err.code == ErrorCode::NotFound => {
-                        let content = if let Some(heading) = section_target {
-                            format!("# {heading}\n\n{section_body}")
-                        } else {
-                            section_body
-                        };
-                        match engine
-                            .jail()
-                            .write_atomic(validated.as_str(), &content, true, None)
-                        {
-                            Ok(w) => w,
-                            Err(err) => return Self::err_result(err),
-                        }
-                    }
-                    Err(err) => return Self::err_result(err),
-                };
-
-                if let Err(err) = engine.refresh() {
-                    return Self::err_result(err);
-                }
-
-                let meta =
-                    match engine.mutate_store(|s, _| s.promote_scratchpad(id, &written.rel_path)) {
-                        Ok(m) => m,
-                        Err(err) => return Self::err_result(err),
+                    let summary = format!(
+                        "Promoted scratchpad '{}' ({}) to '{}'.",
+                        meta.title, meta.id, written.rel_path
+                    );
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::PromoteScratchpad,
+                        vault_hash: engine.vault_hash(),
+                        space: None,
+                        project: None,
+                        scratchpad: Some(ScratchpadSummaryDto::from(meta)),
+                        promoted_note_path: Some(written.rel_path),
+                        stats: None,
+                        projection_sync: None,
+                        preserved_old_folders: None,
                     };
-
-                let summary = format!(
-                    "Promoted scratchpad '{}' ({}) to '{}'.",
-                    meta.title, meta.id, written.rel_path
-                );
-                let output = ManageWorkspaceOutput {
-                    action: ManageWorkspaceAction::PromoteScratchpad,
-                    vault_hash: engine.vault_hash(),
-                    space: None,
-                    project: None,
-                    scratchpad: Some(ScratchpadSummaryDto::from(meta)),
-                    promoted_note_path: Some(written.rel_path),
-                    stats: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageWorkspaceAction::CompactStore => {
-                if let Err(err) = engine.compact_store() {
-                    return Self::err_result(err);
+                    Ok((output, summary))
                 }
-                let stats = match engine.with_store(|s| Ok(s.stats())) {
-                    Ok(st) => st,
-                    Err(err) => return Self::err_result(err),
-                };
-                let summary = format!(
-                    "Compacted store ({} live blob bytes, {} dead bytes).",
-                    stats.live_blob_bytes, stats.dead_bytes
-                );
-                let output = ManageWorkspaceOutput {
-                    action: ManageWorkspaceAction::CompactStore,
-                    vault_hash: engine.vault_hash(),
-                    space: None,
-                    project: None,
-                    scratchpad: None,
-                    promoted_note_path: None,
-                    stats: Some(stats.into()),
-                };
-                Self::ok_structured(&output, summary)
+                ManageWorkspaceAction::CompactStore => {
+                    engine.compact_store()?;
+                    let stats = engine.with_store(|s| Ok(s.stats()))?;
+                    let summary = format!(
+                        "Compacted store ({} live blob bytes, {} dead bytes).",
+                        stats.live_blob_bytes, stats.dead_bytes
+                    );
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::CompactStore,
+                        vault_hash: engine.vault_hash(),
+                        space: None,
+                        project: None,
+                        scratchpad: None,
+                        promoted_note_path: None,
+                        stats: Some(stats.into()),
+                        projection_sync: None,
+                        preserved_old_folders: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageWorkspaceAction::SyncProjections => {
+                    let report = engine.sync_projections()?;
+                    let stats = engine.with_store(|s| Ok(s.stats()))?;
+                    let summary = format!(
+                        "Synced projections ({} file(s) written, {} task checkbox(es) reconciled).",
+                        report.files_written, report.reconciled_tasks
+                    );
+                    let output = ManageWorkspaceOutput {
+                        action: ManageWorkspaceAction::SyncProjections,
+                        vault_hash: engine.vault_hash(),
+                        space: None,
+                        project: None,
+                        scratchpad: None,
+                        promoted_note_path: None,
+                        stats: Some(stats.into()),
+                        projection_sync: Some(ProjectionSyncDto {
+                            reconciled_tasks: report.reconciled_tasks,
+                            files_written: report.files_written,
+                            files: report.files,
+                        }),
+                        preserved_old_folders: None,
+                    };
+                    Ok((output, summary))
+                }
             }
+        })
+        .await?;
+
+        match res {
+            Ok((output, summary)) => Self::ok_structured(&output, summary),
+            Err(err) => Self::err_result(err),
         }
     }
 
@@ -1833,267 +1731,235 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        let now_ms = now_epoch_ms();
-
-        match params.action {
-            ManageTasksAction::CreateTask => {
-                let title = match required_str(params.title.as_deref(), "title", "create_task") {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let description = params
-                    .description
-                    .map(|d| d.trim().to_string())
-                    .filter(|d| !d.is_empty());
-                let priority = params
-                    .priority
-                    .map(Into::into)
-                    .unwrap_or(TaskPriority::Medium);
-                let space_ref = trimmed_non_empty(params.space.as_deref());
-                let project_ref = trimmed_non_empty(params.project.as_deref());
-                let note_ref = match trimmed_non_empty(params.note_ref.as_deref())
-                    .map(|nr| normalize_note_ref(engine, nr))
-                    .transpose()
-                {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let tags = params.tags.unwrap_or_default();
-                let due_at_ms = match trimmed_non_empty(params.due_at.as_deref())
-                    .map(|s| parse_timestamp_or_relative_ms(s, now_ms))
-                    .transpose()
-                {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let blocked_by = params.blocked_by.unwrap_or_default();
-                let initial_status = params.status.map(TaskStatus::from);
-                let transition_note = params
-                    .transition_note
-                    .map(|n| n.trim().to_string())
-                    .filter(|n| !n.is_empty());
-
-                let task = match engine.mutate_store(|s, _| {
-                    let mut rec = s.create_task(
-                        title,
-                        description,
-                        priority,
-                        space_ref,
-                        project_ref,
-                        note_ref,
-                        tags,
-                        due_at_ms,
-                        params.estimated_mins,
-                        blocked_by,
-                    )?;
-                    if let Some(st) = initial_status
-                        && st != TaskStatus::Todo
-                    {
-                        rec = s.transition_task(&rec.id, st, transition_note)?;
-                    }
-                    Ok(rec)
-                }) {
-                    Ok(t) => t,
-                    Err(err) => return Self::err_result(err),
-                };
-
-                let summary = format!("Created task '{}' ({}).", task.title, task.id);
-                let output = ManageTasksOutput {
-                    action: ManageTasksAction::CreateTask,
-                    vault_hash: engine.vault_hash(),
-                    task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
-                    deleted_task_id: None,
-                };
-                Self::ok_structured(&output, summary)
+        let res = Self::run_blocking(move || -> VaultResult<(ManageTasksOutput, String)> {
+            if engine.enable_projections() {
+                let _ = engine.reconcile_projection_checkboxes();
             }
-            ManageTasksAction::UpdateTask => {
-                let task_id =
-                    match required_str(params.task_id.as_deref(), "task_id", "update_task") {
-                        Ok(v) => v,
-                        Err(err) => return Self::err_result(err),
-                    };
-                let description = optional_clearable_string(params.description);
-                let priority = params.priority.map(Into::into);
-                let space_opt = params.space.as_deref().map(|s| trimmed_non_empty(Some(s)));
-                let project_opt = params
-                    .project
-                    .as_deref()
-                    .map(|p| trimmed_non_empty(Some(p)));
-                let note_ref = match params.note_ref {
-                    None => None,
-                    Some(raw) => {
-                        if raw.trim().is_empty() {
-                            Some(None)
-                        } else {
-                            match normalize_note_ref(engine, &raw) {
-                                Ok(p) => Some(Some(p)),
-                                Err(err) => return Self::err_result(err),
-                            }
+
+            let now_ms = now_epoch_ms();
+
+            match params.action {
+                ManageTasksAction::CreateTask => {
+                    let title = required_str(params.title.as_deref(), "title", "create_task")?;
+                    let description = params
+                        .description
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty());
+                    let priority = params
+                        .priority
+                        .map(Into::into)
+                        .unwrap_or(TaskPriority::Medium);
+                    let space_ref = trimmed_non_empty(params.space.as_deref());
+                    let project_ref = trimmed_non_empty(params.project.as_deref());
+                    let note_ref = trimmed_non_empty(params.note_ref.as_deref())
+                        .map(|nr| normalize_note_ref(&engine, nr))
+                        .transpose()?;
+                    let tags = params.tags.unwrap_or_default();
+                    let due_at_ms = trimmed_non_empty(params.due_at.as_deref())
+                        .map(|s| parse_timestamp_or_relative_ms(s, now_ms))
+                        .transpose()?;
+                    let blocked_by = params.blocked_by.unwrap_or_default();
+                    let initial_status = params.status.map(TaskStatus::from);
+                    let transition_note = params
+                        .transition_note
+                        .map(|n| n.trim().to_string())
+                        .filter(|n| !n.is_empty());
+
+                    let task = engine.mutate_store(|s, _| {
+                        let mut rec = s.create_task(
+                            title,
+                            description,
+                            priority,
+                            space_ref,
+                            project_ref,
+                            note_ref,
+                            tags,
+                            due_at_ms,
+                            params.estimated_mins.flatten(),
+                            blocked_by,
+                        )?;
+                        if let Some(st) = initial_status
+                            && st != TaskStatus::Todo
+                        {
+                            rec = s.transition_task(&rec.id, st, transition_note)?;
                         }
-                    }
-                };
-                let due_at_ms = match params.due_at {
-                    None => None,
-                    Some(raw) => {
-                        if raw.trim().is_empty() {
-                            Some(None)
-                        } else {
-                            match parse_timestamp_or_relative_ms(&raw, now_ms) {
-                                Ok(ts) => Some(Some(ts)),
-                                Err(err) => return Self::err_result(err),
-                            }
-                        }
-                    }
-                };
-                let status_opt = params.status.map(TaskStatus::from);
-                let transition_note = params
-                    .transition_note
-                    .map(|n| n.trim().to_string())
-                    .filter(|n| !n.is_empty());
+                        Ok(rec)
+                    })?;
 
-                let task = match engine.mutate_store(|s, _| {
-                    let _ = s.get_task(task_id)?;
-                    let mut rec = s.update_task(
-                        task_id,
-                        params.title.as_deref(),
-                        description,
-                        priority,
-                        space_opt,
-                        project_opt,
-                        note_ref,
-                        params.tags,
-                        due_at_ms,
-                        params.estimated_mins.map(Some),
-                        params.blocked_by,
-                        None,
-                    )?;
-                    if let Some(st) = status_opt
-                        && st != rec.status
-                    {
-                        rec = s.transition_task(task_id, st, transition_note)?;
-                    }
-                    Ok(rec)
-                }) {
-                    Ok(t) => t,
-                    Err(err) => return Self::err_result(err),
-                };
-
-                let summary = format!("Updated task '{}' ({}).", task.title, task.id);
-                let output = ManageTasksOutput {
-                    action: ManageTasksAction::UpdateTask,
-                    vault_hash: engine.vault_hash(),
-                    task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
-                    deleted_task_id: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageTasksAction::TransitionTask => {
-                let task_id =
-                    match required_str(params.task_id.as_deref(), "task_id", "transition_task") {
-                        Ok(v) => v,
-                        Err(err) => return Self::err_result(err),
+                    let summary = format!("Created task '{}' ({}).", task.title, task.id);
+                    let output = ManageTasksOutput {
+                        action: ManageTasksAction::CreateTask,
+                        vault_hash: engine.vault_hash(),
+                        task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
+                        deleted_task_id: None,
                     };
-                let Some(status) = params.status else {
-                    return Self::err_result(VaultError::validation(
-                        "'status' is required for action='transition_task'",
-                    ));
-                };
-                let transition_note = params
-                    .transition_note
-                    .map(|n| n.trim().to_string())
-                    .filter(|n| !n.is_empty());
-
-                let task = match engine
-                    .mutate_store(|s, _| s.transition_task(task_id, status.into(), transition_note))
-                {
-                    Ok(t) => t,
-                    Err(err) => return Self::err_result(err),
-                };
-
-                let summary = format!(
-                    "Transitioned task '{}' ({}) to '{}'.",
-                    task.title,
-                    task.id,
-                    task.status.as_str()
-                );
-                let output = ManageTasksOutput {
-                    action: ManageTasksAction::TransitionTask,
-                    vault_hash: engine.vault_hash(),
-                    task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
-                    deleted_task_id: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageTasksAction::LogTime => {
-                let task_id = match required_str(params.task_id.as_deref(), "task_id", "log_time") {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let Some(secs) = params.secs else {
-                    return Self::err_result(VaultError::validation(
-                        "'secs' is required for action='log_time'",
-                    ));
-                };
-
-                let task = match engine.mutate_store(|s, _| s.log_task_time(task_id, secs)) {
-                    Ok(t) => t,
-                    Err(err) => return Self::err_result(err),
-                };
-
-                let summary = format!(
-                    "Logged {secs}s on task '{}' ({}; total {}s).",
-                    task.title,
-                    task.id,
-                    task.effective_active_secs(now_epoch_ms())
-                );
-                let output = ManageTasksOutput {
-                    action: ManageTasksAction::LogTime,
-                    vault_hash: engine.vault_hash(),
-                    task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
-                    deleted_task_id: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageTasksAction::DeleteTask => {
-                let task_id =
-                    match required_str(params.task_id.as_deref(), "task_id", "delete_task") {
-                        Ok(v) => v,
-                        Err(err) => return Self::err_result(err),
-                    };
-
-                if let Err(err) = engine.mutate_store(|s, _| {
-                    let _ = s.get_task(task_id)?;
-                    s.update_task(
-                        task_id,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(true),
-                    )?;
-                    Ok(())
-                }) {
-                    return Self::err_result(err);
+                    Ok((output, summary))
                 }
+                ManageTasksAction::UpdateTask => {
+                    let task_id =
+                        required_str(params.task_id.as_deref(), "task_id", "update_task")?;
+                    let description = optional_clearable_string(params.description);
+                    let priority = params.priority.map(Into::into);
+                    let space_opt = params.space.as_deref().map(|s| trimmed_non_empty(Some(s)));
+                    let project_opt = params
+                        .project
+                        .as_deref()
+                        .map(|p| trimmed_non_empty(Some(p)));
+                    let note_ref = match params.note_ref {
+                        None => None,
+                        Some(raw) => {
+                            if raw.trim().is_empty() {
+                                Some(None)
+                            } else {
+                                Some(Some(normalize_note_ref(&engine, &raw)?))
+                            }
+                        }
+                    };
+                    let due_at_ms = match params.due_at {
+                        None => None,
+                        Some(raw) => {
+                            if raw.trim().is_empty() {
+                                Some(None)
+                            } else {
+                                Some(Some(parse_timestamp_or_relative_ms(&raw, now_ms)?))
+                            }
+                        }
+                    };
+                    let status_opt = params.status.map(TaskStatus::from);
+                    let transition_note = params
+                        .transition_note
+                        .map(|n| n.trim().to_string())
+                        .filter(|n| !n.is_empty());
 
-                let output = ManageTasksOutput {
-                    action: ManageTasksAction::DeleteTask,
-                    vault_hash: engine.vault_hash(),
-                    task: None,
-                    deleted_task_id: Some(task_id.to_string()),
-                };
-                Self::ok_structured(&output, format!("Deleted task '{task_id}'."))
+                    let task = engine.mutate_store(|s, _| {
+                        let _ = s.get_task(task_id)?;
+                        let mut rec = s.update_task(
+                            task_id,
+                            params.title.as_deref(),
+                            description,
+                            priority,
+                            space_opt,
+                            project_opt,
+                            note_ref,
+                            params.tags,
+                            due_at_ms,
+                            params.estimated_mins,
+                            params.blocked_by,
+                            None,
+                        )?;
+                        if let Some(st) = status_opt
+                            && st != rec.status
+                        {
+                            rec = s.transition_task(task_id, st, transition_note)?;
+                        }
+                        Ok(rec)
+                    })?;
+
+                    let summary = format!("Updated task '{}' ({}).", task.title, task.id);
+                    let output = ManageTasksOutput {
+                        action: ManageTasksAction::UpdateTask,
+                        vault_hash: engine.vault_hash(),
+                        task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
+                        deleted_task_id: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageTasksAction::TransitionTask => {
+                    let task_id =
+                        required_str(params.task_id.as_deref(), "task_id", "transition_task")?;
+                    let Some(status) = params.status else {
+                        return Err(VaultError::validation(
+                            "'status' is required for action='transition_task'",
+                        ));
+                    };
+                    let transition_note = params
+                        .transition_note
+                        .map(|n| n.trim().to_string())
+                        .filter(|n| !n.is_empty());
+
+                    let task = engine.mutate_store(|s, _| {
+                        s.transition_task(task_id, status.into(), transition_note)
+                    })?;
+
+                    let summary = format!(
+                        "Transitioned task '{}' ({}) to '{}'.",
+                        task.title,
+                        task.id,
+                        task.status.as_str()
+                    );
+                    let output = ManageTasksOutput {
+                        action: ManageTasksAction::TransitionTask,
+                        vault_hash: engine.vault_hash(),
+                        task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
+                        deleted_task_id: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageTasksAction::LogTime => {
+                    let task_id = required_str(params.task_id.as_deref(), "task_id", "log_time")?;
+                    let Some(secs) = params.secs else {
+                        return Err(VaultError::validation(
+                            "'secs' is required for action='log_time'",
+                        ));
+                    };
+
+                    let task = engine.mutate_store(|s, _| s.log_task_time(task_id, secs))?;
+                    let summary = format!(
+                        "Logged {secs}s on task '{}' ({}; total {}s).",
+                        task.title,
+                        task.id,
+                        task.effective_active_secs(now_epoch_ms())
+                    );
+                    let output = ManageTasksOutput {
+                        action: ManageTasksAction::LogTime,
+                        vault_hash: engine.vault_hash(),
+                        task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
+                        deleted_task_id: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageTasksAction::DeleteTask => {
+                    let task_id =
+                        required_str(params.task_id.as_deref(), "task_id", "delete_task")?;
+
+                    engine.mutate_store(|s, _| {
+                        let _ = s.get_task(task_id)?;
+                        s.update_task(
+                            task_id,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(true),
+                        )?;
+                        Ok(())
+                    })?;
+
+                    let output = ManageTasksOutput {
+                        action: ManageTasksAction::DeleteTask,
+                        vault_hash: engine.vault_hash(),
+                        task: None,
+                        deleted_task_id: Some(task_id.to_string()),
+                    };
+                    Ok((output, format!("Deleted task '{task_id}'.")))
+                }
             }
+        })
+        .await?;
+
+        match res {
+            Ok((output, summary)) => Self::ok_structured(&output, summary),
+            Err(err) => Self::err_result(err),
         }
     }
 
@@ -2119,226 +1985,196 @@ impl ObsidianServer {
         }
 
         let engine = match self.resolve_vault(params.vault.as_deref()) {
-            Ok(engine) => engine,
+            Ok(engine) => Arc::clone(engine),
             Err(err) => return Self::err_result(err),
         };
 
-        let now_ms = now_epoch_ms();
+        let res = Self::run_blocking(move || -> VaultResult<(ManageRemindersOutput, String)> {
+            if engine.enable_projections() {
+                let _ = engine.reconcile_projection_checkboxes();
+            }
 
-        match params.action {
-            ManageRemindersAction::CreateReminder => {
-                let message =
-                    match required_str(params.message.as_deref(), "message", "create_reminder") {
-                        Ok(v) => v,
-                        Err(err) => return Self::err_result(err),
+            let now_ms = now_epoch_ms();
+
+            match params.action {
+                ManageRemindersAction::CreateReminder => {
+                    let message =
+                        required_str(params.message.as_deref(), "message", "create_reminder")?;
+                    let Some(trigger_type) = params.trigger_type else {
+                        return Err(VaultError::validation(
+                            "'trigger_type' is required for action='create_reminder'",
+                        ));
                     };
-                let Some(trigger_type) = params.trigger_type else {
-                    return Self::err_result(VaultError::validation(
-                        "'trigger_type' is required for action='create_reminder'",
-                    ));
-                };
-                let recurrence = match params
-                    .recurrence
-                    .unwrap_or(ReminderRecurrenceDto::None)
-                    .into_model(params.every_hours)
-                {
-                    Ok(r) => r,
-                    Err(err) => return Self::err_result(err),
-                };
+                    let recurrence = params
+                        .recurrence
+                        .unwrap_or(ReminderRecurrenceDto::None)
+                        .into_model(params.every_hours)?;
 
-                let space_opt = trimmed_non_empty(params.space.as_deref());
-                let project_opt = trimmed_non_empty(params.project.as_deref());
-                let note_ref_opt = match trimmed_non_empty(params.note_path.as_deref())
-                    .map(|p| normalize_note_ref(engine, p))
-                    .transpose()
-                {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let task_id_opt = trimmed_non_empty(params.task_id.as_deref()).map(str::to_string);
+                    let space_opt = trimmed_non_empty(params.space.as_deref());
+                    let project_opt = trimmed_non_empty(params.project.as_deref());
+                    let note_ref_opt = trimmed_non_empty(params.note_path.as_deref())
+                        .map(|p| normalize_note_ref(&engine, p))
+                        .transpose()?;
+                    let task_id_opt =
+                        trimmed_non_empty(params.task_id.as_deref()).map(str::to_string);
 
-                enum PendingTrigger {
-                    Ready(ReminderTrigger),
-                    ResolveProject { project_ref: String },
-                }
-
-                let pending_trigger = match trigger_type {
-                    ReminderTriggerTypeDto::At => {
-                        let fire_at_raw = match required_str(
-                            params.fire_at.as_deref(),
-                            "fire_at",
-                            "create_reminder",
-                        ) {
-                            Ok(v) => v,
-                            Err(err) => return Self::err_result(err),
-                        };
-                        let fire_at_ms = match parse_timestamp_or_relative_ms(fire_at_raw, now_ms) {
-                            Ok(ts) => ts,
-                            Err(err) => return Self::err_result(err),
-                        };
-                        PendingTrigger::Ready(ReminderTrigger::At { fire_at_ms })
+                    enum PendingTrigger {
+                        Ready(ReminderTrigger),
+                        ResolveProject { project_ref: String },
                     }
-                    ReminderTriggerTypeDto::OnNoteRead => {
-                        let Some(note_path) = note_ref_opt.clone() else {
-                            return Self::err_result(VaultError::validation(
-                                "'note_path' is required when trigger_type='on_note_read'",
-                            ));
-                        };
-                        PendingTrigger::Ready(ReminderTrigger::OnNoteRead { note_path })
-                    }
-                    ReminderTriggerTypeDto::OnProjectOpen => {
-                        let Some(project_ref) = project_opt else {
-                            return Self::err_result(VaultError::validation(
-                                "'project' is required when trigger_type='on_project_open'",
-                            ));
-                        };
-                        PendingTrigger::ResolveProject {
-                            project_ref: project_ref.to_string(),
+
+                    let pending_trigger = match trigger_type {
+                        ReminderTriggerTypeDto::At => {
+                            let fire_at_raw = required_str(
+                                params.fire_at.as_deref(),
+                                "fire_at",
+                                "create_reminder",
+                            )?;
+                            let fire_at_ms = parse_timestamp_or_relative_ms(fire_at_raw, now_ms)?;
+                            PendingTrigger::Ready(ReminderTrigger::At { fire_at_ms })
                         }
-                    }
-                    ReminderTriggerTypeDto::OnTaskDue => {
-                        let Some(tid) = task_id_opt.clone() else {
-                            return Self::err_result(VaultError::validation(
-                                "'task_id' is required when trigger_type='on_task_due'",
-                            ));
-                        };
-                        PendingTrigger::Ready(ReminderTrigger::OnTaskDue {
-                            task_id: tid,
-                            lead_mins: params.lead_mins.unwrap_or(0),
-                        })
-                    }
-                };
-
-                let reminder = match engine.mutate_store(|s, _| {
-                    let trigger = match pending_trigger {
-                        PendingTrigger::Ready(t) => t,
-                        PendingTrigger::ResolveProject { project_ref } => {
-                            let proj_id = s.get_project(&project_ref, space_opt)?.id.clone();
-                            ReminderTrigger::OnProjectOpen {
-                                project_id: proj_id,
+                        ReminderTriggerTypeDto::OnNoteRead => {
+                            let Some(note_path) = note_ref_opt.clone() else {
+                                return Err(VaultError::validation(
+                                    "'note_path' is required when trigger_type='on_note_read'",
+                                ));
+                            };
+                            PendingTrigger::Ready(ReminderTrigger::OnNoteRead { note_path })
+                        }
+                        ReminderTriggerTypeDto::OnProjectOpen => {
+                            let Some(project_ref) = project_opt else {
+                                return Err(VaultError::validation(
+                                    "'project' is required when trigger_type='on_project_open'",
+                                ));
+                            };
+                            PendingTrigger::ResolveProject {
+                                project_ref: project_ref.to_string(),
                             }
                         }
+                        ReminderTriggerTypeDto::OnTaskDue => {
+                            let Some(tid) = task_id_opt.clone() else {
+                                return Err(VaultError::validation(
+                                    "'task_id' is required when trigger_type='on_task_due'",
+                                ));
+                            };
+                            PendingTrigger::Ready(ReminderTrigger::OnTaskDue {
+                                task_id: tid,
+                                lead_mins: params.lead_mins.unwrap_or(0),
+                            })
+                        }
                     };
-                    s.create_reminder(
-                        message,
-                        trigger,
-                        recurrence,
-                        space_opt,
-                        project_opt,
-                        note_ref_opt,
-                        task_id_opt,
-                    )
-                }) {
-                    Ok(r) => r,
-                    Err(err) => return Self::err_result(err),
-                };
 
-                let summary = format!("Created reminder '{}' ({}).", reminder.message, reminder.id);
-                let output = ManageRemindersOutput {
-                    action: ManageRemindersAction::CreateReminder,
-                    vault_hash: engine.vault_hash(),
-                    reminder: Some(reminder.into()),
-                    deleted_reminder_id: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageRemindersAction::SnoozeReminder => {
-                let id = match required_str(
-                    params.reminder_id.as_deref(),
-                    "reminder_id",
-                    "snooze_reminder",
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-                let snooze_until_ms = match (
-                    trimmed_non_empty(params.snooze_until.as_deref()),
-                    params.snooze_mins,
-                ) {
-                    (Some(_), Some(_)) => {
-                        return Self::err_result(VaultError::validation(
-                            "cannot specify both 'snooze_until' and 'snooze_mins'",
-                        ));
-                    }
-                    (Some(raw), None) => match parse_timestamp_or_relative_ms(raw, now_ms) {
-                        Ok(ts) => ts,
-                        Err(err) => return Self::err_result(err),
-                    },
-                    (None, Some(mins)) => {
-                        if mins == 0 {
-                            return Self::err_result(VaultError::validation(
-                                "'snooze_mins' must be at least 1",
+                    let reminder = engine.mutate_store(|s, _| {
+                        let trigger = match pending_trigger {
+                            PendingTrigger::Ready(t) => t,
+                            PendingTrigger::ResolveProject { project_ref } => {
+                                let proj_id = s.get_project(&project_ref, space_opt)?.id.clone();
+                                ReminderTrigger::OnProjectOpen {
+                                    project_id: proj_id,
+                                }
+                            }
+                        };
+                        s.create_reminder(
+                            message,
+                            trigger,
+                            recurrence,
+                            space_opt,
+                            project_opt,
+                            note_ref_opt,
+                            task_id_opt,
+                        )
+                    })?;
+
+                    let summary =
+                        format!("Created reminder '{}' ({}).", reminder.message, reminder.id);
+                    let output = ManageRemindersOutput {
+                        action: ManageRemindersAction::CreateReminder,
+                        vault_hash: engine.vault_hash(),
+                        reminder: Some(reminder.into()),
+                        deleted_reminder_id: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageRemindersAction::SnoozeReminder => {
+                    let id = required_str(
+                        params.reminder_id.as_deref(),
+                        "reminder_id",
+                        "snooze_reminder",
+                    )?;
+                    let snooze_until_ms = match (
+                        trimmed_non_empty(params.snooze_until.as_deref()),
+                        params.snooze_mins,
+                    ) {
+                        (Some(_), Some(_)) => {
+                            return Err(VaultError::validation(
+                                "cannot specify both 'snooze_until' and 'snooze_mins'",
                             ));
                         }
-                        now_ms.saturating_add(i64::from(mins) * 60_000)
-                    }
-                    (None, None) => now_ms.saturating_add(15 * 60_000),
-                };
-
-                let reminder =
-                    match engine.mutate_store(|s, _| s.snooze_reminder(id, snooze_until_ms)) {
-                        Ok(r) => r,
-                        Err(err) => return Self::err_result(err),
+                        (Some(raw), None) => parse_timestamp_or_relative_ms(raw, now_ms)?,
+                        (None, Some(mins)) => {
+                            if mins == 0 {
+                                return Err(VaultError::validation(
+                                    "'snooze_mins' must be at least 1",
+                                ));
+                            }
+                            now_ms.saturating_add(i64::from(mins) * 60_000)
+                        }
+                        (None, None) => now_ms.saturating_add(15 * 60_000),
                     };
 
-                let summary = format!("Snoozed reminder '{}' ({}).", reminder.message, reminder.id);
-                let output = ManageRemindersOutput {
-                    action: ManageRemindersAction::SnoozeReminder,
-                    vault_hash: engine.vault_hash(),
-                    reminder: Some(reminder.into()),
-                    deleted_reminder_id: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageRemindersAction::DismissReminder => {
-                let id = match required_str(
-                    params.reminder_id.as_deref(),
-                    "reminder_id",
-                    "dismiss_reminder",
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-
-                let reminder = match engine.mutate_store(|s, _| s.dismiss_reminder(id)) {
-                    Ok(r) => r,
-                    Err(err) => return Self::err_result(err),
-                };
-
-                let summary = format!(
-                    "Dismissed reminder '{}' ({}).",
-                    reminder.message, reminder.id
-                );
-                let output = ManageRemindersOutput {
-                    action: ManageRemindersAction::DismissReminder,
-                    vault_hash: engine.vault_hash(),
-                    reminder: Some(reminder.into()),
-                    deleted_reminder_id: None,
-                };
-                Self::ok_structured(&output, summary)
-            }
-            ManageRemindersAction::DeleteReminder => {
-                let id = match required_str(
-                    params.reminder_id.as_deref(),
-                    "reminder_id",
-                    "delete_reminder",
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return Self::err_result(err),
-                };
-
-                if let Err(err) = engine.mutate_store(|s, _| s.delete_reminder(id).map(|_| ())) {
-                    return Self::err_result(err);
+                    let reminder =
+                        engine.mutate_store(|s, _| s.snooze_reminder(id, snooze_until_ms))?;
+                    let summary =
+                        format!("Snoozed reminder '{}' ({}).", reminder.message, reminder.id);
+                    let output = ManageRemindersOutput {
+                        action: ManageRemindersAction::SnoozeReminder,
+                        vault_hash: engine.vault_hash(),
+                        reminder: Some(reminder.into()),
+                        deleted_reminder_id: None,
+                    };
+                    Ok((output, summary))
                 }
-
-                let output = ManageRemindersOutput {
-                    action: ManageRemindersAction::DeleteReminder,
-                    vault_hash: engine.vault_hash(),
-                    reminder: None,
-                    deleted_reminder_id: Some(id.to_string()),
-                };
-                Self::ok_structured(&output, format!("Deleted reminder '{id}'."))
+                ManageRemindersAction::DismissReminder => {
+                    let id = required_str(
+                        params.reminder_id.as_deref(),
+                        "reminder_id",
+                        "dismiss_reminder",
+                    )?;
+                    let reminder = engine.mutate_store(|s, _| s.dismiss_reminder(id))?;
+                    let summary = format!(
+                        "Dismissed reminder '{}' ({}).",
+                        reminder.message, reminder.id
+                    );
+                    let output = ManageRemindersOutput {
+                        action: ManageRemindersAction::DismissReminder,
+                        vault_hash: engine.vault_hash(),
+                        reminder: Some(reminder.into()),
+                        deleted_reminder_id: None,
+                    };
+                    Ok((output, summary))
+                }
+                ManageRemindersAction::DeleteReminder => {
+                    let id = required_str(
+                        params.reminder_id.as_deref(),
+                        "reminder_id",
+                        "delete_reminder",
+                    )?;
+                    engine.mutate_store(|s, _| s.delete_reminder(id).map(|_| ()))?;
+                    let output = ManageRemindersOutput {
+                        action: ManageRemindersAction::DeleteReminder,
+                        vault_hash: engine.vault_hash(),
+                        reminder: None,
+                        deleted_reminder_id: Some(id.to_string()),
+                    };
+                    Ok((output, format!("Deleted reminder '{id}'.")))
+                }
             }
+        })
+        .await?;
+
+        match res {
+            Ok((output, summary)) => Self::ok_structured(&output, summary),
+            Err(err) => Self::err_result(err),
         }
     }
 }
@@ -2346,6 +2182,217 @@ impl ObsidianServer {
 // ---------------------------------------------------------------------------
 // Store & workspace helpers
 // ---------------------------------------------------------------------------
+
+fn upsert_or_refresh(engine: &VaultEngine, rel_path: &str) -> VaultResult<()> {
+    if engine.upsert_doc(rel_path).is_err() {
+        engine.refresh()?;
+    }
+    Ok(())
+}
+
+fn resolve_configured_daily_template(engine: &VaultEngine) -> Option<String> {
+    let raw = engine.config().daily_notes.template.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(rd) = engine.jail().read_text(raw) {
+        return Some(rd.content);
+    }
+    if !raw.to_ascii_lowercase().ends_with(".md")
+        && let Ok(rd) = engine.jail().read_text(&format!("{raw}.md"))
+    {
+        return Some(rd.content);
+    }
+    None
+}
+
+fn parse_optional_clearable_ts(opt: Option<String>) -> VaultResult<Option<Option<i64>>> {
+    match opt {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(Some(None))
+            } else {
+                Ok(Some(Some(parse_timestamp_ms(trimmed)?)))
+            }
+        }
+    }
+}
+
+struct NoteEditSpec<'a> {
+    path: &'a str,
+    mode: EditNoteMode,
+    old_string: Option<&'a str>,
+    new_string: Option<&'a str>,
+    replace_all: bool,
+    is_regex: bool,
+    include_frontmatter: bool,
+    target_type: Option<SectionTargetType>,
+    target: Option<&'a str>,
+    operation: Option<SectionOpDto>,
+    content: Option<&'a str>,
+    expected_hash: Option<&'a str>,
+}
+
+struct NoteEditOutcome {
+    rel_path: String,
+    content_hash: String,
+    size: u64,
+    replacements: Option<usize>,
+    diff: DiffSummary,
+}
+
+fn apply_single_note_edit(
+    engine: &VaultEngine,
+    spec: &NoteEditSpec<'_>,
+) -> VaultResult<NoteEditOutcome> {
+    let rd = engine.jail().read_text(spec.path)?;
+    if let Some(expected) = spec.expected_hash
+        && expected != rd.content_hash
+    {
+        return Err(VaultError::conflict(
+            "expected_hash mismatch; file was modified concurrently",
+        ));
+    }
+
+    let (updated, replacements) = match spec.mode {
+        EditNoteMode::Replace => {
+            let Some(old_str) = spec.old_string.filter(|s| !s.is_empty()) else {
+                return Err(VaultError::validation(
+                    "'old_string' must be non-empty for mode='replace'",
+                ));
+            };
+            let Some(new_str) = spec.new_string else {
+                return Err(VaultError::validation(
+                    "'new_string' is required for mode='replace'",
+                ));
+            };
+            if spec.include_frontmatter {
+                let (text, count) = apply_note_replace(
+                    &rd.content,
+                    old_str,
+                    new_str,
+                    spec.replace_all,
+                    spec.is_regex,
+                )?;
+                (text, Some(count))
+            } else {
+                let (_, body_slice, _) = split_frontmatter(&rd.content)?;
+                let prefix_len = rd.content.len() - body_slice.len();
+                let prefix = &rd.content[..prefix_len];
+                let (edited_body, count) = apply_note_replace(
+                    body_slice,
+                    old_str,
+                    new_str,
+                    spec.replace_all,
+                    spec.is_regex,
+                )?;
+                (format!("{prefix}{edited_body}"), Some(count))
+            }
+        }
+        EditNoteMode::PatchSection => {
+            let target_type = match spec.target_type {
+                Some(SectionTargetType::Heading) => "heading",
+                Some(SectionTargetType::Block) => "block",
+                None => {
+                    return Err(VaultError::validation(
+                        "'target_type' ('heading' or 'block') is required for mode='patch_section'",
+                    ));
+                }
+            };
+            let Some(target) = spec.target.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(VaultError::validation(
+                    "'target' is required for mode='patch_section'",
+                ));
+            };
+            let Some(op) = spec.operation else {
+                return Err(VaultError::validation(
+                    "'operation' ('append', 'prepend', or 'replace') is required for mode='patch_section'",
+                ));
+            };
+            let Some(content) = spec.content else {
+                return Err(VaultError::validation(
+                    "'content' is required for mode='patch_section'",
+                ));
+            };
+            let text =
+                patch_markdown_section(&rd.content, target_type, target, op.into(), content)?;
+            (text, None)
+        }
+        EditNoteMode::Append => {
+            let Some(content) = spec.content else {
+                return Err(VaultError::validation(
+                    "'content' is required for mode='append'",
+                ));
+            };
+            (append_with_newline(&rd.content, content), None)
+        }
+        EditNoteMode::Prepend => {
+            let Some(content) = spec.content else {
+                return Err(VaultError::validation(
+                    "'content' is required for mode='prepend'",
+                ));
+            };
+            let (_, body_slice, _) = split_frontmatter(&rd.content)?;
+            let prefix_len = rd.content.len() - body_slice.len();
+            let prefix = &rd.content[..prefix_len];
+            (prepend_after_prefix(prefix, body_slice, content), None)
+        }
+    };
+
+    let expected = spec.expected_hash.unwrap_or(&rd.content_hash);
+    let wr = engine
+        .jail()
+        .write_atomic(&rd.rel_path, &updated, false, Some(expected))?;
+    let diff = write_diff_summary(&rd.content, &updated);
+    Ok(NoteEditOutcome {
+        rel_path: wr.rel_path,
+        content_hash: wr.content_hash,
+        size: wr.size,
+        replacements,
+        diff,
+    })
+}
+
+fn run_batch_edit_item(
+    engine: &VaultEngine,
+    index: usize,
+    item: BatchEditNoteItem,
+) -> VaultResult<BatchEditNoteResultDto> {
+    let path = trimmed_non_empty(Some(&item.path))
+        .ok_or_else(|| VaultError::validation("'path' must be non-empty on batch edit item"))?;
+    let spec = NoteEditSpec {
+        path,
+        mode: item.mode,
+        old_string: item.old_string.as_deref(),
+        new_string: item.new_string.as_deref(),
+        replace_all: item.replace_all.unwrap_or(false),
+        is_regex: item.is_regex.unwrap_or(false),
+        include_frontmatter: item.include_frontmatter.unwrap_or(false),
+        target_type: item.target_type,
+        target: item.target.as_deref(),
+        operation: item.operation,
+        content: item.content.as_deref(),
+        expected_hash: trimmed_non_empty(item.expected_hash.as_deref()),
+    };
+    let outcome = apply_single_note_edit(engine, &spec)?;
+    upsert_or_refresh(engine, &outcome.rel_path)?;
+    Ok(BatchEditNoteResultDto {
+        index,
+        rel_path: outcome.rel_path,
+        ok: true,
+        content_hash: Some(outcome.content_hash),
+        size: Some(outcome.size),
+        replacements: outcome.replacements,
+        diff: Some(outcome.diff.diff),
+        lines_added: Some(outcome.diff.lines_added),
+        lines_removed: Some(outcome.diff.lines_removed),
+        diff_truncated: Some(outcome.diff.truncated),
+        error: None,
+        error_code: None,
+    })
+}
 
 fn trimmed_non_empty(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
@@ -2680,14 +2727,21 @@ fn execute_folder_move(
 
     let mv_dir = engine.jail().move_dir(from_rel, to_rel)?;
 
-    for rw in &rewrites {
-        engine
-            .jail()
-            .write_atomic(&rw.rel_path, &rw.new_content, false, Some(&rw.orig_hash))?;
-    }
-
-    let _ = engine.rewrite_store_note_prefix(&mv_dir.from_rel, &mv_dir.to_rel)?;
-    engine.refresh()?;
+    let post_res: VaultResult<()> = (|| {
+        for rw in &rewrites {
+            engine.jail().write_atomic(
+                &rw.rel_path,
+                &rw.new_content,
+                false,
+                Some(&rw.orig_hash),
+            )?;
+        }
+        let _ = engine.rewrite_store_note_prefix(&mv_dir.from_rel, &mv_dir.to_rel)?;
+        Ok(())
+    })();
+    let refresh_res = engine.refresh();
+    post_res?;
+    refresh_res?;
 
     let moved_dest: Vec<String> = mv_dir.moved_files.into_iter().map(|(_, dst)| dst).collect();
     let moved_count = moved_dest.len();
@@ -2741,6 +2795,21 @@ fn plan_batch_move_link_rewrites(
                 entry.push((from_rel.clone(), to_rel.clone()));
             }
         }
+        // Check self-links inside moved files (LinkGraph::backlinks excludes self-loops)
+        // and relative links inside moved files when their parent directory changed.
+        let has_self_link = engine
+            .outlinks(from_rel)
+            .map(|ols| {
+                ols.iter()
+                    .any(|ol| ol.resolved_path.as_deref() == Some(from_rel.as_str()))
+            })
+            .unwrap_or(false);
+        if has_self_link || rel_parent_dir(from_rel) != rel_parent_dir(to_rel) {
+            let entry = targets_by_source.entry(from_rel.clone()).or_default();
+            if has_self_link && !entry.iter().any(|(old, _)| old == from_rel) {
+                entry.push((from_rel.clone(), to_rel.clone()));
+            }
+        }
     }
 
     if targets_by_source.is_empty() {
@@ -2768,10 +2837,6 @@ fn plan_batch_move_link_rewrites(
         let mut total_links_updated = 0_usize;
 
         for (from_rel, to_rel) in &target_pairs {
-            if src_path == *from_rel {
-                continue;
-            }
-
             let mut matching_targets = HashSet::new();
             for ol in &outlinks {
                 if ol.resolved_path.as_deref() == Some(from_rel.as_str()) {
@@ -2819,6 +2884,46 @@ fn plan_batch_move_link_rewrites(
             }
         }
 
+        // Rewrite relative Markdown links inside a moved note that point to unmoved vault files.
+        if let Some(new_src_path) = moved_map.get(&src_path)
+            && rel_parent_dir(&src_path) != rel_parent_dir(new_src_path)
+            && (matches!(doc_kind, Some(DocKind::Markdown)) || lower.ends_with(".md"))
+        {
+            let mut seen_unmoved = HashSet::new();
+            for ol in &outlinks {
+                let Some(ref target_rel) = ol.resolved_path else {
+                    continue;
+                };
+                if moved_map.contains_key(target_rel)
+                    || ol.source != LinkSource::Body
+                    || !seen_unmoved.insert(target_rel.clone())
+                {
+                    continue;
+                }
+                if !is_parent_relative_target(&src_path, &ol.raw_target, target_rel) {
+                    continue;
+                }
+                let mut matching_targets = HashSet::new();
+                matching_targets.insert(normalize_link_key(&ol.raw_target));
+                let rel_md =
+                    percent_encode_md_path(&compute_relative_path(new_src_path, target_rel));
+                let spec = LinkRewriteSpec {
+                    matching_targets,
+                    wiki_dest: strip_md_ext(target_rel).to_string(),
+                    md_dest: rel_md,
+                    display_stem: strip_md_ext(target_rel.rsplit('/').next().unwrap_or(target_rel))
+                        .to_string(),
+                    use_markdown_links: true,
+                };
+                let (next_content, links_updated) =
+                    rewrite_markdown_document_md_only(&working_content, &spec)?;
+                if links_updated > 0 && next_content != working_content {
+                    working_content = next_content;
+                    total_links_updated += links_updated;
+                }
+            }
+        }
+
         if total_links_updated > 0 && working_content != rd.content {
             rewrites.push(PlannedFileRewrite {
                 rel_path: effective_src_path,
@@ -2832,6 +2937,62 @@ fn plan_batch_move_link_rewrites(
     Ok(rewrites)
 }
 
+fn rel_parent_dir(rel_path: &str) -> &str {
+    rel_path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn is_parent_relative_target(src_path: &str, raw_target: &str, resolved_target: &str) -> bool {
+    let trimmed = raw_target.trim().replace('\\', "/");
+    if trimmed.starts_with("./") || trimmed.starts_with("../") {
+        return true;
+    }
+    let src_dir = rel_parent_dir(src_path);
+    if src_dir.is_empty() {
+        return false;
+    }
+    let joined = format!("{src_dir}/{}", trimmed.trim_start_matches('/'));
+    joined == resolved_target || format!("{joined}.md") == resolved_target
+}
+
+fn rewrite_markdown_document_md_only(
+    raw: &str,
+    spec: &LinkRewriteSpec,
+) -> VaultResult<(String, usize)> {
+    let (_, body_slice, _) = split_frontmatter(raw)?;
+    let prefix_len = raw.len() - body_slice.len();
+    let prefix = &raw[..prefix_len];
+    let excluded = compute_body_excluded_ranges(body_slice);
+    let mut all_edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut line_start = 0_usize;
+
+    for segment in body_slice.split_inclusive('\n') {
+        let line_end_raw = line_start + segment.len();
+        let line_str = segment
+            .strip_suffix('\n')
+            .map(|s| s.strip_suffix('\r').unwrap_or(s))
+            .unwrap_or_else(|| segment.strip_suffix('\r').unwrap_or(segment));
+        let (_, wikilink_ranges_abs) =
+            collect_wikilink_edits(line_str, line_start, &excluded, spec);
+        let md_edits = collect_markdown_link_edits(
+            line_str,
+            line_start,
+            &excluded,
+            &wikilink_ranges_abs,
+            spec,
+        );
+        all_edits.extend(md_edits);
+        line_start = line_end_raw;
+    }
+
+    if all_edits.is_empty() {
+        return Ok((raw.to_string(), 0));
+    }
+    all_edits.sort_by_key(|(r, _)| r.start);
+    let count = all_edits.len();
+    let new_body = apply_range_edits(body_slice, all_edits);
+    Ok((format!("{prefix}{new_body}"), count))
+}
+
 fn is_dest_stem_unique_batch(
     engine: &VaultEngine,
     moved_map: &BTreeMap<String, String>,
@@ -2841,17 +3002,13 @@ fn is_dest_stem_unique_batch(
     let to_file = to_rel.rsplit('/').next().unwrap_or(to_rel);
     let to_key = strip_md_ext(to_file).to_lowercase();
 
-    let clash_in_existing = engine.base_records().into_iter().any(|rec| {
-        if rec.rel_path == from_rel
-            || rec.rel_path == to_rel
-            || moved_map.contains_key(&rec.rel_path)
-        {
-            return false;
-        }
-        let cand_file = rec.rel_path.rsplit('/').next().unwrap_or(&rec.rel_path);
-        strip_md_ext(cand_file).to_lowercase() == to_key
-    });
-    if clash_in_existing {
+    let mut ignore = FxHashSet::default();
+    ignore.insert(from_rel.to_string());
+    ignore.insert(to_rel.to_string());
+    for k in moved_map.keys() {
+        ignore.insert(k.clone());
+    }
+    if !engine.has_unique_stem(&to_key, &ignore) {
         return false;
     }
 
@@ -3049,27 +3206,27 @@ fn compute_body_excluded_ranges(body: &str) -> Vec<Range<usize>> {
         | Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH;
 
-    let mut fenced_code_ranges = Vec::new();
+    let mut code_block_ranges = Vec::new();
     let mut inline_code_ranges = Vec::new();
-    let mut in_fenced_code = false;
+    let mut in_code_block = false;
 
     for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
         match event {
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
-                in_fenced_code = true;
-                fenced_code_ranges.push(range);
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_) | CodeBlockKind::Indented)) => {
+                in_code_block = true;
+                code_block_ranges.push(range);
             }
             Event::End(TagEnd::CodeBlock) => {
-                in_fenced_code = false;
+                in_code_block = false;
             }
-            Event::Code(_) if !in_fenced_code => {
+            Event::Code(_) if !in_code_block => {
                 inline_code_ranges.push(range);
             }
             _ => {}
         }
     }
 
-    let mut code_excluded = fenced_code_ranges;
+    let mut code_excluded = code_block_ranges;
     code_excluded.extend(inline_code_ranges);
     let mut excluded = merge_ranges(code_excluded);
 
@@ -3561,92 +3718,6 @@ fn rewrite_excalidraw_link_value(raw_val: &str, spec: &LinkRewriteSpec) -> (Stri
     }
 
     (raw_val.to_string(), 0)
-}
-
-fn serialize_parsed_excalidraw(parsed: &ParsedExcalidraw) -> VaultResult<String> {
-    if !parsed.is_markdown_wrapper {
-        return serde_json::to_string_pretty(&parsed.scene).map_err(|err| {
-            VaultError::internal(format!("failed to serialize Excalidraw scene: {err}"))
-        });
-    }
-
-    let mut out = String::new();
-    if let Some(fm) = parsed.frontmatter.as_deref() {
-        out.push_str("---\n");
-        out.push_str(fm.trim_matches('\n'));
-        out.push_str("\n---\n");
-    } else {
-        out.push_str("---\n\nexcalidraw-plugin: parsed\ntags: [excalidraw]\n\n---\n");
-    }
-
-    out.push_str(EXCALIDRAW_BANNER);
-    out.push('\n');
-
-    let trimmed_bon = parsed.back_of_note.trim();
-    if !trimmed_bon.is_empty() {
-        out.push('\n');
-        out.push_str(trimmed_bon);
-        out.push('\n');
-    }
-
-    out.push_str("\n# Excalidraw Data\n");
-    out.push_str("## Text Elements\n");
-    for el in &parsed.scene.elements {
-        if !el.is_deleted
-            && el.element_type == "text"
-            && let Some(txt) = el.text.as_deref()
-        {
-            let cleaned = txt.trim_end_matches(['\r', '\n']);
-            if !cleaned.is_empty() {
-                out.push_str(&format!("{cleaned} ^{}\n\n", el.id));
-            }
-        }
-    }
-
-    let mut links = parsed.element_links.clone();
-    for el in &parsed.scene.elements {
-        if !el.is_deleted
-            && let Some(link) = el.link.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
-            links.insert(el.id.clone(), link.to_string());
-        }
-    }
-    if !links.is_empty() {
-        out.push_str("## Element Links\n");
-        for (id, target) in &links {
-            out.push_str(&format!("{id}: {target}\n"));
-        }
-        out.push('\n');
-    }
-
-    if !parsed.embedded_files.is_empty() {
-        out.push_str("## Embedded Files\n");
-        for (fid, target) in &parsed.embedded_files {
-            out.push_str(&format!("{fid}: {target}\n"));
-        }
-        out.push('\n');
-    }
-
-    out.push_str("%%\n## Drawing\n");
-    if parsed.compressed {
-        let json_str = serde_json::to_string(&parsed.scene).map_err(|err| {
-            VaultError::internal(format!("failed to serialize Excalidraw scene: {err}"))
-        })?;
-        let compressed = lz_string::compress_to_base64(&json_str);
-        let wrapped = lz_string::wrap_256(&compressed);
-        out.push_str("```compressed-json\n");
-        out.push_str(&wrapped);
-        out.push_str("\n```\n%%\n");
-    } else {
-        let json_pretty = serde_json::to_string_pretty(&parsed.scene).map_err(|err| {
-            VaultError::internal(format!("failed to serialize Excalidraw scene: {err}"))
-        })?;
-        out.push_str("```json\n");
-        out.push_str(&json_pretty);
-        out.push_str("\n```\n%%\n");
-    }
-
-    Ok(out)
 }
 
 fn rewrite_canvas_links(

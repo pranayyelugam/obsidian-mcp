@@ -27,9 +27,10 @@ use crate::parsers::excalidraw::{
 use crate::parsers::markdown::{BlockRefInfo, HeadingInfo, SectionOp};
 use crate::security::{DirEntryInfo, TrashEntryInfo};
 use crate::store::{
-    ProjectBrief, ProjectRecord, ProjectStatus, ReminderRecord, ReminderRecurrence, ReminderStatus,
-    ReminderTrigger, ScratchpadBlob, ScratchpadKind, ScratchpadMeta, ScratchpadSearchHit,
-    SpaceRecord, StoreStats, TaskPriority, TaskRecord, TaskStatus, WorkInterval, now_epoch_ms,
+    ProjectBrief, ProjectRecord, ProjectStatus, ProjectSubprojectSummary, ReminderRecord,
+    ReminderRecurrence, ReminderStatus, ReminderTrigger, ScratchpadBlob, ScratchpadKind,
+    ScratchpadMeta, ScratchpadSearchHit, SpaceRecord, StoreStats, TaskPriority, TaskRecord,
+    TaskStatus, WorkInterval, now_epoch_ms,
 };
 
 // ---------------------------------------------------------------------------
@@ -193,8 +194,12 @@ pub struct TreeEntryDto {
     pub depth: usize,
     /// File size in bytes (0 for directories).
     pub size: u64,
-    /// Modification timestamp in nanoseconds since Unix epoch.
-    pub mtime_ns: i128,
+    /// Modification timestamp in milliseconds since Unix epoch (JS-safe integer).
+    pub mtime_ms: i64,
+}
+
+fn mtime_ns_to_ms(ns: i128) -> i64 {
+    (ns / 1_000_000).clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 impl TreeEntryDto {
@@ -207,7 +212,7 @@ impl TreeEntryDto {
             is_dir: entry.is_dir,
             depth,
             size: entry.size,
-            mtime_ns: entry.mtime_ns,
+            mtime_ms: mtime_ns_to_ms(entry.mtime_ns),
         }
     }
 }
@@ -223,8 +228,8 @@ pub struct RecentFileDto {
     pub title: String,
     /// File size in bytes.
     pub size: u64,
-    /// Modification timestamp in nanoseconds since Unix epoch.
-    pub mtime_ns: i128,
+    /// Modification timestamp in milliseconds since Unix epoch (JS-safe integer).
+    pub mtime_ms: i64,
     /// Normalized tags extracted from the document.
     pub tags: Vec<String>,
 }
@@ -236,7 +241,7 @@ impl From<RecentFileInfo> for RecentFileDto {
             doc_kind: value.doc_kind.into(),
             title: value.title,
             size: value.size,
-            mtime_ns: value.mtime_ns,
+            mtime_ms: mtime_ns_to_ms(value.mtime_ns),
             tags: value.tags,
         }
     }
@@ -520,9 +525,9 @@ pub struct ReadNoteItemDto {
     /// File size in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// Modification timestamp in nanoseconds since Unix epoch.
+    /// Modification timestamp in milliseconds since Unix epoch (JS-safe integer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mtime_ns: Option<i128>,
+    pub mtime_ms: Option<i64>,
     /// Note or slice text (`full`, `section`, `lines` views).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
@@ -817,8 +822,9 @@ pub enum GraphQueryType {
 pub struct QueryGraphParams {
     /// Target vault name or ID (defaults to active vault).
     pub vault: Option<String>,
-    /// Graph query type: `backlinks`, `outlinks`, `neighborhood`, `orphans`, `hubs`, `unresolved`, or `shortest_path`.
-    pub query: GraphQueryType,
+    /// Graph query type: `backlinks`, `outlinks`, `neighborhood`, `orphans`, `hubs` (default), `unresolved`, or `shortest_path`.
+    #[serde(default)]
+    pub query: Option<GraphQueryType>,
     /// Source/center document path (required for `backlinks`, `outlinks`, `neighborhood`, and `shortest_path`).
     pub path: Option<String>,
     /// Destination document path (required for `shortest_path`).
@@ -827,6 +833,8 @@ pub struct QueryGraphParams {
     pub hops: Option<usize>,
     /// Maximum results to return (default 50, clamped 1..=500).
     pub limit: Option<usize>,
+    /// Opaque pagination cursor returned by a previous `query_graph` response.
+    pub cursor: Option<String>,
 }
 
 /// Incoming link pointing to a document.
@@ -1035,6 +1043,9 @@ pub struct QueryGraphOutput {
     /// Whether a path exists between `path` and `to` (`query == "shortest_path"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_found: Option<bool>,
+    /// Opaque pagination cursor for retrieving the next page when more results remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,13 +1247,38 @@ pub struct ReadCanvasParams {
 }
 
 /// Edge attachment side on a Canvas node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
 pub enum CanvasSideDto {
     Top,
     Right,
     Bottom,
     Left,
+    Unknown(String),
+}
+
+impl Serialize for CanvasSideDto {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Top => "top",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Unknown(s) => s.as_str(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for CanvasSideDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(match s.as_str() {
+            "top" => Self::Top,
+            "right" => Self::Right,
+            "bottom" => Self::Bottom,
+            "left" => Self::Left,
+            _ => Self::Unknown(s),
+        })
+    }
 }
 
 impl From<CanvasSide> for CanvasSideDto {
@@ -1252,6 +1288,7 @@ impl From<CanvasSide> for CanvasSideDto {
             CanvasSide::Right => Self::Right,
             CanvasSide::Bottom => Self::Bottom,
             CanvasSide::Left => Self::Left,
+            CanvasSide::Unknown(s) => Self::Unknown(s),
         }
     }
 }
@@ -1674,6 +1711,8 @@ pub struct MoveNoteParams {
     pub dry_run: Option<bool>,
     /// Expected short SHA-256 content hash of `from_path` for optimistic concurrency control (single-file moves).
     pub expected_hash: Option<String>,
+    /// Expected short SHA-256 content hash of existing `to_path` when `overwrite` is true.
+    pub dest_expected_hash: Option<String>,
 }
 
 /// Summary of link rewrites applied (or previewed) in a referencing file during `move_note`.
@@ -2158,17 +2197,18 @@ impl From<CanvasSideDto> for CanvasSide {
             CanvasSideDto::Right => Self::Right,
             CanvasSideDto::Bottom => Self::Bottom,
             CanvasSideDto::Left => Self::Left,
+            CanvasSideDto::Unknown(s) => Self::Unknown(s),
         }
     }
 }
 
 /// Declarative mutation operation for a `.canvas` document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CanvasOpDto {
     /// Initialize a new empty canvas (must be the first operation on a non-existent or empty canvas).
     Create,
-    /// Add a node with automatic non-overlapping layout coordinates.
+    /// Add a node with automatic non-overlapping layout coordinates (or explicit coordinates).
     AddNode {
         /// Optional explicit node ID (deterministic hash ID generated when omitted).
         id: Option<String>,
@@ -2182,6 +2222,16 @@ pub enum CanvasOpDto {
         color: Option<String>,
         /// Optional ID of an existing `group` node to place this node inside.
         group: Option<String>,
+        /// Optional heading/block subpath when `kind` is `file` (e.g. `#Architecture`).
+        subpath: Option<String>,
+        /// Optional explicit x coordinate (requires `y`).
+        x: Option<f64>,
+        /// Optional explicit y coordinate (requires `x`).
+        y: Option<f64>,
+        /// Optional explicit node width.
+        width: Option<f64>,
+        /// Optional explicit node height.
+        height: Option<f64>,
     },
     /// Add a directed edge between two existing nodes.
     AddEdge {
@@ -2204,6 +2254,37 @@ pub enum CanvasOpDto {
         text_or_label: Option<String>,
         /// Updated color (empty string clears color).
         color: Option<String>,
+    },
+    /// Move an existing node to explicit `(x, y)` coordinates.
+    MoveNode {
+        /// Target node ID.
+        id: String,
+        /// New x coordinate.
+        x: f64,
+        /// New y coordinate.
+        y: f64,
+    },
+    /// Resize an existing node to `(width, height)`.
+    ResizeNode {
+        /// Target node ID.
+        id: String,
+        /// New width (> 0).
+        width: f64,
+        /// New height (> 0).
+        height: f64,
+    },
+    /// Update an existing edge's label, color, or attachment sides.
+    UpdateEdge {
+        /// Target edge ID.
+        id: String,
+        /// Updated edge label (empty string clears label).
+        label: Option<String>,
+        /// Updated color (empty string clears color).
+        color: Option<String>,
+        /// Updated source side.
+        from_side: Option<CanvasSideDto>,
+        /// Updated target side.
+        to_side: Option<CanvasSideDto>,
     },
     /// Remove a node and any edges connected to it.
     RemoveNode {
@@ -2228,6 +2309,11 @@ impl From<CanvasOpDto> for CanvasOp {
                 label,
                 color,
                 group,
+                subpath,
+                x,
+                y,
+                width,
+                height,
             } => Self::AddNode {
                 id,
                 kind: kind.into(),
@@ -2235,6 +2321,11 @@ impl From<CanvasOpDto> for CanvasOp {
                 label,
                 color,
                 group,
+                subpath,
+                x,
+                y,
+                width,
+                height,
             },
             CanvasOpDto::AddEdge {
                 from,
@@ -2258,6 +2349,21 @@ impl From<CanvasOpDto> for CanvasOp {
                 text_or_label,
                 color,
             },
+            CanvasOpDto::MoveNode { id, x, y } => Self::MoveNode { id, x, y },
+            CanvasOpDto::ResizeNode { id, width, height } => Self::ResizeNode { id, width, height },
+            CanvasOpDto::UpdateEdge {
+                id,
+                label,
+                color,
+                from_side,
+                to_side,
+            } => Self::UpdateEdge {
+                id,
+                label,
+                color,
+                from_side: from_side.map(Into::into),
+                to_side: to_side.map(Into::into),
+            },
             CanvasOpDto::RemoveNode { id } => Self::RemoveNode { id },
             CanvasOpDto::RemoveEdge { id } => Self::RemoveEdge { id },
         }
@@ -2265,7 +2371,7 @@ impl From<CanvasOpDto> for CanvasOp {
 }
 
 /// Input parameters for `edit_canvas`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditCanvasParams {
     /// Target vault name or ID (defaults to active vault).
@@ -2331,7 +2437,7 @@ pub struct TrashEntryDto {
     pub trash_rel_path: String,
     pub original_rel_path: String,
     pub size: u64,
-    pub mtime_ns: i128,
+    pub mtime_ms: i64,
 }
 
 impl From<TrashEntryInfo> for TrashEntryDto {
@@ -2340,7 +2446,7 @@ impl From<TrashEntryInfo> for TrashEntryDto {
             trash_rel_path: value.trash_rel_path,
             original_rel_path: value.original_rel_path,
             size: value.size,
-            mtime_ns: value.mtime_ns,
+            mtime_ms: mtime_ns_to_ms(value.mtime_ns),
         }
     }
 }
@@ -2387,13 +2493,20 @@ fn parse_timestamp_inner(input: &str, now_ms: i64, allow_relative: bool) -> Vaul
         return Err(VaultError::validation("timestamp cannot be empty"));
     }
 
-    if allow_relative
-        && let Some(rest) = trimmed.strip_prefix('+')
-        && let Some(delta_ms) = parse_relative_duration_ms(rest)?
-    {
-        return now_ms.checked_add(delta_ms).ok_or_else(|| {
-            VaultError::validation("relative timestamp overflows i64 milliseconds")
-        });
+    if let Some(rest) = trimmed.strip_prefix('+') {
+        if !allow_relative {
+            return Err(VaultError::validation(format!(
+                "relative timestamps are not permitted here ('{trimmed}'); expected RFC 3339 or integer epoch milliseconds"
+            )));
+        }
+        return match parse_relative_duration_ms(rest)? {
+            Some(delta_ms) => now_ms.checked_add(delta_ms).ok_or_else(|| {
+                VaultError::validation("relative timestamp overflows i64 milliseconds")
+            }),
+            None => Err(VaultError::validation(format!(
+                "invalid relative timestamp '{trimmed}': expected a unit suffix such as '+30s', '+10m', '+1h', '+2d', '+1w', or '+500ms'"
+            ))),
+        };
     }
 
     if let Ok(ms) = trimmed.parse::<i64>() {
@@ -2729,11 +2842,14 @@ impl From<SpaceRecord> for SpaceDto {
 pub struct ProjectDto {
     pub id: String,
     pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_project_id: Option<String>,
     pub slug: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub status: ProjectStatusDto,
+    pub include_subproject_tasks: bool,
     pub primary_notes: Vec<String>,
     pub tags: Vec<String>,
     pub archived: bool,
@@ -2746,10 +2862,12 @@ impl From<ProjectRecord> for ProjectDto {
         Self {
             id: value.id,
             space_id: value.space_id,
+            parent_project_id: value.parent_project_id,
             slug: value.slug,
             name: value.name,
             description: value.description,
             status: value.status.into(),
+            include_subproject_tasks: value.include_subproject_tasks,
             primary_notes: value.primary_notes,
             tags: value.tags,
             archived: value.archived,
@@ -2919,6 +3037,10 @@ pub struct ScratchpadSummaryDto {
     pub archived: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
     pub byte_len: u32,
     pub token_estimate: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2941,6 +3063,8 @@ impl From<ScratchpadMeta> for ScratchpadSummaryDto {
             archived: value.archived,
             created_at_ms: value.created_at_ms,
             updated_at_ms: value.updated_at_ms,
+            valid_from_ms: value.valid_from_ms,
+            valid_until_ms: value.valid_until_ms,
             byte_len: value.byte_len,
             token_estimate: value.token_estimate,
             score: None,
@@ -3008,11 +3132,35 @@ impl From<StoreStats> for StoreStatsDto {
     }
 }
 
+/// Direct sub-project summary included in [`ProjectBriefDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectSubprojectDto {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub status: ProjectStatusDto,
+    pub open_tasks_count: usize,
+}
+
+impl From<ProjectSubprojectSummary> for ProjectSubprojectDto {
+    fn from(value: ProjectSubprojectSummary) -> Self {
+        Self {
+            id: value.project.id,
+            slug: value.project.slug,
+            name: value.project.name,
+            status: value.project.status.into(),
+            open_tasks_count: value.open_tasks_count,
+        }
+    }
+}
+
 /// Compact project context brief aggregating tasks, scratchpad summaries, and reminders.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectBriefDto {
     pub space: SpaceDto,
     pub project: ProjectDto,
+    #[serde(default)]
+    pub sub_projects: Vec<ProjectSubprojectDto>,
     pub active_tasks: Vec<TaskDto>,
     pub pinned_scratchpads: Vec<ScratchpadSummaryDto>,
     pub recent_scratchpads: Vec<ScratchpadSummaryDto>,
@@ -3038,6 +3186,7 @@ impl From<ProjectBrief> for ProjectBriefDto {
         Self {
             space: value.space.into(),
             project: value.project.into(),
+            sub_projects: value.sub_projects.into_iter().map(Into::into).collect(),
             active_tasks: value
                 .open_tasks
                 .into_iter()
@@ -3093,6 +3242,8 @@ pub struct WorkspaceQueryParams {
     pub space: Option<String>,
     /// Project ID or slug filter / target.
     pub project: Option<String>,
+    /// Parent project ID or slug filter (`action == "list_projects"`).
+    pub parent: Option<String>,
     /// Scratchpad ID (`action == "read_scratchpad"`).
     pub scratchpad_id: Option<String>,
     /// Search query text (`action == "search_scratchpads"`).
@@ -3105,6 +3256,8 @@ pub struct WorkspaceQueryParams {
     pub include_archived: Option<bool>,
     /// Include superseded scratchpads (default `false`).
     pub include_superseded: Option<bool>,
+    /// Optional bi-temporal point-in-time timestamp (RFC 3339 or epoch ms) for scratchpad queries.
+    pub as_of: Option<String>,
     /// Maximum items to return.
     pub limit: Option<usize>,
 }
@@ -3150,8 +3303,9 @@ pub enum TasksRemindersAction {
 pub struct TasksAndRemindersParams {
     /// Target vault name or ID (defaults to active vault).
     pub vault: Option<String>,
-    /// Query action to execute.
-    pub action: TasksRemindersAction,
+    /// Query action to execute (defaults to `list_tasks` when omitted).
+    #[serde(default)]
+    pub action: Option<TasksRemindersAction>,
     /// Task ID (`action == "get_task"`).
     pub task_id: Option<String>,
     /// Space ID or slug filter.
@@ -3216,6 +3370,23 @@ pub enum ManageWorkspaceAction {
     PinScratchpad,
     PromoteScratchpad,
     CompactStore,
+    SyncProjections,
+}
+
+fn deserialize_explicit_null_option<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+fn deserialize_explicit_null_u32<'de, D>(deserializer: D) -> Result<Option<Option<u32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<u32>::deserialize(deserializer)?))
 }
 
 /// Input parameters for `manage_workspace`.
@@ -3236,6 +3407,13 @@ pub struct ManageWorkspaceParams {
     pub archived: Option<bool>,
     /// Project ID or slug.
     pub project: Option<String>,
+    /// Optional parent project ID or slug within the same space (pass `null` on `update_project` to detach).
+    #[serde(default, deserialize_with = "deserialize_explicit_null_option")]
+    pub parent_project: Option<Option<String>>,
+    /// Detach the project from its parent project (alternative to `parent_project: null` on `update_project`).
+    pub detach_parent: Option<bool>,
+    /// Include non-archived descendant sub-project tasks on this project's boards.
+    pub include_subproject_tasks: Option<bool>,
     /// Project status (`active`, `paused`, `archived`).
     pub status: Option<ProjectStatusDto>,
     /// Primary linked vault-relative note paths for a project.
@@ -3260,6 +3438,18 @@ pub struct ManageWorkspaceParams {
     pub dest_note_path: Option<String>,
     /// Optional target heading/section inside `dest_note_path` (`action == "promote_scratchpad"`).
     pub section: Option<String>,
+    /// Bi-temporal start of validity (RFC 3339 or epoch ms) for scratchpad creation/update.
+    pub valid_from: Option<String>,
+    /// Bi-temporal end of validity (RFC 3339 or epoch ms; empty string clears on `update_scratchpad`).
+    pub valid_until: Option<String>,
+}
+
+/// Result returned by `manage_workspace(action = "sync_projections")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectionSyncDto {
+    pub reconciled_tasks: usize,
+    pub files_written: usize,
+    pub files: Vec<String>,
 }
 
 /// Structured response returned by `manage_workspace`.
@@ -3277,6 +3467,11 @@ pub struct ManageWorkspaceOutput {
     pub promoted_note_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<StoreStatsDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_sync: Option<ProjectionSyncDto>,
+    /// Old project folders containing user-written files preserved untouched after reparenting/detaching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_old_folders: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3322,8 +3517,9 @@ pub struct ManageTasksParams {
     pub tags: Option<Vec<String>>,
     /// Due timestamp as RFC 3339 or epoch milliseconds string.
     pub due_at: Option<String>,
-    /// Estimated effort in minutes.
-    pub estimated_mins: Option<u32>,
+    /// Estimated effort in minutes (pass `null` on `update_task` to clear).
+    #[serde(default, deserialize_with = "deserialize_explicit_null_u32")]
+    pub estimated_mins: Option<Option<u32>>,
     /// IDs of blocking tasks.
     pub blocked_by: Option<Vec<String>>,
     /// Seconds to log (`action == "log_time"`).
@@ -3414,6 +3610,88 @@ pub struct ManageRemindersOutput {
     pub deleted_reminder_id: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// 21. batch_edit_notes
+// ---------------------------------------------------------------------------
+
+/// Single edit operation inside `batch_edit_notes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchEditNoteItem {
+    /// Vault-relative path to the Markdown note.
+    pub path: String,
+    /// Edit mode: `replace`, `patch_section`, `append`, or `prepend`.
+    pub mode: EditNoteMode,
+    /// Target text or regex pattern (`mode == "replace"`).
+    pub old_string: Option<String>,
+    /// Replacement text (`mode == "replace"`).
+    pub new_string: Option<String>,
+    /// Replace all matches instead of requiring a unique match (`mode == "replace"`).
+    pub replace_all: Option<bool>,
+    /// Interpret `old_string` as a bounded linear-time Rust regex (`mode == "replace"`).
+    pub is_regex: Option<bool>,
+    /// Allow `replace` mode to match inside YAML frontmatter (default `false`).
+    pub include_frontmatter: Option<bool>,
+    /// Target selector kind for `mode == "patch_section"`.
+    pub target_type: Option<SectionTargetType>,
+    /// Heading title / `Parent::Child` path or `^block-id` for `mode == "patch_section"`.
+    pub target: Option<String>,
+    /// Section patch operation (`append`, `prepend`, or `replace`) for `mode == "patch_section"`.
+    pub operation: Option<SectionOpDto>,
+    /// Content to insert or replace (`patch_section`, `append`, `prepend`).
+    pub content: Option<String>,
+    /// Expected short SHA-256 content hash for optimistic concurrency control.
+    pub expected_hash: Option<String>,
+}
+
+/// Input parameters for `batch_edit_notes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchEditNotesParams {
+    /// Target vault name or ID (defaults to active vault).
+    pub vault: Option<String>,
+    /// Ordered list of note edit items (1..=25 items).
+    pub edits: Vec<BatchEditNoteItem>,
+    /// Stop processing remaining edits on the first item error (default `false`).
+    pub stop_on_error: Option<bool>,
+}
+
+/// Per-item outcome entry returned by `batch_edit_notes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BatchEditNoteResultDto {
+    pub index: usize,
+    pub rel_path: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacements: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_added: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_removed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+/// Structured response returned by `batch_edit_notes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BatchEditNotesOutput {
+    pub vault_hash: String,
+    pub total_edits: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub results: Vec<BatchEditNoteResultDto>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3484,6 +3762,7 @@ mod tests {
             parse_timestamp_ms("2026-12-10T15:00:00Z").unwrap()
         );
         assert!(parse_timestamp_or_relative_ms("", now).is_err());
+        assert!(parse_timestamp_or_relative_ms("+30", now).is_err());
         assert!(parse_timestamp_or_relative_ms("+abc", now).is_err());
         assert!(parse_timestamp_or_relative_ms("not-a-timestamp", now).is_err());
     }
@@ -3496,6 +3775,8 @@ mod tests {
             serde_json::to_value(schemars::schema_for!(ExcalidrawNodeSpecDto)).unwrap(),
             serde_json::to_value(schemars::schema_for!(ExcalidrawPatchOpDto)).unwrap(),
             serde_json::to_value(schemars::schema_for!(EditExcalidrawParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(BatchEditNotesParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(BatchEditNotesOutput)).unwrap(),
         ];
 
         for schema in schemas {

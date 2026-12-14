@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,8 @@ pub const MAX_CONFIG_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_TOKENIZER_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MODEL_SAFETENSORS_BYTES: usize = 64 * 1024 * 1024;
 
+const MAX_REDIRECTS: usize = 5;
+
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const fn model_files_for_preset(preset: ModelPreset) -> [(&'static str, usize); 3] {
@@ -29,7 +32,7 @@ const fn model_files_for_preset(preset: ModelPreset) -> [(&'static str, usize); 
     ]
 }
 
-/// Supported local embedding model presets from `minishlab`.
+/// Supported local embedding model presets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum ModelPreset {
     #[default]
@@ -37,6 +40,8 @@ pub enum ModelPreset {
     PotionBase8M,
     #[value(name = "potion-retrieval-32m")]
     PotionRetrieval32M,
+    #[value(name = "static-retrieval-mrl")]
+    StaticRetrievalMrl,
 }
 
 impl ModelPreset {
@@ -45,6 +50,7 @@ impl ModelPreset {
         match self {
             Self::PotionBase8M => "minishlab/potion-base-8M",
             Self::PotionRetrieval32M => "minishlab/potion-retrieval-32M",
+            Self::StaticRetrievalMrl => "sentence-transformers/static-retrieval-mrl-en-v1",
         }
     }
 
@@ -53,6 +59,7 @@ impl ModelPreset {
         match self {
             Self::PotionBase8M => "potion-base-8M",
             Self::PotionRetrieval32M => "potion-retrieval-32M",
+            Self::StaticRetrievalMrl => "static-retrieval-mrl",
         }
     }
 
@@ -63,6 +70,9 @@ impl ModelPreset {
             Self::PotionRetrieval32M => {
                 "https://huggingface.co/minishlab/potion-retrieval-32M/resolve/main"
             }
+            Self::StaticRetrievalMrl => {
+                "https://huggingface.co/sentence-transformers/static-retrieval-mrl-en-v1/resolve/main"
+            }
         }
     }
 
@@ -70,18 +80,61 @@ impl ModelPreset {
     pub const fn max_safetensors_bytes(self) -> usize {
         match self {
             Self::PotionBase8M => 64 * 1024 * 1024,
-            Self::PotionRetrieval32M => 256 * 1024 * 1024,
+            Self::PotionRetrieval32M | Self::StaticRetrievalMrl => 256 * 1024 * 1024,
+        }
+    }
+
+    /// Known pinned SHA-256 hex digest for official preset artifacts, when verified.
+    pub fn pinned_sha256(self, filename: &str) -> Option<&'static str> {
+        match (self, filename) {
+            (Self::PotionBase8M, "config.json") => {
+                Some("2a6ac0e9aaa356a68a5688070db78fc3a464fefe85d2f06a1905ce3718687553")
+            }
+            (Self::PotionBase8M, "tokenizer.json") => {
+                Some("e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50")
+            }
+            (Self::PotionBase8M, "model.safetensors") => {
+                Some("f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2")
+            }
+            _ => None,
+        }
+    }
+
+    /// Remote relative path candidates for a required local model artifact.
+    fn remote_candidates(self, local_filename: &'static str) -> &'static [&'static str] {
+        match (self, local_filename) {
+            (Self::StaticRetrievalMrl, "config.json") => {
+                &["config.json", "config_sentence_transformers.json"]
+            }
+            (Self::StaticRetrievalMrl, "tokenizer.json") => {
+                &["tokenizer.json", "0_StaticEmbedding/tokenizer.json"]
+            }
+            (Self::StaticRetrievalMrl, "model.safetensors") => {
+                &["model.safetensors", "0_StaticEmbedding/model.safetensors"]
+            }
+            (_, "config.json") => &["config.json"],
+            (_, "tokenizer.json") => &["tokenizer.json"],
+            (_, "model.safetensors") => &["model.safetensors"],
+            _ => &[],
         }
     }
 
     /// Default OS cache directory for this model preset.
-    pub fn default_dir(self) -> PathBuf {
-        dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("obsidian-mcp")
-            .join("models")
-            .join(self.dir_slug())
+    pub fn default_dir(self) -> VaultResult<PathBuf> {
+        default_dir_from_cache(dirs::cache_dir(), self)
     }
+}
+
+fn default_dir_from_cache(cache_dir: Option<PathBuf>, preset: ModelPreset) -> VaultResult<PathBuf> {
+    let base = cache_dir.ok_or_else(|| {
+        VaultError::not_found(
+            "Could not determine OS cache directory for model storage; pass --model-dir explicitly",
+        )
+    })?;
+    Ok(base
+        .join("obsidian-mcp")
+        .join("models")
+        .join(preset.dir_slug()))
 }
 
 /// CLI arguments for `obsidian-mcp model`.
@@ -111,6 +164,12 @@ pub enum ModelCommand {
         /// Model preset to download.
         #[arg(long, value_enum, default_value_t = ModelPreset::PotionBase8M)]
         model: ModelPreset,
+        /// Replace an existing target directory even if it contains non-model files.
+        #[arg(long)]
+        force: bool,
+        /// Optional expected SHA-256 digest in `FILENAME=HEX` form (repeatable).
+        #[arg(long = "expected-sha256", value_name = "FILE=SHA256")]
+        expected_sha256: Vec<String>,
     },
 }
 
@@ -135,7 +194,7 @@ pub struct ModelStatus {
 }
 
 /// Default OS cache directory for `minishlab/potion-base-8M`.
-pub fn default_model_dir() -> PathBuf {
+pub fn default_model_dir() -> VaultResult<PathBuf> {
     ModelPreset::PotionBase8M.default_dir()
 }
 
@@ -210,21 +269,209 @@ pub fn model_status_for_preset(dir: &Path, preset: ModelPreset) -> ModelStatus {
     }
 }
 
-/// Validate a model download base URL, requiring HTTPS unless it is an explicit loopback test URL.
-fn validate_base_url(base_url: &str) -> VaultResult<(String, bool)> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.starts_with("https://") {
-        return Ok((trimmed.to_string(), true));
-    }
-    if trimmed.starts_with("http://127.0.0.1:")
-        || trimmed == "http://127.0.0.1"
-        || trimmed.starts_with("http://127.0.0.1/")
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrl {
+    normalized: String,
+    scheme: String,
+    host: String,
+    authority: String,
+}
+
+fn parse_and_validate_url(
+    raw_url: &str,
+    require_https: bool,
+    allow_query: bool,
+) -> VaultResult<ParsedUrl> {
+    let trimmed = if allow_query {
+        raw_url.trim()
+    } else {
+        raw_url.trim().trim_end_matches('/')
+    };
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
     {
-        return Ok((trimmed.to_string(), false));
+        return Err(VaultError::validation(format!(
+            "Model download URL is empty or contains invalid whitespace/control characters: '{raw_url}'"
+        )));
     }
-    Err(VaultError::validation(format!(
-        "Model download URL must use https:// (got '{base_url}')"
-    )))
+    if !allow_query && (trimmed.contains('?') || trimmed.contains('#')) {
+        return Err(VaultError::validation(format!(
+            "Model download base URL must not contain query or fragment components: '{raw_url}'"
+        )));
+    }
+    if trimmed.contains('#') {
+        return Err(VaultError::validation(format!(
+            "Model download URL must not contain fragment components: '{raw_url}'"
+        )));
+    }
+
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return Err(VaultError::validation(format!(
+            "Model download URL must include scheme (got '{raw_url}')"
+        )));
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(VaultError::validation(format!(
+            "Model download URL must use https:// (got '{raw_url}')"
+        )));
+    }
+    if require_https && scheme != "https" {
+        return Err(VaultError::validation(format!(
+            "Model download URL must remain https:// (got '{raw_url}')"
+        )));
+    }
+
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let suffix = &rest[auth_end..];
+
+    if authority.is_empty() {
+        return Err(VaultError::validation(format!(
+            "Model download URL is missing host authority: '{raw_url}'"
+        )));
+    }
+    if authority.contains('@') {
+        return Err(VaultError::validation(format!(
+            "Model download URL must not contain userinfo (@): '{raw_url}'"
+        )));
+    }
+    if authority.contains('\\') || authority.contains('%') {
+        return Err(VaultError::validation(format!(
+            "Model download URL authority contains disallowed characters: '{raw_url}'"
+        )));
+    }
+
+    let host = if authority.starts_with('[') {
+        let Some(close_bracket) = authority.find(']') else {
+            return Err(VaultError::validation(format!(
+                "Model download URL has unclosed IPv6 literal: '{raw_url}'"
+            )));
+        };
+        let ipv6_host = &authority[..=close_bracket];
+        let after = &authority[close_bracket + 1..];
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err(VaultError::validation(format!(
+                    "Model download URL has invalid authority after IPv6 host: '{raw_url}'"
+                )));
+            };
+            validate_port(port_str, raw_url)?;
+        }
+        ipv6_host
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(VaultError::validation(format!(
+                "Model download URL has malformed host brackets: '{raw_url}'"
+            )));
+        }
+        if let Some((host_part, port_str)) = authority.split_once(':') {
+            validate_port(port_str, raw_url)?;
+            host_part
+        } else {
+            authority
+        }
+    };
+
+    if host.is_empty() {
+        return Err(VaultError::validation(format!(
+            "Model download URL has empty host: '{raw_url}'"
+        )));
+    }
+
+    let host_lower = host.to_ascii_lowercase();
+    if scheme == "http" && host_lower != "127.0.0.1" && host_lower != "[::1]" {
+        return Err(VaultError::validation(format!(
+            "Model download URL must use https:// unless targeting 127.0.0.1 or [::1] (got '{raw_url}')"
+        )));
+    }
+
+    let normalized = format!("{scheme}://{authority}{suffix}");
+    normalized.parse::<ureq::http::Uri>().map_err(|err| {
+        VaultError::validation(format!("Invalid model download URL '{raw_url}': {err}"))
+    })?;
+
+    Ok(ParsedUrl {
+        normalized,
+        scheme,
+        host: host_lower,
+        authority: authority.to_string(),
+    })
+}
+
+fn validate_port(port_str: &str, raw_url: &str) -> VaultResult<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VaultError::validation(format!(
+            "Model download URL has invalid port '{port_str}' in '{raw_url}'"
+        )));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        VaultError::validation(format!(
+            "Model download URL port out of range '{port_str}' in '{raw_url}'"
+        ))
+    })?;
+    if port == 0 {
+        return Err(VaultError::validation(format!(
+            "Model download URL port must be non-zero in '{raw_url}'"
+        )));
+    }
+    Ok(port)
+}
+
+/// Validate a model download base URL, requiring HTTPS unless it is an explicit loopback test URL.
+fn validate_base_url(base_url: &str) -> VaultResult<(ParsedUrl, bool)> {
+    let parsed = parse_and_validate_url(base_url, false, false)?;
+    let https_only = parsed.scheme == "https";
+    Ok((parsed, https_only))
+}
+
+fn is_hf_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("huggingface.co")
+        || host.ends_with(".huggingface.co")
+        || host.eq_ignore_ascii_case("hf.co")
+        || host.ends_with(".hf.co")
+}
+
+fn is_allowed_redirect_host(base_host: &str, target_host: &str) -> bool {
+    if target_host.eq_ignore_ascii_case(base_host) {
+        return true;
+    }
+    is_hf_host(base_host) && is_hf_host(target_host)
+}
+
+fn resolve_and_validate_redirect(
+    current: &ParsedUrl,
+    location: &str,
+    base_host: &str,
+    https_only: bool,
+) -> VaultResult<ParsedUrl> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::validation("Redirect Location header is empty"));
+    }
+
+    let candidate = if trimmed.starts_with("//") {
+        format!("{}:{trimmed}", current.scheme)
+    } else if trimmed.starts_with('/') {
+        format!("{}://{}{trimmed}", current.scheme, current.authority)
+    } else if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        return Err(VaultError::validation(format!(
+            "Unsupported relative redirect Location '{trimmed}'"
+        )));
+    };
+
+    let parsed = parse_and_validate_url(&candidate, https_only, true)?;
+    if !is_allowed_redirect_host(base_host, &parsed.host) {
+        return Err(VaultError::policy_denied(format!(
+            "Refusing redirect from '{}' to disallowed host '{}'",
+            base_host, parsed.host
+        )));
+    }
+    Ok(parsed)
 }
 
 /// Download `minishlab/potion-base-8M` files into a private staging directory, verify
@@ -243,8 +490,28 @@ pub fn download_model_preset(
     preset: ModelPreset,
     base_url_override: Option<&str>,
 ) -> VaultResult<ModelStatus> {
+    download_model_preset_with_options(
+        target_dir,
+        preset,
+        base_url_override,
+        false,
+        &BTreeMap::new(),
+    )
+}
+
+/// Download files for the requested [`ModelPreset`] with explicit overwrite and SHA-256 options.
+pub fn download_model_preset_with_options(
+    target_dir: &Path,
+    preset: ModelPreset,
+    base_url_override: Option<&str>,
+    force: bool,
+    expected_sha256_overrides: &BTreeMap<String, String>,
+) -> VaultResult<ModelStatus> {
     let raw_base = base_url_override.unwrap_or_else(|| preset.base_url());
-    let (base_url, https_only) = validate_base_url(raw_base)?;
+    let (base_parsed, https_only) = validate_base_url(raw_base)?;
+    let enforce_pinned_sha256 = base_url_override.is_none();
+
+    validate_target_dir_for_commit(target_dir, force)?;
 
     let parent = target_dir.parent().ok_or_else(|| {
         VaultError::validation(format!(
@@ -255,7 +522,14 @@ pub fn download_model_preset(
     ensure_parent_dirs(parent)?;
 
     let staging_dir = create_staging_dir(parent, preset.dir_slug())?;
-    let result = download_into_staging(&staging_dir, &base_url, https_only, preset);
+    let result = download_into_staging(
+        &staging_dir,
+        &base_parsed,
+        https_only,
+        preset,
+        enforce_pinned_sha256,
+        expected_sha256_overrides,
+    );
     if let Err(err) = result {
         remove_dir_best_effort(&staging_dir);
         return Err(err);
@@ -268,28 +542,115 @@ pub fn download_model_preset(
         )));
     }
 
-    commit_staging_dir(&staging_dir, target_dir, preset.dir_slug())?;
+    commit_staging_dir(&staging_dir, target_dir, preset.dir_slug(), force)?;
     Ok(model_status_for_preset(target_dir, preset))
+}
+
+enum FetchOutcome {
+    Ok(ureq::http::Response<ureq::Body>),
+    NotFound,
+}
+
+fn fetch_with_validated_redirects(
+    agent: &ureq::Agent,
+    initial_url: &ParsedUrl,
+    base_host: &str,
+    https_only: bool,
+) -> VaultResult<FetchOutcome> {
+    let mut current = initial_url.clone();
+    for _ in 0..=MAX_REDIRECTS {
+        let response = agent.get(&current.normalized).call().map_err(|err| {
+            VaultError::internal(format!(
+                "Failed to download '{}': {err}",
+                current.normalized
+            ))
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(FetchOutcome::Ok(response));
+        }
+        if status.as_u16() == 404 {
+            return Ok(FetchOutcome::NotFound);
+        }
+        if status.is_redirection() {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    VaultError::internal(format!(
+                        "Redirect status {} from '{}' missing Location header",
+                        status.as_u16(),
+                        current.normalized
+                    ))
+                })?;
+            current = resolve_and_validate_redirect(&current, location, base_host, https_only)?;
+            continue;
+        }
+        return Err(VaultError::internal(format!(
+            "Failed to download '{}': HTTP {}",
+            current.normalized,
+            status.as_u16()
+        )));
+    }
+
+    Err(VaultError::internal(format!(
+        "Too many redirects while downloading '{}'",
+        initial_url.normalized
+    )))
+}
+
+fn verify_expected_sha256(filename: &str, actual_hex: &str, expected_hex: &str) -> VaultResult<()> {
+    if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+        return Err(VaultError::validation(format!(
+            "SHA-256 mismatch for '{filename}': expected {expected_hex}, got {actual_hex}"
+        )));
+    }
+    Ok(())
 }
 
 fn download_into_staging(
     staging_dir: &Path,
-    base_url: &str,
+    base_parsed: &ParsedUrl,
     https_only: bool,
     preset: ModelPreset,
+    enforce_pinned_sha256: bool,
+    expected_sha256_overrides: &BTreeMap<String, String>,
 ) -> VaultResult<()> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .https_only(https_only)
+        .max_redirects(0)
+        .http_status_as_error(false)
         .build();
     let agent: ureq::Agent = config.into();
 
     for &(filename, max_bytes) in &model_files_for_preset(preset) {
-        let url = format!("{base_url}/{filename}");
-        let mut response = agent
-            .get(&url)
-            .call()
-            .map_err(|err| VaultError::internal(format!("Failed to download '{url}': {err}")))?;
+        let candidates = preset.remote_candidates(filename);
+        let mut fetched_response = None;
+        for &remote_rel in candidates {
+            let candidate_url = format!("{}/{remote_rel}", base_parsed.normalized);
+            let parsed_url = parse_and_validate_url(&candidate_url, https_only, false)?;
+            match fetch_with_validated_redirects(
+                &agent,
+                &parsed_url,
+                &base_parsed.host,
+                https_only,
+            )? {
+                FetchOutcome::Ok(resp) => {
+                    fetched_response = Some(resp);
+                    break;
+                }
+                FetchOutcome::NotFound => continue,
+            }
+        }
+
+        let mut response = fetched_response.ok_or_else(|| {
+            VaultError::internal(format!(
+                "Failed to download '{filename}' from '{}': HTTP 404 Not Found",
+                base_parsed.normalized
+            ))
+        })?;
 
         let content_length = response
             .headers()
@@ -300,6 +661,12 @@ fn download_into_staging(
         let bytes = read_bounded_bytes(response.body_mut().as_reader(), max_bytes, filename)?;
 
         let digest = sha256_hex(&bytes);
+        if let Some(expected) = expected_sha256_overrides.get(filename) {
+            verify_expected_sha256(filename, &digest, expected)?;
+        } else if enforce_pinned_sha256 && let Some(pinned) = preset.pinned_sha256(filename) {
+            verify_expected_sha256(filename, &digest, pinned)?;
+        }
+
         let dest = staging_dir.join(filename);
         write_private_file(&dest, &bytes)?;
         println!(
@@ -362,10 +729,15 @@ fn inspect_model_file(path: &Path, max_bytes: usize) -> Option<(u64, Option<Stri
     }
     let size = meta.len();
     let sha256 = if size <= max_bytes as u64 {
-        let mut file = std::fs::File::open(path).ok()?;
-        let mut buf = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut buf).ok()?;
-        Some(sha256_hex(&buf))
+        let file = std::fs::File::open(path).ok()?;
+        let mut bounded = file.take(max_bytes as u64 + 1);
+        let mut buf = Vec::with_capacity((size as usize).min(max_bytes));
+        bounded.read_to_end(&mut buf).ok()?;
+        if buf.len() > max_bytes {
+            None
+        } else {
+            Some(sha256_hex(&buf))
+        }
     } else {
         None
     };
@@ -471,8 +843,98 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> VaultResult<()> {
     Ok(())
 }
 
+fn is_known_model_artifact(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    matches!(
+        s,
+        "config.json"
+            | "config_sentence_transformers.json"
+            | "tokenizer.json"
+            | "tokenizer_config.json"
+            | "special_tokens_map.json"
+            | "vocab.txt"
+            | "modules.json"
+            | "model.safetensors"
+            | "README.md"
+            | ".gitattributes"
+    ) || s.starts_with(".obsidian-mcp")
+}
+
 #[allow(clippy::disallowed_methods)]
-fn commit_staging_dir(staging_dir: &Path, target_dir: &Path, slug: &str) -> VaultResult<()> {
+fn validate_target_dir_for_commit(target_dir: &Path, force: bool) -> VaultResult<()> {
+    let meta = match std::fs::symlink_metadata(target_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(VaultError::internal(format!(
+                "Failed to inspect target model directory {}: {e}",
+                target_dir.display()
+            )));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(VaultError::policy_denied(format!(
+            "Refusing to overwrite symlinked model directory: {}",
+            target_dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(VaultError::validation(format!(
+            "Target model path exists and is not a directory: {}",
+            target_dir.display()
+        )));
+    }
+    if force {
+        return Ok(());
+    }
+
+    let entries = std::fs::read_dir(target_dir).map_err(|e| {
+        VaultError::internal(format!(
+            "Failed to read existing target directory {}: {e}",
+            target_dir.display()
+        ))
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            VaultError::internal(format!(
+                "Failed reading entry in {}: {e}",
+                target_dir.display()
+            ))
+        })?;
+        let file_type = entry.file_type().map_err(|e| {
+            VaultError::internal(format!(
+                "Failed inspecting entry in {}: {e}",
+                target_dir.display()
+            ))
+        })?;
+        if file_type.is_symlink()
+            || file_type.is_dir()
+            || !is_known_model_artifact(&entry.file_name())
+        {
+            return Err(VaultError::validation(format!(
+                "Target directory {} contains non-model files or subdirectories; pass --force to replace",
+                target_dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::disallowed_methods)]
+fn commit_staging_dir(
+    staging_dir: &Path,
+    target_dir: &Path,
+    slug: &str,
+    force: bool,
+) -> VaultResult<()> {
+    if let Err(err) = validate_target_dir_for_commit(target_dir, force) {
+        remove_dir_best_effort(staging_dir);
+        return Err(err);
+    }
+
     let parent = target_dir.parent().unwrap_or_else(|| Path::new("."));
     let pid = std::process::id();
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -517,11 +979,39 @@ fn remove_dir_best_effort(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn parse_expected_sha256_args(entries: &[String]) -> VaultResult<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        let Some((name_raw, hex_raw)) = entry.split_once('=') else {
+            return Err(VaultError::validation(format!(
+                "Invalid --expected-sha256 '{entry}'; expected FILENAME=HEX"
+            )));
+        };
+        let name = name_raw.trim();
+        if !matches!(name, "config.json" | "tokenizer.json" | "model.safetensors") {
+            return Err(VaultError::validation(format!(
+                "Unsupported filename '{name}' in --expected-sha256"
+            )));
+        }
+        let hex = hex_raw.trim();
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(VaultError::validation(format!(
+                "Invalid SHA-256 hex digest for '{name}': expected 64 hex characters"
+            )));
+        }
+        map.insert(name.to_string(), hex.to_ascii_lowercase());
+    }
+    Ok(map)
+}
+
 /// Execute `obsidian-mcp model <status|download>`.
 pub fn run_model(args: ModelArgs) -> VaultResult<()> {
     match args.command {
         ModelCommand::Status { model_dir, model } => {
-            let dir = model_dir.unwrap_or_else(|| model.default_dir());
+            let dir = match model_dir {
+                Some(d) => d,
+                None => model.default_dir()?,
+            };
             let status = model_status_for_preset(&dir, model);
             println!("Model ID:  {}", status.model_id);
             println!("Model Dir: {}", status.model_dir.display());
@@ -541,10 +1031,20 @@ pub fn run_model(args: ModelArgs) -> VaultResult<()> {
             }
             Ok(())
         }
-        ModelCommand::Download { model_dir, model } => {
-            let dir = model_dir.unwrap_or_else(|| model.default_dir());
+        ModelCommand::Download {
+            model_dir,
+            model,
+            force,
+            expected_sha256,
+        } => {
+            let dir = match model_dir {
+                Some(d) => d,
+                None => model.default_dir()?,
+            };
+            let expected_map = parse_expected_sha256_args(&expected_sha256)?;
             println!("Downloading {} into {}...", model.model_id(), dir.display());
-            let status = download_model_preset(&dir, model, None)?;
+            let status =
+                download_model_preset_with_options(&dir, model, None, force, &expected_map)?;
             println!(
                 "Model ready: {} (dim={})",
                 status.model_dir.display(),
@@ -563,8 +1063,15 @@ mod tests {
 
     #[test]
     fn default_model_dir_ends_with_potion_base_8m() {
-        let dir = default_model_dir();
+        let dir = default_model_dir().expect("default cache dir");
         assert!(dir.ends_with(Path::new("obsidian-mcp/models/potion-base-8M")));
+    }
+
+    #[test]
+    fn default_dir_returns_error_when_cache_dir_unavailable() {
+        let err = default_dir_from_cache(None, ModelPreset::PotionBase8M)
+            .expect_err("missing cache dir must return error");
+        assert_eq!(err.code, crate::error::ErrorCode::NotFound);
     }
 
     #[test]
@@ -585,6 +1092,7 @@ mod tests {
         assert!(
             ModelPreset::PotionBase8M
                 .default_dir()
+                .unwrap()
                 .ends_with(Path::new("obsidian-mcp/models/potion-base-8M"))
         );
 
@@ -607,7 +1115,31 @@ mod tests {
         assert!(
             ModelPreset::PotionRetrieval32M
                 .default_dir()
+                .unwrap()
                 .ends_with(Path::new("obsidian-mcp/models/potion-retrieval-32M"))
+        );
+
+        assert_eq!(
+            ModelPreset::StaticRetrievalMrl.model_id(),
+            "sentence-transformers/static-retrieval-mrl-en-v1"
+        );
+        assert_eq!(
+            ModelPreset::StaticRetrievalMrl.dir_slug(),
+            "static-retrieval-mrl"
+        );
+        assert_eq!(
+            ModelPreset::StaticRetrievalMrl.base_url(),
+            "https://huggingface.co/sentence-transformers/static-retrieval-mrl-en-v1/resolve/main"
+        );
+        assert_eq!(
+            ModelPreset::StaticRetrievalMrl.max_safetensors_bytes(),
+            256 * 1024 * 1024
+        );
+        assert!(
+            ModelPreset::StaticRetrievalMrl
+                .default_dir()
+                .unwrap()
+                .ends_with(Path::new("obsidian-mcp/models/static-retrieval-mrl"))
         );
     }
 
@@ -632,18 +1164,102 @@ mod tests {
         assert_eq!(status_32m.model_id, "minishlab/potion-retrieval-32M");
         assert!(!status_32m.ready);
         assert!(status_32m.embedder_dim.is_none());
+
+        let status_mrl = model_status_for_preset(dir.path(), ModelPreset::StaticRetrievalMrl);
+        assert_eq!(
+            status_mrl.model_id,
+            "sentence-transformers/static-retrieval-mrl-en-v1"
+        );
+        assert!(!status_mrl.ready);
+        assert!(status_mrl.embedder_dim.is_none());
     }
 
     #[test]
-    fn rejects_non_https_non_loopback_urls() {
+    fn rejects_non_https_non_loopback_and_malformed_urls() {
         let dir = TempDir::new().unwrap();
-        let err = download_potion_base_8m(dir.path(), Some("http://example.com/model"))
-            .expect_err("plain http to non-loopback must fail");
-        assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+        for bad in [
+            "http://example.com/model",
+            "file:///tmp/model",
+            "http://127.0.0.1.evil.com/model",
+            "http://user@127.0.0.1:8080/model",
+            "https://user@huggingface.co/model",
+            "http://127.0.0.1:99999/model",
+            "http://127.0.0.1:0/model",
+            "http://localhost:8080/model",
+            "http://[::1]:bad/model",
+        ] {
+            let err = download_potion_base_8m(dir.path(), Some(bad)).unwrap_err_or_panic(bad);
+            assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+        }
 
-        let err2 = download_potion_base_8m(dir.path(), Some("file:///tmp/model"))
-            .expect_err("file:// scheme must fail");
-        assert_eq!(err2.code, crate::error::ErrorCode::ValidationError);
+        assert!(validate_base_url("http://127.0.0.1:8080/model").is_ok());
+        assert!(validate_base_url("http://[::1]:8080/model").is_ok());
+        assert!(validate_base_url("http://[::1]").is_ok());
+        assert!(
+            validate_base_url("https://huggingface.co/minishlab/potion-base-8M/resolve/main")
+                .is_ok()
+        );
+    }
+
+    trait ExpectErrHelper<T> {
+        fn unwrap_err_or_panic(self, input: &str) -> VaultError;
+    }
+
+    impl<T> ExpectErrHelper<T> for VaultResult<T> {
+        fn unwrap_err_or_panic(self, input: &str) -> VaultError {
+            match self {
+                Ok(_) => panic!("expected URL '{input}' to fail validation"),
+                Err(e) => e,
+            }
+        }
+    }
+
+    #[test]
+    fn validates_redirect_targets_against_allowed_hosts() {
+        let hf = parse_and_validate_url(
+            "https://huggingface.co/minishlab/potion-base-8M/resolve/main/model.safetensors",
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            resolve_and_validate_redirect(
+                &hf,
+                "https://cas-bridge.xethub.hf.co/obj?sig=abc",
+                &hf.host,
+                true
+            )
+            .is_ok()
+        );
+        assert!(resolve_and_validate_redirect(&hf, "/api/resolve/x", &hf.host, true).is_ok());
+        assert!(
+            resolve_and_validate_redirect(&hf, "https://evil.example/payload", &hf.host, true)
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_redirect(&hf, "http://huggingface.co/downgrade", &hf.host, true)
+                .is_err()
+        );
+
+        let local = parse_and_validate_url("http://127.0.0.1:8080/model.safetensors", false, false)
+            .unwrap();
+        assert!(
+            resolve_and_validate_redirect(
+                &local,
+                "http://169.254.169.254/latest",
+                &local.host,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_and_validate_redirect(&local, "http://[::1]:8080/other", &local.host, false)
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_redirect(&local, "http://127.0.0.1:8080/next", &local.host, false)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -666,6 +1282,98 @@ mod tests {
 
     #[test]
     #[allow(clippy::disallowed_methods)]
+    fn inspect_model_file_bounds_reads_and_rejects_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let (size, sha) = inspect_model_file(&file, 16).expect("small file");
+        assert_eq!(size, 2);
+        assert!(sha.is_some());
+
+        let (big_size, big_sha) = inspect_model_file(&file, 1).expect("oversized file");
+        assert_eq!(big_size, 2);
+        assert!(big_sha.is_none());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(inspect_model_file(&link, 16).is_none());
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn commit_staging_refuses_non_model_target_unless_forced() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("user-docs");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("important.md"), b"keep me").unwrap();
+
+        let staging = create_staging_dir(dir.path(), ModelPreset::PotionBase8M.dir_slug()).unwrap();
+        write_private_file(&staging.join("config.json"), b"{}").unwrap();
+
+        let err = commit_staging_dir(
+            &staging,
+            &target,
+            ModelPreset::PotionBase8M.dir_slug(),
+            false,
+        )
+        .expect_err("must refuse removing non-model directory without --force");
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+        assert!(target.join("important.md").is_file());
+
+        // Known model files may be replaced cleanly without --force.
+        let model_target = dir.path().join("existing-model");
+        std::fs::create_dir(&model_target).unwrap();
+        std::fs::write(model_target.join("config.json"), b"old").unwrap();
+        let staging2 =
+            create_staging_dir(dir.path(), ModelPreset::PotionBase8M.dir_slug()).unwrap();
+        write_private_file(&staging2.join("config.json"), b"new").unwrap();
+        commit_staging_dir(
+            &staging2,
+            &model_target,
+            ModelPreset::PotionBase8M.dir_slug(),
+            false,
+        )
+        .expect("model-only dir replaces cleanly");
+        assert_eq!(
+            std::fs::read_to_string(model_target.join("config.json")).unwrap(),
+            "new"
+        );
+
+        // Non-model directory succeeds when force=true.
+        let staging3 =
+            create_staging_dir(dir.path(), ModelPreset::PotionBase8M.dir_slug()).unwrap();
+        write_private_file(&staging3.join("config.json"), b"forced").unwrap();
+        commit_staging_dir(
+            &staging3,
+            &target,
+            ModelPreset::PotionBase8M.dir_slug(),
+            true,
+        )
+        .expect("forced commit succeeds");
+        assert_eq!(
+            std::fs::read_to_string(target.join("config.json")).unwrap(),
+            "forced"
+        );
+    }
+
+    #[test]
+    fn verify_expected_sha256_detects_mismatch_and_match() {
+        let expected = "2a6ac0e9aaa356a68a5688070db78fc3a464fefe85d2f06a1905ce3718687553";
+        verify_expected_sha256("config.json", expected, expected).unwrap();
+        let err = verify_expected_sha256(
+            "config.json",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            expected,
+        )
+        .expect_err("mismatch must fail");
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
     fn staging_and_private_file_set_restricted_unix_permissions() {
         let dir = TempDir::new().unwrap();
         let staging = create_staging_dir(dir.path(), ModelPreset::PotionBase8M.dir_slug())
@@ -673,8 +1381,13 @@ mod tests {
         let file_path = staging.join("config.json");
         write_private_file(&file_path, b"{}").expect("write private file");
         let target = dir.path().join("potion-base-8M");
-        commit_staging_dir(&staging, &target, ModelPreset::PotionBase8M.dir_slug())
-            .expect("commit staging");
+        commit_staging_dir(
+            &staging,
+            &target,
+            ModelPreset::PotionBase8M.dir_slug(),
+            false,
+        )
+        .expect("commit staging");
 
         assert!(target.join("config.json").is_file());
         #[cfg(unix)]

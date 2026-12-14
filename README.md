@@ -24,7 +24,7 @@
   - [Optional Local Semantic Embeddings](#optional-local-semantic-embeddings)
 - [MCP Surface Reference](#mcp-surface-reference)
   - [Read-Only Tools (9)](#read-only-tools-9)
-  - [Write Tools (11)](#write-tools-11)
+  - [Write Tools (12)](#write-tools-12)
   - [Resources, Subscriptions & Push Reminders](#resources-subscriptions--push-reminders)
   - [Prompts (3)](#prompts-3)
 - [CLI Reference](#cli-reference)
@@ -78,13 +78,13 @@ flowchart LR
 
 | Module | Responsibility | Key Components |
 | :--- | :--- | :--- |
-| `src/security/` | Capability sandbox & path policy | `PathGate` (Unicode NFC/NFKC, traversal/hidden/secret blocking), `VaultJail` (`cap-std >= 4.0.3`, `FollowSymlinks::No`, `.trash/` restore, folder moves, `.obsidian-mcp/` allowlist) |
-| `src/parsers/` | Zero-Obsidian-dependency file codecs | Pulldown-cmark Markdown/wikilinks/blocks/frontmatter, unified LCS diffs, LZ-String + Excalidraw scene graph & nested layout, JSON Canvas, Obsidian `.base` query evaluator, `resvg` 3-tier PNG renderer |
-| `src/index/` | Incremental indexing & hybrid RAG | 4-level domain-separated BLAKE3 Merkle tree, 512-bit trigram Bloom filters, BM25F inverted index, CSR Personalized PageRank + link repair suggestions, `pulp` SIMD `i8` `VectorSlab`, `0600` out-of-vault `postcard` cache |
-| `src/store/` | Binary workspace, tasks & reminders | `OBSPv1` footer-indexed binary engine, Spaces/Projects/Scratchpads, event-sourced `TaskRecord` timer intervals, min-indexed `ReminderRecord`, CRDT LWW merge, compaction, & Markdown board generator |
-| `src/mcp/` | MCP 2025-11-25 server surface | Split read (`9`) / write (`11`) `ToolRouter`s, resources & `resources/subscribe`, zero-polling Tokio push reminder scheduler (`notifications/message` & `notifications/resources/updated`), prompts |
+| `crates/obsidian-core/src/security/` | Capability sandbox & path policy | `PathGate` (Unicode NFC/NFKC, traversal/hidden/secret blocking), `VaultJail` (`cap-std >= 4.0.3`, `FollowSymlinks::No`, `.trash/` restore, folder moves, `.obsidian-mcp/` allowlist) |
+| `crates/obsidian-core/src/parsers/` | Zero-Obsidian-dependency file codecs | Pulldown-cmark Markdown/wikilinks/blocks/frontmatter, bidirectional Myers unified diffs, LZ-String + Excalidraw scene graph & nested layout, JSON Canvas, Obsidian `.base` query evaluator, `resvg` 3-tier PNG renderer |
+| `crates/obsidian-core/src/index/` | Incremental indexing & hybrid RAG | 4-level domain-separated BLAKE3 Merkle tree, 512-bit trigram Bloom filters, BM25F inverted index, CSR Personalized PageRank + link repair suggestions, `pulp` SIMD `i8` `VectorSlab`, split `0600` out-of-vault `postcard` cache (`chunks` / `vectors` / `graph`) |
+| `crates/obsidian-core/src/store/` | Binary workspace, tasks & reminders | `OBSPv1` footer-indexed binary engine, Spaces/Projects/bi-temporal Scratchpads, event-sourced `TaskRecord` timer intervals, min-indexed `ReminderRecord`, CRDT LWW merge, compaction, & Markdown board generator |
+| `src/mcp/` | MCP 2025-11-25 server surface | Split read (`9`) / write (`12`) `ToolRouter`s, resources, `resources/subscribe`, `ui://obsidian-mcp/*` MCP Apps HTML views, `completion/complete`, `logging/setLevel`, Tokio push reminder & staleness watchers, prompts |
 | `src/cli/` | Local tooling & setup automation | `init` (11 harnesses), `model` (`potion-base-8m` / `potion-retrieval-32m` downloader), `tasks`, `reminders`, and `store` subcommands |
-| `src/config/` | Vault discovery & Obsidian settings | Parses global `obsidian.json`, `.obsidian/app.json`, `.obsidian/daily-notes.json`, and `.mcpignore` |
+| `crates/obsidian-core/src/config/` | Vault discovery & Obsidian settings | Parses global `obsidian.json`, `.obsidian/app.json`, `.obsidian/daily-notes.json`, and `.mcpignore` |
 
 ### The `.obsp` Binary Workspace Store & CQRS Projections
 
@@ -104,13 +104,13 @@ Designed around a self-describing, footer-indexed single-file binary layout (`OB
 └──────────────────┴─────────────────────────────────┴─────────────┴─────────┘
         │                                                       │
         ├── Agents & CLI ──► O(1) footer seek + Bloom/SIMD scan + O(1) blob seek
-        └── Obsidian UI  ──► Auto-projected Spaces/_dashboard.md & _board.md
+        └── Obsidian UI  ──► Companion Plugin (Kanban, Search, Scratchpads, Graph) + Spaces/_dashboard.md & _board.md
                              (marked `obsidian-mcp-generated: true`; skipped by search index)
 ```
 
 - **Minimal token footprint**: `workspace_query(action="list_scratchpads" | "search_scratchpads")` reads only `ObspFooter` manifests (titles, tags, kinds, token estimates, Bloom filters, and optional `i8` embeddings) with zero blob reads; only `read_scratchpad` performs an exact `SeekFrom::Start(blob_offset)` to fetch one scratchpad body.
 - **Event-sourced task timing**: Transitioning a task `todo -> in_progress ⇄ blocked -> done` automatically opens/closes `WorkInterval` spans, accumulating elapsed `active_ms` and `active_secs`.
-- **Dual human + agent sync**: Whenever workspace state changes cleanly, human-readable Kanban boards (`Spaces/<space>/<project>/_board.md` and `Spaces/_dashboard.md`) are updated for viewing in Obsidian (opt out with `--no-projections`). Frontmatter flag `obsidian-mcp-generated: true` ensures projections never pollute `search_vault` or link graphs.
+- **Dual human + agent sync**: Whenever workspace state changes cleanly (or on startup when `.obsp` is non-empty), lightweight Markdown boards (`Spaces/_dashboard.md` and per-project `Spaces/<space>/<project>/_board.md`) with deep links into the native Obsidian plugin are auto-projected for mobile/plain-text viewing (opt out with `--no-projections`). Checking/unchecking `- [ ]` ↔ `- [x]` on projected tasks in Obsidian reconciles back into `.obsp` safely using `merkle_root` validation, while `obsidian-mcp-generated: true` ensures projections never pollute `search_vault` or link graphs.
 
 ---
 
@@ -124,6 +124,9 @@ Requires Rust `1.89+` (Edition 2024):
 git clone https://github.com/pranayyelugam/obsidian-mcp.git
 cd obsidian-mcp
 cargo build --release --offline
+
+# Or build a fat-LTO shipping binary:
+cargo build --profile dist --offline
 ```
 
 The release binary is placed at `target/release/obsidian-mcp`. Install onto your `PATH` if desired:
@@ -144,7 +147,7 @@ obsidian-mcp init claude-code --vault /path/to/Vault
 obsidian-mcp init cursor --vault /path/to/Vault --apply
 ```
 
-Add `--read-only` to hide all 11 mutating tools from `tools/list` and enforce strict read-only guarantees.
+Add `--read-only` to hide all 12 mutating tools from `tools/list` and enforce strict read-only guarantees.
 
 ### Optional Local Semantic Embeddings
 
@@ -165,7 +168,7 @@ obsidian-mcp model status
 
 ## MCP Surface Reference
 
-All **20 tools** expose strict JSON Schemas (`schemars`), accurate `outputSchema` definitions, truthful MCP tool annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`), and unified vault Merkle hashes (`vault_hash`) for determinism and change proofs.
+All **21 tools** expose strict JSON Schemas (`schemars`), accurate `outputSchema` definitions, truthful MCP tool annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`), and unified vault Merkle hashes (`vault_hash`) for determinism and change proofs.
 
 ### Read-Only Tools (9)
 
@@ -176,14 +179,14 @@ Always available; only these 9 appear when `--read-only` is set.
 | `vault_overview` | Vault stats, tree, recent edits, tags, property schemas, multi-vault inventory, or Merkle diff | `vault`, `mode` (`stats` \| `tree` \| `recent` \| `tags` \| `properties` \| `vaults` \| `changes`), `folder`, `depth`, `since_hash`, `tag_prefix`, `limit`, `cursor` |
 | `read_note` | Progressive-disclosure note reading (single, daily, or up to 20-note batch) + `triggered_reminders` | `vault`, `path`, `paths`, `daily`, `date`, `view` (`full` \| `outline` \| `frontmatter` \| `section` \| `lines`), `target_type`, `target`, `start_line`, `end_line`, `include_links` |
 | `search_vault` | Ranked hybrid, BM25F, semantic, exact, or regex search with `confidence`, `signals`, & opaque cursors | `vault`, `query`, `mode` (`hybrid` \| `bm25` \| `semantic` \| `exact` \| `regex`), `folder`, `tags`, `frontmatter`, `doc_type`, `tasks`, `modified_after`, `modified_before`, `limit`, `cursor`, `include_snippets` |
-| `query_graph` | Link graph traversal, hubs, orphans, shortest paths, & normalized/fuzzy broken-link repair suggestions | `vault`, `query` (`backlinks` \| `outlinks` \| `neighborhood` \| `orphans` \| `hubs` \| `unresolved` \| `shortest_path`), `path`, `to`, `hops`, `limit` |
+| `query_graph` | Link graph traversal, hubs, orphans, shortest paths, & normalized/fuzzy broken-link repair suggestions | `vault`, `query` (`backlinks` \| `outlinks` \| `neighborhood` \| `orphans` \| `hubs` \| `unresolved` \| `shortest_path`), `path`, `to`, `hops`, `limit`, `cursor` |
 | `inspect_visual` | Excalidraw semantic graph + Mermaid summary + optional `resvg` PNG, or vault image inspection | `vault`, `path`, `include_image`, `frame`, `max_px` |
 | `read_canvas` | Semantic graph of JSON Canvas nodes, edges, referenced files, and optional layout coordinates | `vault`, `path`, `include_layout` |
 | `query_base` | Evaluate Obsidian Bases (`.base`) YAML filters, formulas, sorts, and projected columns | `vault`, `path`, `view`, `limit`, `offset` |
-| `workspace_query` | Query Spaces, Projects, project briefs, manifest-only scratchpads, Bloom/SIMD search, O(1) blob reads, & store stats | `vault`, `action` (`list_spaces` \| `list_projects` \| `project_brief` \| `list_scratchpads` \| `read_scratchpad` \| `search_scratchpads` \| `store_stats`), `space`, `project`, `scratchpad_id`, `query`, `kind`, `tags`, `limit` |
+| `workspace_query` | Query Spaces, Projects, project briefs, manifest-only & bi-temporal scratchpads, Bloom/SIMD search, O(1) blob reads, & store stats | `vault`, `action` (`list_spaces` \| `list_projects` \| `project_brief` \| `list_scratchpads` \| `read_scratchpad` \| `search_scratchpads` \| `store_stats`), `space`, `project`, `parent`, `scratchpad_id`, `query`, `kind`, `tags`, `as_of`, `limit` |
 | `tasks_and_reminders` | Query native tasks, active work timers, reminders, due alerts, and `daily_briefing` | `vault`, `action` (`list_tasks` \| `get_task` \| `active_timer` \| `list_reminders` \| `due_reminders` \| `daily_briefing`), `task_id`, `space`, `project`, `note_ref`, `status`, `priority`, `tag`, `limit` |
 
-### Write Tools (11)
+### Write Tools (12)
 
 Omitted cleanly in `--read-only` mode; mutating writes return unified diffs and verify `expected_hash`.
 
@@ -191,13 +194,14 @@ Omitted cleanly in `--read-only` mode; mutating writes return unified diffs and 
 | :--- | :--- | :--- |
 | `create_note` | Create a note or daily note with template expansion (`{{date}}`, `{{time}}`, `{{title}}`) & overwrite diff | `vault`, `path`, `daily`, `date`, `content`, `frontmatter`, `template`, `overwrite`, `expected_hash` |
 | `edit_note` | Patch notes via exact/regex replace, heading/block section patch, newline-safe append, or prepend | `vault`, `path`, `daily`, `date`, `mode` (`replace` \| `patch_section` \| `append` \| `prepend`), `old_string`, `new_string`, `replace_all`, `is_regex`, `target_type`, `target`, `operation`, `content`, `expected_hash` |
+| `batch_edit_notes` | Batch up to 25 note edits in one call with per-item `expected_hash`, unified diffs, incremental index updates, & `stop_on_error` | `vault`, `edits`, `stop_on_error` |
 | `update_frontmatter` | Atomically set/delete YAML keys and add/remove tags or aliases with unified diff | `vault`, `path`, `set`, `delete`, `add_tags`, `remove_tags`, `add_aliases`, `remove_aliases`, `expected_hash` |
-| `move_note` | Move/rename a file or folder and rewrite incoming links across Markdown, Excalidraw, Canvas, & `.obsp` refs | `vault`, `from_path`, `to_path`, `overwrite`, `update_links`, `dry_run`, `expected_hash` |
+| `move_note` | Move/rename a file or folder and rewrite incoming/self links across Markdown, Excalidraw, Canvas, & `.obsp` refs | `vault`, `from_path`, `to_path`, `overwrite`, `update_links`, `dry_run`, `expected_hash`, `dest_expected_hash` |
 | `delete_note` | Soft-delete to `.trash/` (default), permanently delete with `confirm_path` + policy flag, or remove empty dirs | `vault`, `path`, `permanent`, `confirm_path`, `expected_hash`, `cleanup_empty_parents` |
 | `manage_trash` | List files currently in `.trash/` and safely restore them to original or custom paths | `vault`, `action` (`list` \| `restore`), `path`, `dest_path`, `overwrite` |
 | `edit_excalidraw` | Author or patch `.excalidraw.md` with nesting (`inside`), relative layout, styles, `move_element`, `resize_element`, & `update_style` | `vault`, `path`, `action` (`create` \| `patch`), `title`, `frames`, `nodes`, `edges`, `ops`, `back_of_note`, `compress`, `expected_hash` |
 | `edit_canvas` | Create or mutate `.canvas` graphs with deterministic non-overlapping spacing | `vault`, `path`, `ops`, `expected_hash` |
-| `manage_workspace` | Create/update Spaces & Projects, append/supersede/pin/promote scratchpads, & compact `.obsp` | `vault`, `action` (`create_space` \| `update_space` \| `create_project` \| `update_project` \| `append_scratchpad` \| `update_scratchpad` \| `supersede_scratchpad` \| `pin_scratchpad` \| `promote_scratchpad` \| `compact_store`), `space`, `project`, `scratchpad_id`, `title`, `body`, `kind`, `tags`, `note_refs`, `dest_note_path` |
+| `manage_workspace` | Create/update Spaces & Projects (incl. nested sub-projects & `detach_parent`), append/supersede/pin/promote bi-temporal scratchpads, sync boards, & compact `.obsp` | `vault`, `action` (`create_space` \| `update_space` \| `create_project` \| `update_project` \| `append_scratchpad` \| `update_scratchpad` \| `supersede_scratchpad` \| `pin_scratchpad` \| `promote_scratchpad` \| `compact_store` \| `sync_projections`), `space`, `project`, `parent_project`, `detach_parent`, `include_subproject_tasks`, `scratchpad_id`, `title`, `body`, `kind`, `tags`, `note_refs`, `valid_from`, `valid_until`, `dest_note_path` |
 | `manage_tasks` | Create, update, transition (`todo`/`in_progress`/`blocked`/`done`/`cancelled`), track timers, log time, & delete tasks | `vault`, `action` (`create_task` \| `update_task` \| `transition_task` \| `log_time` \| `delete_task`), `task_id`, `title`, `status`, `priority`, `space`, `project`, `note_ref`, `due_at`, `secs` |
 | `manage_reminders` | Schedule `at`, `on_note_read`, `on_project_open`, or `on_task_due` reminders; snooze, dismiss, or delete | `vault`, `action` (`create_reminder` \| `snooze_reminder` \| `dismiss_reminder` \| `delete_reminder`), `reminder_id`, `message`, `trigger_type`, `fire_at`, `note_path`, `project`, `task_id`, `lead_mins`, `recurrence`, `snooze_mins` |
 
@@ -208,9 +212,10 @@ Omitted cleanly in `--read-only` mode; mutating writes return unified diffs and 
 - `obsidian://stats` (`application/json`) — Vault document/chunk counts, semantic status, and Merkle root hash
 - `obsidian://vaults` (`application/json`) — Configured multi-vault inventory
 - `obsidian://reminders/due` (`application/json`) — Pending or snoozed reminders due right now (`resources/subscribe` supported)
-- `obsidian://note/{+path}` (Resource Template) — Direct read access to any `.md`, `.excalidraw.md`, `.excalidraw`, `.canvas`, or `.base` file
+- `obsidian://note/{+path}` (Resource Template) — Direct read access to any `.md`, `.excalidraw.md`, `.excalidraw`, `.canvas`, or `.base` text file, plus base64 binary `blob` reads for `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, and `.pdf` assets
+- `ui://obsidian-mcp/dashboard`, `ui://obsidian-mcp/board`, `ui://obsidian-mcp/graph` (`text/html;profile=mcp-app`) — Interactive SEP-1865 MCP Apps wired to `vault_overview`, `tasks_and_reminders`, and `query_graph` (with side-pane & global entrypoints) for live search/note previews, drag-and-drop Kanban task transitions, and interactive SVG graph exploration
 
-**Real-Time Push Delivery**: When an `at` or `on_task_due` reminder becomes due while an MCP stdio session is active, a zero-polling background Tokio timer task emits both `notifications/message` (logger `obsidian-mcp.reminders`) and `notifications/resources/updated` (`obsidian://reminders/due`), while passive `on_note_read` triggers surface automatically inside `read_note` responses.
+**Real-Time Push Delivery, Completions & Logging**: When an `at` or `on_task_due` reminder becomes due while an MCP stdio session is active, a background Tokio timer task emits `notifications/message` (logger `obsidian-mcp.reminders`, filtered by `logging/setLevel`) and `notifications/resources/updated` (`obsidian://reminders/due`), while a background staleness watcher monitors external `.obsidian-mcp/store.obsp` updates and external edits to subscribed `obsidian://note/{+path}` / `obsidian://daily/today` resources (refreshing the index and emitting `notifications/resources/updated`). Passive `on_note_read` triggers surface automatically inside `read_note` responses. MCP `completion/complete` provides prefix/substring autocomplete for `obsidian://note/{+path}` paths and prompt arguments (`vault`, `days`, `goal`).
 
 ### Prompts (3)
 
@@ -229,9 +234,29 @@ Running `obsidian-mcp` with no subcommand (or `obsidian-mcp serve`) launches the
 | `obsidian-mcp [serve]` | Start MCP stdio server | `--vault <PATH>` (repeatable), `--all-vaults`, `--read-only`, `--allow-permanent-delete`, `--no-cache`, `--no-projections`, `--model-dir <DIR>`, env `OBSIDIAN_VAULT_PATH` |
 | `obsidian-mcp init <HARNESS>` | Print or write client config | `<claude-desktop \| claude-code \| cursor \| windsurf \| vscode \| antigravity \| gemini-cli \| zed \| cline \| roo-code \| codex \| all>`, `--vault`, `--read-only`, `--project`, `--apply` |
 | `obsidian-mcp model` | Manage local embeddings | `status`, `download [--model potion-base-8m \| potion-retrieval-32m] [--model-dir <DIR>]` |
+| `obsidian-mcp spaces` | Manage workspace `.obsp` spaces | `list`, `create <NAME> [--slug] [--description]` (`--vault`, `--json`, `--no-projections`) |
+| `obsidian-mcp projects` | Manage workspace `.obsp` projects | `list [--space] [--parent]`, `create <NAME> --space <SPACE> [--parent <P>] [--include-subproject-tasks] [--slug] [--description]` (`--vault`, `--json`, `--no-projections`) |
 | `obsidian-mcp tasks` | Manage native `.obsp` tasks | `list`, `create <TITLE>`, `start <ID>`, `pause <ID>`, `done <ID>` (`--vault`, `--space`, `--project`, `--json`, `--no-projections`) |
 | `obsidian-mcp reminders` | Manage `.obsp` reminders | `list`, `due`, `add <MSG> [--at \| --on-note \| --on-project \| --task]`, `dismiss <ID>` (`--vault`, `--json`) |
-| `obsidian-mcp store` | Maintain `.obsp` binary store | `status`, `compact`, `merge --from <OTHER.obsp>` (`--vault`, `--json`) |
+| `obsidian-mcp store` | Maintain `.obsp` binary store | `status`, `compact`, `merge --from <OTHER.obsp>`, `sync` (`--vault`, `--json`) |
+| `obsidian-mcp plugin` | Install/check Obsidian plugin | `install [--vault <PATH>] [--plugin-dir <DIR>] [--binary <PATH>] [--enable] [--force] [--json]`, `status [--vault <PATH>] [--json]` |
+
+---
+
+## Native Obsidian Companion Plugin
+
+A desktop Obsidian plugin lives in [`obsidian-plugin/`](obsidian-plugin/README.md) so you can use drag-and-drop Kanban boards, live task timers, bi-temporal scratchpads, hybrid search, reminders, and interactive graph exploration **inside Obsidian** without leaving the app:
+
+```bash
+# 1. Build the companion plugin CommonJS bundle (requires Bun, zero npm install)
+(cd obsidian-plugin && bun run build && bun test)
+
+# 2. Build the Rust binary and install + enable the plugin in your vault
+cargo build --offline --release
+./target/release/obsidian-mcp plugin install --vault /path/to/Vault --enable
+```
+
+The plugin spawns `obsidian-mcp --vault <Vault>` over stdio MCP (no network port opened), subscribes to push reminder and store-update notifications, and registers `obsidian://obsidian-mcp?view=board|dashboard|graph` deep links.
 
 ---
 
@@ -350,16 +375,24 @@ See [SECURITY.md](SECURITY.md) for our threat model and vulnerability disclosure
 Run the full verification suite locally (works offline once dependencies are fetched):
 
 ```bash
-# Formatting & strict lints (includes disallowed std::fs / Command checks)
+# Formatting & strict workspace lints (includes disallowed std::fs / Command checks)
 cargo fmt --all -- --check
-cargo clippy --offline --all-targets -- -D warnings
+cargo clippy --offline --workspace --all-targets -- -D warnings
 
-# Unit & end-to-end integration test suite (unit + CLI + engine + MCP stdio + .obsp + parser + security)
-cargo test --offline --release
+# Fast dev-profile test loop (dependencies compiled once at opt-level 2; single e2e binary)
+cargo test --offline --workspace
+
+# Full thin-LTO release verification (unit + consolidated CLI/engine/MCP/.obsp/parser/security E2E)
+cargo test --offline --workspace --release
+
+# Fat-LTO shipping binary
+cargo build --offline --profile dist
 
 # Vulnerability scan
 cargo audit --no-fetch
 ```
+
+Optional: set `RUSTC_WRAPPER=sccache` (`brew install sccache`) to share compiled dependencies across git worktrees.
 
 ---
 
