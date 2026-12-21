@@ -370,6 +370,16 @@ fn json_spec_for_harness(harness: Harness, opts: &InitOptions) -> (&'static str,
     if let Some(url) = opts.url.as_deref() {
         let auth_val = format!("Bearer ${{{}}}", opts.token_env);
         return match harness {
+            Harness::ClaudeCode => (
+                "mcpServers",
+                serde_json::json!({
+                    "type": "http",
+                    "url": url,
+                    "headers": {
+                        "Authorization": auth_val
+                    }
+                }),
+            ),
             Harness::Vscode => (
                 "servers",
                 serde_json::json!({
@@ -1905,5 +1915,21 @@ mod tests {
         );
         let cursor_path = resolve_harness_path(Harness::Cursor, false, Some(dir.path())).unwrap();
         assert!(!cursor_path.exists());
+    }
+
+    #[test]
+    fn renders_claude_code_remote_http_with_type_http() {
+        let mut opts = sample_opts();
+        opts.url = Some("https://mac-mini.tail.ts.net/mcp".to_string());
+
+        let rendered = render_harness_config(Harness::ClaudeCode, &opts);
+        let parsed: Value = serde_json::from_str(&rendered).expect("valid JSON");
+        let entry = &parsed["mcpServers"]["obsidian"];
+        assert_eq!(entry["type"], "http");
+        assert_eq!(entry["url"], "https://mac-mini.tail.ts.net/mcp");
+        assert_eq!(
+            entry["headers"]["Authorization"],
+            "Bearer ${OBSIDIAN_MCP_TOKEN}"
+        );
     }
 }

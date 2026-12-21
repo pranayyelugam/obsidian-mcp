@@ -116,6 +116,7 @@ fn e2e_cli_daemon_remote_init_and_remote_plugin_install() {
         String::from_utf8_lossy(&remote_claude.stderr)
     );
     let claude_out = String::from_utf8_lossy(&remote_claude.stdout);
+    assert!(claude_out.contains("\"type\": \"http\""));
     assert!(claude_out.contains("https://mac-mini.tail.ts.net/mcp"));
     assert!(claude_out.contains("Bearer ${OBSIDIAN_MCP_TOKEN}"));
     assert!(claude_out.contains("claude mcp add --transport http obsidian"));
