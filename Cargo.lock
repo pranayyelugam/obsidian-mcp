@@ -1535,6 +1535,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "obsidian-hub"
+version = "0.2.0"
+dependencies = [
+ "clap",
+ "dirs",
+ "getrandom 0.4.4",
+ "obsidian-core",
+ "obsidian-mcp",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "obsidian-mcp"
 version = "0.2.0"
 dependencies = [

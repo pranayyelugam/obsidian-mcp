@@ -1,0 +1,77 @@
+services:
+  obsidian-mcp-hub:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: obsidian-mcp-hub:latest
+    container_name: obsidian-mcp-hub
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./seccomp-obsidian-hub.json
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: "2.0"
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 4096
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      XDG_CACHE_HOME: /cache
+    command:
+      - serve
+      - --vault
+      - /vault
+      - --http
+      - 127.0.0.1:8787
+      - --auth-token-file
+      - /run/secrets/http_token
+      # Uncomment and set to your Tailscale MagicDNS hostname when using Tailscale Serve:
+      # - --allowed-host
+      # - ${OBSIDIAN_TAILSCALE_HOST:-localhost}
+    volumes:
+      - ${OBSIDIAN_VAULT_DIR:-./vault}:/vault:rw
+      - obsidian_cache:/cache:rw
+      # Token file must be owned by 65532:65532 with mode 0400/0600 (never pass via env var)
+      - ${OBSIDIAN_TOKEN_FILE:-./secrets/http_token}:/run/secrets/http_token:ro
+    restart: unless-stopped
+
+  # Optional Tailscale Serve sidecar for private tailnet HTTPS termination.
+  # Enable with: docker compose --profile tailscale up -d
+  # Shares obsidian-mcp-hub's loopback namespace so hub never binds a non-loopback socket.
+  # tailscale:
+  #   image: tailscale/tailscale:stable
+  #   container_name: obsidian-mcp-tailscale
+  #   profiles:
+  #     - tailscale
+  #   network_mode: "service:obsidian-mcp-hub"
+  #   depends_on:
+  #     - obsidian-mcp-hub
+  #   cap_drop:
+  #     - ALL
+  #   cap_add:
+  #     - NET_ADMIN
+  #     - NET_RAW
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   environment:
+  #     TS_STATE_DIR: /var/lib/tailscale
+  #     TS_USERSPACE: "false"
+  #     TS_AUTHKEY: ${TS_AUTHKEY:?Set TS_AUTHKEY in your shell or untracked .env}
+  #     TS_SERVE_CONFIG: /config/serve.json
+  #   volumes:
+  #     - tailscale_state:/var/lib/tailscale
+  #     - ./tailscale-serve.json:/config/serve.json:ro
+  #     - /dev/net/tun:/dev/net/tun
+  #   restart: unless-stopped
+
+volumes:
+  obsidian_cache:
+  # tailscale_state:

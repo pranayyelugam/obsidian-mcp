@@ -1,7 +1,12 @@
-import { FileSystemAdapter, Notice, Plugin, type WorkspaceLeaf } from "obsidian";
+import { FileSystemAdapter, Notice, Platform, Plugin, type WorkspaceLeaf } from "obsidian";
 import { effectiveActiveSecs, formatDurationSecs, type TaskDto } from "./helpers";
 import { CreateOrEditTaskModal, CreateReminderModal, CreateScratchpadModal } from "./modals";
-import { McpStdioClient, type McpNotificationEvent } from "./protocol";
+import {
+  BaseMcpClient,
+  McpHttpClient,
+  McpStdioClient,
+  type McpNotificationEvent,
+} from "./protocol";
 import { DEFAULT_SETTINGS, ObsidianMcpSettingTab, type ObsidianMcpSettings } from "./settings";
 import { VIEW_TYPE_DASHBOARD, WorkspaceDashboardView } from "./views/dashboard_view";
 import { GraphExplorerView, VIEW_TYPE_GRAPH } from "./views/graph_view";
@@ -9,7 +14,7 @@ import { KanbanBoardView, VIEW_TYPE_KANBAN } from "./views/kanban_view";
 
 export default class ObsidianMcpPlugin extends Plugin {
   settings: ObsidianMcpSettings = { ...DEFAULT_SETTINGS };
-  private client: McpStdioClient | null = null;
+  private client: BaseMcpClient | null = null;
   private statusBarEl: HTMLElement | null = null;
   private activeTask: TaskDto | null = null;
   private refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -154,6 +159,9 @@ export default class ObsidianMcpPlugin extends Plugin {
   async loadSettings(): Promise<void> {
     const raw = (await this.loadData()) as Partial<ObsidianMcpSettings> | null;
     this.settings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
+    if (!Platform.isDesktopApp) {
+      this.settings.connectionMode = "remote";
+    }
   }
 
   async saveSettings(): Promise<void> {
@@ -168,10 +176,10 @@ export default class ObsidianMcpPlugin extends Plugin {
     ) {
       return (adapter as FileSystemAdapter).getBasePath();
     }
-    throw new Error("Obsidian MCP Workspace requires a desktop local filesystem vault.");
+    throw new Error("Obsidian MCP Workspace local stdio mode requires a desktop local filesystem vault.");
   }
 
-  async ensureClient(): Promise<McpStdioClient> {
+  async ensureClient(): Promise<BaseMcpClient> {
     if (!this.client) {
       this.client = this.createClient();
     }
@@ -182,7 +190,7 @@ export default class ObsidianMcpPlugin extends Plugin {
     return this.client;
   }
 
-  async reconnectClient(): Promise<McpStdioClient> {
+  async reconnectClient(): Promise<BaseMcpClient> {
     if (this.client) {
       await this.client.stop();
       this.client = null;
@@ -191,13 +199,19 @@ export default class ObsidianMcpPlugin extends Plugin {
     return this.ensureClient();
   }
 
-  private createClient(): McpStdioClient {
-    const client = new McpStdioClient({
-      binaryPath: this.settings.binaryPath,
-      vaultPath: this.getVaultBasePath(),
-      autoSyncProjections: this.settings.autoSyncProjections,
-      modelDir: this.settings.modelDir,
-    });
+  private createClient(): BaseMcpClient {
+    const useRemote = !Platform.isDesktopApp || this.settings.connectionMode === "remote";
+    const client: BaseMcpClient = useRemote
+      ? new McpHttpClient({
+          serverUrl: this.settings.remoteUrl,
+          authToken: this.settings.remoteToken,
+        })
+      : new McpStdioClient({
+          binaryPath: this.settings.binaryPath,
+          vaultPath: this.getVaultBasePath(),
+          autoSyncProjections: this.settings.autoSyncProjections,
+          modelDir: this.settings.modelDir,
+        });
 
     client.onStateChange((state) => {
       this.updateStatusBar();

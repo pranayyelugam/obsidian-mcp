@@ -1,7 +1,3 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
 import {
   resolveBinaryCandidates,
   type ProjectDto,
@@ -272,23 +268,6 @@ export interface McpNotificationEvent {
   params: Record<string, unknown>;
 }
 
-export interface McpStdioClientOptions {
-  binaryPath: string;
-  vaultPath: string;
-  autoSyncProjections?: boolean;
-  modelDir?: string;
-  requestTimeoutMs?: number;
-}
-
-interface PendingRequest {
-  resolve: (value: unknown) => void;
-  reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-  method: string;
-}
-
-const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
-const MAX_STDERR_CHARS = 8_000;
 const SUBSCRIBED_URIS = [
   "obsidian://reminders/due",
   "ui://obsidian-mcp/board",
@@ -305,40 +284,43 @@ function stripUndefined(obj: Record<string, unknown>): Record<string, unknown> {
   return clean;
 }
 
-function isExecutableCandidate(candidate: string): boolean {
-  if (!path.isAbsolute(candidate)) {
-    return true;
+function extractToolResult<T>(name: string, res: Record<string, unknown>): T {
+  if (res && res.isError === true) {
+    const content = Array.isArray(res.content) ? res.content : [];
+    const firstText = content.find(
+      (c): c is { text: string } =>
+        Boolean(c) && typeof c === "object" && typeof (c as { text?: unknown }).text === "string",
+    );
+    throw new Error(firstText?.text || `Tool '${name}' failed`);
   }
-  try {
-    const stat = fs.statSync(candidate);
-    return stat.isFile();
-  } catch {
-    return false;
+
+  if (res && res.structuredContent !== undefined) {
+    return res.structuredContent as T;
   }
+
+  if (res && Array.isArray(res.content)) {
+    const firstText = res.content.find(
+      (c): c is { text: string } =>
+        Boolean(c) && typeof c === "object" && typeof (c as { text?: unknown }).text === "string",
+    );
+    if (firstText) {
+      try {
+        return JSON.parse(firstText.text) as T;
+      } catch {
+        return firstText.text as unknown as T;
+      }
+    }
+  }
+
+  return res as unknown as T;
 }
 
-export class McpStdioClient {
-  private readonly options: Required<McpStdioClientOptions>;
-  private proc: ChildProcessWithoutNullStreams | null = null;
-  private startPromise: Promise<void> | null = null;
-  private nextId = 1;
-  private stdoutBuf = "";
-  private stderrTail = "";
-  private state: ClientConnectionState = "disconnected";
-  private lastError: string | null = null;
-  private readonly pending = new Map<number, PendingRequest>();
+/** Shared MCP client surface across local stdio (desktop) and remote Streamable HTTP (desktop + mobile). */
+export abstract class BaseMcpClient {
+  protected state: ClientConnectionState = "disconnected";
+  protected lastError: string | null = null;
   private readonly notificationHandlers = new Set<(ev: McpNotificationEvent) => void>();
   private readonly stateHandlers = new Set<(state: ClientConnectionState, err?: string | null) => void>();
-
-  constructor(options: McpStdioClientOptions) {
-    this.options = {
-      binaryPath: options.binaryPath,
-      vaultPath: options.vaultPath,
-      autoSyncProjections: options.autoSyncProjections ?? true,
-      modelDir: options.modelDir ?? "",
-      requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
-    };
-  }
 
   getState(): ClientConnectionState {
     return this.state;
@@ -346,10 +328,6 @@ export class McpStdioClient {
 
   getLastError(): string | null {
     return this.lastError;
-  }
-
-  getStderrTail(): string {
-    return this.stderrTail;
   }
 
   onNotification(handler: (ev: McpNotificationEvent) => void): () => void {
@@ -362,7 +340,7 @@ export class McpStdioClient {
     return () => this.stateHandlers.delete(handler);
   }
 
-  private setState(next: ClientConnectionState, err: string | null = null): void {
+  protected setState(next: ClientConnectionState, err: string | null = null): void {
     this.state = next;
     this.lastError = err;
     for (const h of this.stateHandlers) {
@@ -374,308 +352,19 @@ export class McpStdioClient {
     }
   }
 
-  async start(): Promise<void> {
-    if (this.state === "connected" && this.proc && !this.proc.killed) {
-      return;
-    }
-    if (this.startPromise) {
-      return this.startPromise;
-    }
-
-    this.startPromise = this.startInternal().finally(() => {
-      this.startPromise = null;
-    });
-    return this.startPromise;
-  }
-
-  private async startInternal(): Promise<void> {
-    await this.stop();
-    this.setState("connecting", null);
-
-    const candidates = resolveBinaryCandidates(this.options.binaryPath, os.homedir(), process.platform);
-    const executable =
-      candidates.find(isExecutableCandidate) ?? (this.options.binaryPath.trim() || "obsidian-mcp");
-
-    const args: string[] = ["--vault", this.options.vaultPath];
-    if (!this.options.autoSyncProjections) {
-      args.push("--no-projections");
-    }
-    const modelDir = this.options.modelDir.trim();
-    if (modelDir.length > 0) {
-      args.push("--model-dir", modelDir);
-    }
-
-    const child = spawn(executable, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: false,
-    });
-    this.proc = child;
-    this.stdoutBuf = "";
-    this.stderrTail = "";
-
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-
-    child.stdout.on("data", (chunk: string) => {
-      this.handleStdoutChunk(chunk);
-    });
-
-    child.stderr.on("data", (chunk: string) => {
-      this.stderrTail = (this.stderrTail + chunk).slice(-MAX_STDERR_CHARS);
-    });
-
-    const spawnFailed = new Promise<never>((_, reject) => {
-      child.once("error", (err) => {
-        const msg = `Failed to launch '${executable}': ${err.message}`;
-        this.rejectAllPending(new Error(msg));
-        if (this.proc === child) {
-          this.proc = null;
-          this.setState("error", msg);
-        }
-        reject(new Error(msg));
-      });
-      child.once("exit", (code, signal) => {
-        const msg = `obsidian-mcp exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
-        this.rejectAllPending(new Error(msg));
-        if (this.proc === child) {
-          this.proc = null;
-          if (this.state !== "disconnected") {
-            this.setState("disconnected", code === 0 ? null : msg);
-          }
-        }
-        reject(new Error(msg));
-      });
-    });
-
-    const initFlow = (async () => {
-      await this.request("initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: {
-          name: "obsidian-mcp-plugin",
-          version: "0.2.0",
-        },
-      });
-      this.sendNotification("notifications/initialized", {});
-      this.setState("connected", null);
-
-      for (const uri of SUBSCRIBED_URIS) {
-        try {
-          await this.request("resources/subscribe", { uri });
-        } catch {
-          // Best-effort subscription; tool calls still work.
-        }
-      }
-    })();
-
-    try {
-      await Promise.race([initFlow, spawnFailed]);
-    } catch (err) {
-      await this.stop();
-      const message = err instanceof Error ? err.message : String(err);
-      this.setState("error", message);
-      throw err;
-    }
-  }
-
-  private handleStdoutChunk(chunk: string): void {
-    this.stdoutBuf += chunk;
-    if (this.stdoutBuf.length > MAX_STDOUT_BUFFER_BYTES) {
-      this.stdoutBuf = "";
-      this.rejectAllPending(new Error("MCP stdout buffer exceeded 16 MiB limit"));
-      void this.stop();
-      this.setState("error", "MCP response exceeded 16 MiB buffer limit");
-      return;
-    }
-
-    let nlIndex = this.stdoutBuf.indexOf("\n");
-    while (nlIndex !== -1) {
-      const line = this.stdoutBuf.slice(0, nlIndex).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(nlIndex + 1);
-      if (line.length > 0) {
-        this.handleJsonLine(line);
-      }
-      nlIndex = this.stdoutBuf.indexOf("\n");
-    }
-  }
-
-  private handleJsonLine(line: string): void {
-    let msg: Record<string, unknown>;
-    try {
-      msg = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-
-    if (typeof msg.id === "number") {
-      const pending = this.pending.get(msg.id);
-      if (!pending) {
-        return;
-      }
-      this.pending.delete(msg.id);
-      clearTimeout(pending.timer);
-
-      if (msg.error && typeof msg.error === "object") {
-        const errObj = msg.error as Record<string, unknown>;
-        const message =
-          typeof errObj.message === "string"
-            ? errObj.message
-            : `MCP error calling ${pending.method}`;
-        pending.reject(new Error(message));
-      } else {
-        pending.resolve(msg.result);
-      }
-      return;
-    }
-
-    if (typeof msg.method === "string") {
-      const params =
-        msg.params && typeof msg.params === "object"
-          ? (msg.params as Record<string, unknown>)
-          : {};
-      const ev: McpNotificationEvent = { method: msg.method, params };
-      for (const h of this.notificationHandlers) {
-        try {
-          h(ev);
-        } catch {
-          // Isolate handler failures.
-        }
-      }
-    }
-  }
-
-  private rejectAllPending(err: Error): void {
-    for (const [id, entry] of this.pending.entries()) {
-      this.pending.delete(id);
-      clearTimeout(entry.timer);
-      entry.reject(err);
-    }
-  }
-
-  private sendNotification(method: string, params: Record<string, unknown>): void {
-    if (!this.proc || !this.proc.stdin.writable) {
-      return;
-    }
-    const payload = JSON.stringify({ jsonrpc: "2.0", method, params });
-    this.proc.stdin.write(`${payload}\n`);
-  }
-
-  async request<T = unknown>(method: string, params: Record<string, unknown>): Promise<T> {
-    if (!this.proc || !this.proc.stdin.writable) {
-      throw new Error("obsidian-mcp process is not running");
-    }
-
-    const id = this.nextId++;
-    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
-
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`MCP request '${method}' timed out after ${this.options.requestTimeoutMs}ms`));
-      }, this.options.requestTimeoutMs);
-
-      this.pending.set(id, {
-        resolve: resolve as (v: unknown) => void,
-        reject,
-        timer,
-        method,
-      });
-
-      this.proc?.stdin.write(`${payload}\n`, (writeErr) => {
-        if (writeErr) {
-          const entry = this.pending.get(id);
-          if (entry) {
-            this.pending.delete(id);
-            clearTimeout(entry.timer);
-            entry.reject(new Error(`Failed to write MCP request '${method}': ${writeErr.message}`));
-          }
-        }
-      });
-    });
-  }
-
-  async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
-    if (this.state !== "connected") {
-      await this.start();
-    }
-
-    const res = await this.request<Record<string, unknown>>("tools/call", {
-      name,
-      arguments: stripUndefined(args),
-    });
-
-    if (res && res.isError === true) {
-      const content = Array.isArray(res.content) ? res.content : [];
-      const firstText = content.find(
-        (c): c is { text: string } =>
-          Boolean(c) && typeof c === "object" && typeof (c as { text?: unknown }).text === "string",
-      );
-      throw new Error(firstText?.text || `Tool '${name}' failed`);
-    }
-
-    if (res && res.structuredContent !== undefined) {
-      return res.structuredContent as T;
-    }
-
-    if (res && Array.isArray(res.content)) {
-      const firstText = res.content.find(
-        (c): c is { text: string } =>
-          Boolean(c) && typeof c === "object" && typeof (c as { text?: unknown }).text === "string",
-      );
-      if (firstText) {
-        try {
-          return JSON.parse(firstText.text) as T;
-        } catch {
-          return firstText.text as unknown as T;
-        }
-      }
-    }
-
-    return res as unknown as T;
-  }
-
-  async stop(): Promise<void> {
-    const child = this.proc;
-    this.proc = null;
-    this.setState("disconnected", null);
-    this.rejectAllPending(new Error("obsidian-mcp client stopped"));
-
-    if (!child) {
-      return;
-    }
-
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(killTimer);
-          resolve();
-        }
-      };
-
-      const killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Ignore if already exited.
-        }
-        done();
-      }, 1500);
-
-      child.once("exit", done);
+  protected emitNotification(ev: McpNotificationEvent): void {
+    for (const h of this.notificationHandlers) {
       try {
-        child.stdin.end();
+        h(ev);
       } catch {
-        // Ignore broken pipe.
+        // Isolate handler failures.
       }
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        done();
-      }
-    });
+    }
   }
+
+  abstract start(): Promise<void>;
+  abstract stop(): Promise<void>;
+  abstract callTool<T>(name: string, args?: Record<string, unknown>): Promise<T>;
 
   // ---- Typed Convenience Methods ----
 
@@ -998,5 +687,798 @@ export class McpStdioClient {
       action: "delete_reminder",
       reminder_id: reminderId,
     });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop Local Stdio Transport (lazy Node loading so Mobile WebKit never breaks)
+// ---------------------------------------------------------------------------
+
+export interface McpStdioClientOptions {
+  binaryPath: string;
+  vaultPath: string;
+  autoSyncProjections?: boolean;
+  modelDir?: string;
+  requestTimeoutMs?: number;
+}
+
+interface PendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  method: string;
+}
+
+interface ChildProcessLike {
+  killed: boolean;
+  stdin: {
+    writable: boolean;
+    write(chunk: string, cb?: (err?: Error | null) => void): boolean;
+    end(): void;
+  };
+  stdout: {
+    setEncoding(enc: string): void;
+    on(ev: string, fn: (chunk: string) => void): void;
+  };
+  stderr: {
+    setEncoding(enc: string): void;
+    on(ev: string, fn: (chunk: string) => void): void;
+  };
+  once(ev: string, fn: (...args: unknown[]) => void): void;
+  kill(sig?: string): void;
+}
+
+const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_STDERR_CHARS = 8_000;
+
+function lazyNodeRequire<T>(mod: string): T {
+  const g = globalThis as unknown as {
+    require?: (id: string) => unknown;
+    process?: { versions?: { node?: string } };
+  };
+  const reqFn = typeof require === "function" ? require : g.require;
+  if (typeof reqFn !== "function") {
+    throw new Error(
+      `Local stdio mode requires Desktop Obsidian/Node ('${mod}' unavailable). Switch Connection Mode to 'remote'.`,
+    );
+  }
+  return reqFn(mod) as T;
+}
+
+function isExecutableCandidate(
+  candidate: string,
+  fsMod: { statSync(p: string): { isFile(): boolean } },
+): boolean {
+  if (!candidate.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(candidate)) {
+    return true;
+  }
+  try {
+    return fsMod.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export class McpStdioClient extends BaseMcpClient {
+  private readonly options: Required<McpStdioClientOptions>;
+  private proc: ChildProcessLike | null = null;
+  private startPromise: Promise<void> | null = null;
+  private nextId = 1;
+  private stdoutBuf = "";
+  private stderrTail = "";
+  private readonly pending = new Map<number, PendingRequest>();
+
+  constructor(options: McpStdioClientOptions) {
+    super();
+    this.options = {
+      binaryPath: options.binaryPath,
+      vaultPath: options.vaultPath,
+      autoSyncProjections: options.autoSyncProjections ?? true,
+      modelDir: options.modelDir ?? "",
+      requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
+    };
+  }
+
+  getStderrTail(): string {
+    return this.stderrTail;
+  }
+
+  async start(): Promise<void> {
+    if (this.state === "connected" && this.proc && !this.proc.killed) {
+      return;
+    }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+
+    this.startPromise = this.startInternal().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  private async startInternal(): Promise<void> {
+    await this.stop();
+    this.setState("connecting", null);
+
+    const cp = lazyNodeRequire<{
+      spawn: (
+        cmd: string,
+        args: string[],
+        opts: { stdio: [string, string, string]; shell: false },
+      ) => ChildProcessLike;
+    }>("child_process");
+    const fsMod = lazyNodeRequire<{ statSync(p: string): { isFile(): boolean } }>("fs");
+    const osMod = lazyNodeRequire<{ homedir(): string; platform(): string }>("os");
+
+    const candidates = resolveBinaryCandidates(
+      this.options.binaryPath,
+      osMod.homedir(),
+      osMod.platform(),
+    );
+    const executable =
+      candidates.find((c) => isExecutableCandidate(c, fsMod)) ??
+      (this.options.binaryPath.trim() || "obsidian-mcp");
+
+    const args: string[] = ["--vault", this.options.vaultPath];
+    if (!this.options.autoSyncProjections) {
+      args.push("--no-projections");
+    }
+    const modelDir = this.options.modelDir.trim();
+    if (modelDir.length > 0) {
+      args.push("--model-dir", modelDir);
+    }
+
+    const child = cp.spawn(executable, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      shell: false,
+    });
+    this.proc = child;
+    this.stdoutBuf = "";
+    this.stderrTail = "";
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+
+    child.stdout.on("data", (chunk: string) => {
+      this.handleStdoutChunk(chunk);
+    });
+
+    child.stderr.on("data", (chunk: string) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-MAX_STDERR_CHARS);
+    });
+
+    const spawnFailed = new Promise<never>((_, reject) => {
+      child.once("error", (err) => {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const msg = `Failed to launch '${executable}': ${errMsg}`;
+        this.rejectAllPending(new Error(msg));
+        if (this.proc === child) {
+          this.proc = null;
+          this.setState("error", msg);
+        }
+        reject(new Error(msg));
+      });
+      child.once("exit", (code, signal) => {
+        const msg = `obsidian-mcp exited (code=${String(code ?? "null")}, signal=${String(signal ?? "null")})`;
+        this.rejectAllPending(new Error(msg));
+        if (this.proc === child) {
+          this.proc = null;
+          if (this.state !== "disconnected") {
+            this.setState("disconnected", code === 0 ? null : msg);
+          }
+        }
+        reject(new Error(msg));
+      });
+    });
+
+    const initFlow = (async () => {
+      await this.request("initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: {
+          name: "obsidian-mcp-plugin",
+          version: "0.2.0",
+        },
+      });
+      this.sendNotification("notifications/initialized", {});
+      this.setState("connected", null);
+
+      for (const uri of SUBSCRIBED_URIS) {
+        try {
+          await this.request("resources/subscribe", { uri });
+        } catch {
+          // Best-effort subscription.
+        }
+      }
+    })();
+
+    try {
+      await Promise.race([initFlow, spawnFailed]);
+    } catch (err) {
+      await this.stop();
+      const message = err instanceof Error ? err.message : String(err);
+      this.setState("error", message);
+      throw err;
+    }
+  }
+
+  private handleStdoutChunk(chunk: string): void {
+    this.stdoutBuf += chunk;
+    if (this.stdoutBuf.length > MAX_STDOUT_BUFFER_BYTES) {
+      this.stdoutBuf = "";
+      this.rejectAllPending(new Error("MCP stdout buffer exceeded 16 MiB limit"));
+      void this.stop();
+      this.setState("error", "MCP response exceeded 16 MiB buffer limit");
+      return;
+    }
+
+    let nlIndex = this.stdoutBuf.indexOf("\n");
+    while (nlIndex !== -1) {
+      const line = this.stdoutBuf.slice(0, nlIndex).trim();
+      this.stdoutBuf = this.stdoutBuf.slice(nlIndex + 1);
+      if (line.length > 0) {
+        this.handleJsonLine(line);
+      }
+      nlIndex = this.stdoutBuf.indexOf("\n");
+    }
+  }
+
+  private handleJsonLine(line: string): void {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (typeof msg.id === "number") {
+      const pending = this.pending.get(msg.id);
+      if (!pending) return;
+      this.pending.delete(msg.id);
+      clearTimeout(pending.timer);
+
+      if (msg.error && typeof msg.error === "object") {
+        const errObj = msg.error as Record<string, unknown>;
+        const message =
+          typeof errObj.message === "string"
+            ? errObj.message
+            : `MCP error calling ${pending.method}`;
+        pending.reject(new Error(message));
+      } else {
+        pending.resolve(msg.result);
+      }
+      return;
+    }
+
+    if (typeof msg.method === "string") {
+      const params =
+        msg.params && typeof msg.params === "object"
+          ? (msg.params as Record<string, unknown>)
+          : {};
+      this.emitNotification({ method: msg.method, params });
+    }
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+  }
+
+  private sendNotification(method: string, params: Record<string, unknown>): void {
+    if (!this.proc || !this.proc.stdin.writable) return;
+    const payload = JSON.stringify({ jsonrpc: "2.0", method, params });
+    this.proc.stdin.write(`${payload}\n`);
+  }
+
+  async request<T = unknown>(method: string, params: Record<string, unknown>): Promise<T> {
+    if (!this.proc || !this.proc.stdin.writable) {
+      throw new Error("obsidian-mcp process is not running");
+    }
+
+    const id = this.nextId++;
+    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP request '${method}' timed out after ${this.options.requestTimeoutMs}ms`));
+      }, this.options.requestTimeoutMs);
+
+      this.pending.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+        method,
+      });
+
+      this.proc?.stdin.write(`${payload}\n`, (writeErr) => {
+        if (writeErr) {
+          const entry = this.pending.get(id);
+          if (entry) {
+            this.pending.delete(id);
+            clearTimeout(entry.timer);
+            entry.reject(new Error(`Failed to write MCP request '${method}': ${writeErr.message}`));
+          }
+        }
+      });
+    });
+  }
+
+  async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+    if (this.state !== "connected") {
+      await this.start();
+    }
+    const res = await this.request<Record<string, unknown>>("tools/call", {
+      name,
+      arguments: stripUndefined(args),
+    });
+    return extractToolResult<T>(name, res);
+  }
+
+  async stop(): Promise<void> {
+    const child = this.proc;
+    this.proc = null;
+    this.setState("disconnected", null);
+    this.rejectAllPending(new Error("obsidian-mcp client stopped"));
+
+    if (!child) return;
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(killTimer);
+          resolve();
+        }
+      };
+
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore if already exited.
+        }
+        done();
+      }, 1500);
+
+      child.once("exit", done);
+      try {
+        child.stdin.end();
+      } catch {
+        // Ignore broken pipe.
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        done();
+      }
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Remote Streamable HTTP MCP 2025-11-25 Transport (Desktop + Mobile!)
+// ---------------------------------------------------------------------------
+
+export interface HttpTransportRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: string;
+}
+
+export interface HttpTransportResponse {
+  status: number;
+  headers: Record<string, string>;
+  text: string;
+}
+
+export interface McpHttpClientOptions {
+  serverUrl: string;
+  authToken: string;
+  requestTimeoutMs?: number;
+  customRequestFn?: (req: HttpTransportRequest) => Promise<HttpTransportResponse>;
+}
+
+function getHeaderCI(headers: Record<string, string>, name: string): string | undefined {
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+function tryLoadObsidianRequestUrl():
+  | ((req: {
+      url: string;
+      method?: string;
+      contentType?: string;
+      body?: string;
+      headers?: Record<string, string>;
+      throw?: boolean;
+    }) => Promise<{ status: number; headers: Record<string, string>; text: string }>)
+  | null {
+  try {
+    const g = globalThis as unknown as { require?: (id: string) => unknown };
+    const reqFn = typeof require === "function" ? require : g.require;
+    if (typeof reqFn === "function") {
+      const mod = reqFn("obsidian") as { requestUrl?: unknown };
+      if (mod && typeof mod.requestUrl === "function") {
+        return mod.requestUrl as (req: {
+          url: string;
+          method?: string;
+          contentType?: string;
+          body?: string;
+          headers?: Record<string, string>;
+          throw?: boolean;
+        }) => Promise<{ status: number; headers: Record<string, string>; text: string }>;
+      }
+    }
+  } catch {
+    // Running outside Obsidian (e.g. Bun tests) -> use fetch.
+  }
+  return null;
+}
+
+export function validateRemoteServerUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error("Remote MCP URL is empty. Configure it in Plugin Settings.");
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("https://")) {
+    return trimmed;
+  }
+  if (lower.startsWith("http://")) {
+    const after = lower.slice("http://".length);
+    const isLoopback =
+      after.startsWith("localhost") ||
+      after.startsWith("127.0.0.1") ||
+      after.startsWith("[::1]");
+    if (isLoopback) {
+      return trimmed;
+    }
+    throw new Error(
+      "Remote MCP URL must use https:// (Tailscale Serve / Caddy) unless pointing at localhost.",
+    );
+  }
+  throw new Error("Remote MCP URL must begin with https:// (or http://127.0.0.1).");
+}
+
+export class McpHttpClient extends BaseMcpClient {
+  private readonly serverUrl: string;
+  private readonly authToken: string;
+  private readonly requestTimeoutMs: number;
+  private readonly customRequestFn?: (req: HttpTransportRequest) => Promise<HttpTransportResponse>;
+  private sessionId: string | null = null;
+  private nextId = 1;
+  private startPromise: Promise<void> | null = null;
+  private stopped = true;
+  private sseAbort: AbortController | null = null;
+
+  constructor(options: McpHttpClientOptions) {
+    super();
+    this.serverUrl = validateRemoteServerUrl(options.serverUrl);
+    this.authToken = options.authToken.trim();
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
+    this.customRequestFn = options.customRequestFn;
+  }
+
+  async start(): Promise<void> {
+    if (this.state === "connected" && this.sessionId) {
+      return;
+    }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+    this.startPromise = this.startInternal().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  private async startInternal(): Promise<void> {
+    this.stopped = false;
+    this.sessionId = null;
+    this.closeSse();
+    this.setState("connecting", null);
+
+    try {
+      const initId = this.nextId++;
+      const initResp = await this.sendHttp({
+        url: this.serverUrl,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${this.authToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: initId,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-11-25",
+            capabilities: {},
+            clientInfo: {
+              name: "obsidian-mcp-plugin-http",
+              version: "0.2.0",
+            },
+          },
+        }),
+      });
+
+      if (initResp.status === 401 || initResp.status === 403) {
+        throw new Error(`HTTP ${initResp.status}: authentication or host check failed`);
+      }
+      if (initResp.status < 200 || initResp.status >= 300) {
+        throw new Error(`HTTP ${initResp.status} initializing session: ${initResp.text}`);
+      }
+
+      const sid = getHeaderCI(initResp.headers, "mcp-session-id");
+      if (!sid) {
+        throw new Error("Server omitted required Mcp-Session-Id response header");
+      }
+      this.sessionId = sid;
+
+      const parsedInit = JSON.parse(initResp.text) as Record<string, unknown>;
+      if (parsedInit.error && typeof parsedInit.error === "object") {
+        const msg = (parsedInit.error as { message?: string }).message ?? "initialize failed";
+        throw new Error(msg);
+      }
+
+      await this.sendHttp({
+        url: this.serverUrl,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${this.authToken}`,
+          "Mcp-Session-Id": sid,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+          params: {},
+        }),
+      });
+
+      this.setState("connected", null);
+
+      for (const uri of SUBSCRIBED_URIS) {
+        try {
+          await this.rpcRequest("resources/subscribe", { uri }, false);
+        } catch {
+          // Best-effort subscription.
+        }
+      }
+
+      this.openSseLoop();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.sessionId = null;
+      this.setState("error", msg);
+      throw err;
+    }
+  }
+
+  private closeSse(): void {
+    if (this.sseAbort) {
+      this.sseAbort.abort();
+      this.sseAbort = null;
+    }
+  }
+
+  private openSseLoop(): void {
+    if (this.stopped || !this.sessionId || typeof fetch !== "function") {
+      return;
+    }
+    this.closeSse();
+    const ac = new AbortController();
+    this.sseAbort = ac;
+    const sid = this.sessionId;
+
+    void (async () => {
+      let attempt = 0;
+      while (!this.stopped && !ac.signal.aborted && this.sessionId === sid) {
+        try {
+          const resp = await fetch(this.serverUrl, {
+            method: "GET",
+            headers: {
+              Accept: "text/event-stream",
+              Authorization: `Bearer ${this.authToken}`,
+              "Mcp-Session-Id": sid,
+            },
+            signal: ac.signal,
+          });
+          if (!resp.ok || !resp.body) {
+            break;
+          }
+          attempt = 0;
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = "";
+
+          while (!ac.signal.aborted && !this.stopped) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+
+            let sepIdx = buf.indexOf("\n\n");
+            while (sepIdx !== -1) {
+              const rawEvent = buf.slice(0, sepIdx);
+              buf = buf.slice(sepIdx + 2);
+              this.handleSseFrame(rawEvent);
+              sepIdx = buf.indexOf("\n\n");
+            }
+          }
+        } catch {
+          // WebView CORS/network restrictions on background SSE are non-fatal;
+          // tool calls use Obsidian requestUrl or fetch independently.
+          if (ac.signal.aborted || this.stopped) break;
+        }
+        attempt += 1;
+        if (attempt >= 3 || ac.signal.aborted || this.stopped) break;
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+    })();
+  }
+
+  private handleSseFrame(frame: string): void {
+    const dataLines: string[] = [];
+    for (const rawLine of frame.split(/\r?\n/)) {
+      if (rawLine.startsWith("data:")) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const payload = dataLines.join("\n").trim();
+    if (!payload) return;
+    try {
+      const msg = JSON.parse(payload) as Record<string, unknown>;
+      if (typeof msg.method === "string") {
+        const params =
+          msg.params && typeof msg.params === "object"
+            ? (msg.params as Record<string, unknown>)
+            : {};
+        this.emitNotification({ method: msg.method, params });
+      }
+    } catch {
+      // Ignore malformed SSE JSON payload.
+    }
+  }
+
+  private async sendHttp(req: HttpTransportRequest): Promise<HttpTransportResponse> {
+    if (this.customRequestFn) {
+      return this.customRequestFn(req);
+    }
+
+    const obsidianReqUrl = tryLoadObsidianRequestUrl();
+    if (obsidianReqUrl) {
+      const res = await obsidianReqUrl({
+        url: req.url,
+        method: req.method,
+        contentType: req.headers["Content-Type"],
+        body: req.body,
+        headers: req.headers,
+        throw: false,
+      });
+      return {
+        status: res.status,
+        headers: res.headers ?? {},
+        text: res.text ?? "",
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    try {
+      const resp = await fetch(req.url, {
+        method: req.method,
+        headers: req.headers,
+        body: req.body,
+        signal: controller.signal,
+      });
+      const hdrs: Record<string, string> = {};
+      resp.headers.forEach((v, k) => {
+        hdrs[k.toLowerCase()] = v;
+      });
+      const text = await resp.text();
+      return { status: resp.status, headers: hdrs, text };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async rpcRequest<T = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    allowReinit = true,
+  ): Promise<T> {
+    if (!this.sessionId || this.state !== "connected") {
+      await this.start();
+    }
+
+    const id = this.nextId++;
+    const resp = await this.sendHttp({
+      url: this.serverUrl,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${this.authToken}`,
+        "Mcp-Session-Id": this.sessionId!,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method,
+        params,
+      }),
+    });
+
+    if (resp.status === 404 && allowReinit) {
+      this.sessionId = null;
+      this.setState("connecting", null);
+      await this.start();
+      return this.rpcRequest<T>(method, params, false);
+    }
+
+    if (resp.status === 401 || resp.status === 403) {
+      const errMsg = `HTTP ${resp.status}: unauthorized or forbidden host`;
+      this.setState("error", errMsg);
+      throw new Error(errMsg);
+    }
+
+    if (resp.status < 200 || resp.status >= 300) {
+      throw new Error(`HTTP ${resp.status} calling ${method}: ${resp.text}`);
+    }
+
+    const parsed = JSON.parse(resp.text) as Record<string, unknown>;
+    if (parsed.error && typeof parsed.error === "object") {
+      const message =
+        typeof (parsed.error as { message?: unknown }).message === "string"
+          ? ((parsed.error as { message: string }).message)
+          : `MCP error calling ${method}`;
+      throw new Error(message);
+    }
+    return parsed.result as T;
+  }
+
+  async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+    const res = await this.rpcRequest<Record<string, unknown>>("tools/call", {
+      name,
+      arguments: stripUndefined(args),
+    });
+    return extractToolResult<T>(name, res);
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    const sid = this.sessionId;
+    this.sessionId = null;
+    this.closeSse();
+    this.setState("disconnected", null);
+
+    if (sid) {
+      try {
+        await this.sendHttp({
+          url: this.serverUrl,
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${this.authToken}`,
+            "Mcp-Session-Id": sid,
+          },
+        });
+      } catch {
+        // Best-effort remote session close.
+      }
+    }
   }
 }

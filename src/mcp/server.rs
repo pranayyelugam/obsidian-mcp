@@ -86,6 +86,21 @@ impl ObsidianServer {
         })
     }
 
+    /// Serves a single MCP session over a Tokio [`DuplexStream`](tokio::io::DuplexStream),
+    /// running the reminder notifier and staleness watcher until the session closes.
+    pub async fn run_duplex_session(self, io: tokio::io::DuplexStream) {
+        use rmcp::ServiceExt;
+
+        let Ok(running) = self.clone().serve(tokio::io::split(io)).await else {
+            return;
+        };
+        let _guards = AbortGuard(vec![
+            spawn_reminder_notifier(self.clone(), running.peer().clone()),
+            spawn_staleness_watcher(self, running.peer().clone()),
+        ]);
+        let _ = running.waiting().await;
+    }
+
     /// Executes CPU-bound or blocking vault work on Tokio's blocking thread pool.
     pub(crate) async fn run_blocking<F, T>(f: F) -> Result<T, McpError>
     where

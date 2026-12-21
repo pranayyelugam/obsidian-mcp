@@ -1,5 +1,3 @@
-import * as path from "node:path";
-
 export type TaskStatus = "todo" | "in_progress" | "blocked" | "done" | "cancelled";
 export type TaskPriority = "low" | "medium" | "high" | "urgent";
 
@@ -271,13 +269,21 @@ export function computeGraphLayout(
   return { nodes: layoutNodes, edges: [...edges], viewBox };
 }
 
+function joinPortablePath(sep: "/" | "\\", ...parts: string[]): string {
+  return parts
+    .filter((p) => p.length > 0)
+    .map((p, idx) => (idx === 0 ? p.replace(/[\\/]+$/, "") : p.replace(/^[\\/]+|[\\/]+$/g, "")))
+    .join(sep);
+}
+
 /** Return deduplicated ordered candidate `obsidian-mcp` binary paths/names. */
 export function resolveBinaryCandidates(
   configuredPath: string,
   homeDir: string,
-  platform: string = process.platform,
+  platform: string = "darwin",
 ): string[] {
   const exeName = platform === "win32" ? "obsidian-mcp.exe" : "obsidian-mcp";
+  const sep: "/" | "\\" = platform === "win32" ? "\\" : "/";
   const raw: string[] = [];
 
   const trimmed = configuredPath.trim();
@@ -287,8 +293,8 @@ export function resolveBinaryCandidates(
   raw.push(exeName);
 
   if (homeDir.trim().length > 0) {
-    raw.push(path.join(homeDir, ".cargo", "bin", exeName));
-    raw.push(path.join(homeDir, ".local", "bin", exeName));
+    raw.push(joinPortablePath(sep, homeDir, ".cargo", "bin", exeName));
+    raw.push(joinPortablePath(sep, homeDir, ".local", "bin", exeName));
   }
 
   if (platform === "darwin") {
@@ -317,4 +323,46 @@ export function slugifyFilename(input: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
   return cleaned || "scratchpad-note";
+}
+
+/** Format a vault-relative note path into a concise chip label (basename without `.md`). */
+export function formatNoteRefLabel(notePath: string): string {
+  const normalized = notePath.replace(/\\/g, "/");
+  const lastSlash = normalized.lastIndexOf("/");
+  const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+  const stripped = base.replace(/\.md$/i, "").trim();
+  return stripped || notePath;
+}
+
+/** Split text into plain and inline `` `code` `` segments, preserving unmatched backticks as plain text. */
+export function splitInlineCodeSegments(text: string): Array<{ text: string; code: boolean }> {
+  const segments: Array<{ text: string; code: boolean }> = [];
+  let i = 0;
+  let plainStart = 0;
+
+  while (i < text.length) {
+    if (text[i] === "`") {
+      const close = text.indexOf("`", i + 1);
+      if (close === -1) {
+        break;
+      }
+      if (close > i + 1) {
+        if (i > plainStart) {
+          segments.push({ text: text.slice(plainStart, i), code: false });
+        }
+        segments.push({ text: text.slice(i + 1, close), code: true });
+        i = close + 1;
+        plainStart = i;
+        continue;
+      }
+      i = close + 1;
+      continue;
+    }
+    i += 1;
+  }
+
+  if (plainStart < text.length) {
+    segments.push({ text: text.slice(plainStart), code: false });
+  }
+  return segments;
 }

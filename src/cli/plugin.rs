@@ -86,6 +86,33 @@ pub struct PluginStatusOutput {
     pub configured_binary_path: Option<String>,
 }
 
+/// Format and print [`PluginInstallOutput`] as JSON or human-readable summary.
+pub fn print_plugin_install_output(out: &PluginInstallOutput, json: bool) -> VaultResult<()> {
+    if json {
+        println!("{}", serialize_pretty_json(out)?);
+    } else {
+        println!(
+            "Installed Obsidian plugin '{}' v{} into {}",
+            out.plugin_id, out.version, out.install_dir
+        );
+        println!("  Source: {}", out.source_dir);
+        println!("  Files:  {}", out.files_written.join(", "));
+        if out.data_json_written {
+            println!("  Config: wrote data.json");
+        } else {
+            println!("  Config: preserved existing data.json (use --force to overwrite)");
+        }
+        if out.enabled {
+            println!("  Status: enabled in .obsidian/community-plugins.json");
+        } else {
+            println!(
+                "  Status: enable 'Obsidian MCP Workspace' in Obsidian Settings -> Community plugins (or pass --enable)"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Entrypoint for `obsidian-mcp plugin`.
 pub fn run_plugin(args: PluginArgs) -> VaultResult<()> {
     match args.command {
@@ -101,32 +128,11 @@ pub fn run_plugin(args: PluginArgs) -> VaultResult<()> {
                 vault.as_deref(),
                 plugin_dir.as_deref(),
                 binary.as_deref(),
+                None,
                 enable,
                 force,
             )?;
-            if json {
-                println!("{}", serialize_pretty_json(&out)?);
-            } else {
-                println!(
-                    "Installed Obsidian plugin '{}' v{} into {}",
-                    out.plugin_id, out.version, out.install_dir
-                );
-                println!("  Source: {}", out.source_dir);
-                println!("  Files:  {}", out.files_written.join(", "));
-                if out.data_json_written {
-                    println!("  Config: wrote data.json");
-                } else {
-                    println!("  Config: preserved existing data.json (use --force to overwrite)");
-                }
-                if out.enabled {
-                    println!("  Status: enabled in .obsidian/community-plugins.json");
-                } else {
-                    println!(
-                        "  Status: enable 'Obsidian MCP Workspace' in Obsidian Settings -> Community plugins (or pass --enable)"
-                    );
-                }
-            }
-            Ok(())
+            print_plugin_install_output(&out, json)
         }
         PluginCommand::Status { vault, json } => {
             let out = plugin_status(vault.as_deref())?;
@@ -238,6 +244,7 @@ pub fn install_plugin(
     vault_arg: Option<&Path>,
     plugin_dir_override: Option<&Path>,
     binary_override: Option<&str>,
+    remote_url_override: Option<&str>,
     enable: bool,
     force: bool,
 ) -> VaultResult<PluginInstallOutput> {
@@ -276,7 +283,25 @@ pub fn install_plugin(
     let data_path = install_dir.join("data.json");
     let data_exists = check_non_symlink_file_exists(&data_path)?;
     let data_json_written = if force || !data_exists {
+        let trimmed_remote = remote_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let mode = if trimmed_remote.is_empty() {
+            "local"
+        } else {
+            "remote"
+        };
         let mut map = Map::new();
+        map.insert(
+            "connectionMode".to_string(),
+            Value::String(mode.to_string()),
+        );
+        map.insert(
+            "remoteUrl".to_string(),
+            Value::String(trimmed_remote.to_string()),
+        );
+        map.insert("remoteToken".to_string(), Value::String(String::new()));
         map.insert(
             "binaryPath".to_string(),
             Value::String(resolve_default_binary_string(binary_override)),

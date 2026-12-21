@@ -108,6 +108,9 @@ pub struct InitOptions {
     pub command: String,
     pub project: bool,
     pub apply: bool,
+    pub url: Option<String>,
+    pub token_env: String,
+    pub allow_insecure_http: bool,
     pub config_dir_override: Option<PathBuf>,
 }
 
@@ -121,8 +124,53 @@ impl InitOptions {
             command: resolve_default_command(args.command.as_deref()),
             project: args.project,
             apply: args.apply,
+            url: None,
+            token_env: "OBSIDIAN_MCP_TOKEN".to_string(),
+            allow_insecure_http: false,
             config_dir_override: args.config_dir_override.clone(),
         }
+    }
+
+    /// Validate remote URL transport safety when `--url` is configured.
+    pub fn validate(&self) -> VaultResult<()> {
+        let Some(url) = self.url.as_deref() else {
+            return Ok(());
+        };
+        if url.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return Err(VaultError::validation(
+                "Remote MCP URL must not contain whitespace or control characters",
+            ));
+        }
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("https://") {
+            return Ok(());
+        }
+        if let Some(after_http) = lower.strip_prefix("http://") {
+            let is_loopback = after_http.starts_with("localhost")
+                && after_http["localhost".len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c == ':' || c == '/')
+                || after_http.starts_with("127.0.0.1")
+                    && after_http["127.0.0.1".len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c == ':' || c == '/')
+                || after_http.starts_with("[::1]")
+                    && after_http["[::1]".len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c == ':' || c == '/');
+            if is_loopback || self.allow_insecure_http {
+                return Ok(());
+            }
+            return Err(VaultError::policy_denied(
+                "Refusing insecure non-loopback http:// URL (use https:// via Tailscale Serve / Caddy, or pass --allow-insecure-http)",
+            ));
+        }
+        Err(VaultError::validation(
+            "Remote MCP URL must use https:// (or http://localhost for loopback testing)",
+        ))
     }
 
     /// Build the CLI argument list passed to `obsidian-mcp` by the harness.
@@ -277,6 +325,22 @@ fn resolve_harness_path_with_roots(
 
 /// Optional CLI quick-add hint for harnesses that provide a native `mcp add` command.
 pub fn harness_cli_hint(harness: Harness, opts: &InitOptions) -> Option<String> {
+    if let Some(url) = opts.url.as_deref() {
+        return match harness {
+            Harness::ClaudeCode => Some(format!(
+                "claude mcp add --transport http obsidian {} --header {}",
+                shell_quote(url),
+                shell_quote(&format!("Authorization: Bearer ${}", opts.token_env))
+            )),
+            Harness::Codex => Some(format!(
+                "codex mcp add obsidian --url {} --bearer-token-env-var {}",
+                shell_quote(url),
+                shell_quote(&opts.token_env)
+            )),
+            _ => None,
+        };
+    }
+
     let prefix = match harness {
         Harness::ClaudeCode => "claude mcp add obsidian --",
         Harness::Codex => "codex mcp add obsidian --",
@@ -303,6 +367,40 @@ fn shell_quote(s: &str) -> String {
 }
 
 fn json_spec_for_harness(harness: Harness, opts: &InitOptions) -> (&'static str, Value) {
+    if let Some(url) = opts.url.as_deref() {
+        let auth_val = format!("Bearer ${{{}}}", opts.token_env);
+        return match harness {
+            Harness::Vscode => (
+                "servers",
+                serde_json::json!({
+                    "type": "http",
+                    "url": url,
+                    "headers": {
+                        "Authorization": auth_val
+                    }
+                }),
+            ),
+            Harness::Zed => (
+                "context_servers",
+                serde_json::json!({
+                    "url": url,
+                    "headers": {
+                        "Authorization": auth_val
+                    }
+                }),
+            ),
+            _ => (
+                "mcpServers",
+                serde_json::json!({
+                    "url": url,
+                    "headers": {
+                        "Authorization": auth_val
+                    }
+                }),
+            ),
+        };
+    }
+
     let args = opts.server_args();
     match harness {
         Harness::Vscode => (
@@ -355,8 +453,12 @@ pub fn render_harness_config(harness: Harness, opts: &InitOptions) -> String {
             out
         }
         Harness::Codex => {
-            let args = opts.server_args();
-            merge_toml_codex_config(None, "obsidian", &opts.command, &args)
+            if let Some(url) = opts.url.as_deref() {
+                merge_toml_codex_remote_config(None, "obsidian", url, &opts.token_env)
+            } else {
+                let args = opts.server_args();
+                merge_toml_codex_config(None, "obsidian", &opts.command, &args)
+            }
         }
         _ => {
             let (root_key, entry_val) = json_spec_for_harness(harness, opts);
@@ -788,25 +890,54 @@ fn scan_toml_line(line_no_eol: &str, state: &mut TomlScanState) {
     }
 }
 
-/// Merge a `[mcp_servers.<server_name>]` table into an existing (or empty) Codex `config.toml`,
-/// replacing `command` and `args` in-place while preserving sibling keys (`env`, timeouts, etc.),
-/// other tables, multi-line strings/arrays, and comments.
+/// Merge a `[mcp_servers.<server_name>]` stdio entry into Codex `config.toml`.
 pub fn merge_toml_codex_config(
     existing: Option<&str>,
     server_name: &str,
     command: &str,
     args: &[String],
 ) -> String {
-    let header_key = toml_key(server_name);
-    let target_header = format!("[mcp_servers.{header_key}]");
     let rendered_args = args
         .iter()
         .map(|arg| toml_escape_string(arg))
         .collect::<Vec<_>>()
         .join(", ");
-    let command_line = format!("command = {}\n", toml_escape_string(command));
-    let args_line = format!("args = [{rendered_args}]\n");
-    let section_block = format!("{target_header}\n{command_line}{args_line}");
+    let statements = vec![
+        format!("command = {}\n", toml_escape_string(command)),
+        format!("args = [{rendered_args}]\n"),
+    ];
+    merge_toml_codex_section(existing, server_name, &statements)
+}
+
+/// Merge a `[mcp_servers.<server_name>]` remote HTTP entry into Codex `config.toml`.
+pub fn merge_toml_codex_remote_config(
+    existing: Option<&str>,
+    server_name: &str,
+    url: &str,
+    token_env: &str,
+) -> String {
+    let auth_val = format!("Bearer ${{{token_env}}}");
+    let statements = vec![
+        format!("url = {}\n", toml_escape_string(url)),
+        format!(
+            "http_headers = {{ \"Authorization\" = {} }}\n",
+            toml_escape_string(&auth_val)
+        ),
+    ];
+    merge_toml_codex_section(existing, server_name, &statements)
+}
+
+fn merge_toml_codex_section(
+    existing: Option<&str>,
+    server_name: &str,
+    replacement_lines: &[String],
+) -> String {
+    let header_key = toml_key(server_name);
+    let target_header = format!("[mcp_servers.{header_key}]");
+    let mut section_block = format!("{target_header}\n");
+    for line in replacement_lines {
+        section_block.push_str(line);
+    }
 
     let Some(raw) = existing else {
         return section_block;
@@ -839,8 +970,7 @@ pub fn merge_toml_codex_config(
             .get(hdr_pos + 1)
             .map_or(lines.len(), |(idx, _)| *idx);
 
-        // Scan section body to drop existing `command` and `args` statements while preserving
-        // all sibling keys (e.g. `env`, timeouts, comments) and multi-line statements.
+        // Scan section body to drop existing transport keys while preserving sibling keys & comments.
         let mut preserved_body: Vec<String> = Vec::new();
         let mut insert_pos: Option<usize> = None;
         let mut sec_state = TomlScanState::default();
@@ -852,7 +982,11 @@ pub fn merge_toml_codex_config(
             let is_replaced_key = if sec_state.is_top_level()
                 && let Some(keys) = parse_toml_assignment_key(line_no_eol)
             {
-                keys.len() == 1 && (keys[0] == "command" || keys[0] == "args")
+                keys.len() == 1
+                    && matches!(
+                        keys[0].as_str(),
+                        "command" | "args" | "url" | "http_headers" | "bearer_token_env_var"
+                    )
             } else {
                 false
             };
@@ -900,8 +1034,9 @@ pub fn merge_toml_codex_config(
         for line in &preserved_body[..insert_at] {
             out.push_str(line);
         }
-        out.push_str(&command_line);
-        out.push_str(&args_line);
+        for line in replacement_lines {
+            out.push_str(line);
+        }
         for line in &preserved_body[insert_at..] {
             out.push_str(line);
         }
@@ -1065,13 +1200,22 @@ fn prepare_harness_config_for_path(
     let existing = read_optional_config_file(target_path)?;
     match harness {
         Harness::Codex => {
-            let args = opts.server_args();
-            Ok(merge_toml_codex_config(
-                existing.as_deref(),
-                "obsidian",
-                &opts.command,
-                &args,
-            ))
+            if let Some(url) = opts.url.as_deref() {
+                Ok(merge_toml_codex_remote_config(
+                    existing.as_deref(),
+                    "obsidian",
+                    url,
+                    &opts.token_env,
+                ))
+            } else {
+                let args = opts.server_args();
+                Ok(merge_toml_codex_config(
+                    existing.as_deref(),
+                    "obsidian",
+                    &opts.command,
+                    &args,
+                ))
+            }
         }
         _ => {
             let (root_key, entry_val) = json_spec_for_harness(harness, opts);
@@ -1279,63 +1423,62 @@ fn resolve_project_root_for_opts(opts: &InitOptions) -> VaultResult<Option<PathB
     })
 }
 
-/// Execute `obsidian-mcp init`.
-pub fn run_init(args: InitArgs) -> VaultResult<()> {
-    let opts = InitOptions::from_args(&args);
-    let harnesses: &[Harness] = if args.harness == Harness::All {
+/// Execute `obsidian-mcp init` with explicit [`InitOptions`].
+pub fn run_init_with_options(harness: Harness, opts: &InitOptions) -> VaultResult<()> {
+    opts.validate()?;
+    let harnesses: &[Harness] = if harness == Harness::All {
         &ALL_HARNESSES
     } else {
-        std::slice::from_ref(&args.harness)
+        std::slice::from_ref(&harness)
     };
 
     if opts.apply {
-        let project_root = resolve_project_root_for_opts(&opts)?;
+        let project_root = resolve_project_root_for_opts(opts)?;
         // Phase 1: Validate and prepare all target configs in memory before writing any file.
         let mut prepared = Vec::with_capacity(harnesses.len());
-        for &harness in harnesses {
+        for &item in harnesses {
             let target_path =
-                resolve_harness_path(harness, opts.project, opts.config_dir_override.as_deref())?;
-            let merged = prepare_harness_config_for_path(
-                &target_path,
-                harness,
-                &opts,
-                project_root.as_deref(),
-            )?;
-            prepared.push((harness, target_path, merged));
+                resolve_harness_path(item, opts.project, opts.config_dir_override.as_deref())?;
+            let merged =
+                prepare_harness_config_for_path(&target_path, item, opts, project_root.as_deref())?;
+            prepared.push((item, target_path, merged));
         }
 
         // Phase 2: Atomically write all validated configs to disk.
-        for (harness, target_path, merged) in prepared {
+        for (item, target_path, merged) in prepared {
             write_config_atomic(&target_path, merged.as_bytes())?;
             println!(
                 "Applied {} config to {}",
-                harness.as_str(),
+                item.as_str(),
                 target_path.display()
             );
-            if let Some(hint) = harness_cli_hint(harness, &opts) {
+            if let Some(hint) = harness_cli_hint(item, opts) {
                 println!("  CLI alternative: {hint}");
             }
         }
         return Ok(());
     }
 
-    if args.harness == Harness::All {
-        print!("{}", render_harness_config(Harness::All, &opts));
+    if harness == Harness::All {
+        print!("{}", render_harness_config(Harness::All, opts));
     } else {
-        let target_path = resolve_harness_path(
-            args.harness,
-            opts.project,
-            opts.config_dir_override.as_deref(),
-        )?;
+        let target_path =
+            resolve_harness_path(harness, opts.project, opts.config_dir_override.as_deref())?;
         println!("# Target path: {}", target_path.display());
         println!("# Run with --apply to write/merge this configuration safely.");
-        print!("{}", render_harness_config(args.harness, &opts));
-        if let Some(hint) = harness_cli_hint(args.harness, &opts) {
+        print!("{}", render_harness_config(harness, opts));
+        if let Some(hint) = harness_cli_hint(harness, opts) {
             println!("# CLI alternative: {hint}");
         }
     }
 
     Ok(())
+}
+
+/// Execute `obsidian-mcp init`.
+pub fn run_init(args: InitArgs) -> VaultResult<()> {
+    let opts = InitOptions::from_args(&args);
+    run_init_with_options(args.harness, &opts)
 }
 
 #[cfg(test)]
@@ -1351,6 +1494,9 @@ mod tests {
             command: "/usr/local/bin/obsidian-mcp".to_string(),
             project: false,
             apply: false,
+            url: None,
+            token_env: "OBSIDIAN_MCP_TOKEN".to_string(),
+            allow_insecure_http: false,
             config_dir_override: None,
         }
     }

@@ -1,15 +1,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use obsidian_mcp::cli::init::{InitArgs, run_init};
-use obsidian_mcp::cli::model::{
-    MAX_CONFIG_JSON_BYTES, MAX_TOKENIZER_JSON_BYTES, ModelArgs, ModelPreset, run_model,
-};
+use obsidian_mcp::cli::model::{ModelArgs, resolve_local_embedder, run_model};
 use obsidian_mcp::cli::plugin::{PluginArgs, run_plugin};
 use obsidian_mcp::cli::store::{
     ProjectsArgs, RemindersArgs, SpacesArgs, StoreArgs, TasksArgs, run_projects, run_reminders,
@@ -17,7 +14,6 @@ use obsidian_mcp::cli::store::{
 };
 use obsidian_mcp::config::discover_vaults;
 use obsidian_mcp::index::VaultEngine;
-use obsidian_mcp::index::vector::{Embedder, NoopEmbedder, PotionLocalEmbedder};
 use obsidian_mcp::mcp::ObsidianServer;
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
@@ -69,7 +65,7 @@ struct ServeArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the MCP stdio server (default when no subcommand is specified).
+    /// Run the local MCP server over stdio.
     Serve(ServeArgs),
     /// Generate or apply MCP client configuration for supported harnesses.
     Init(InitArgs),
@@ -159,190 +155,12 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn resolve_local_embedder(model_dir_override: Option<&Path>) -> Arc<dyn Embedder> {
-    if let Some(dir) = model_dir_override {
-        if dir.is_dir() {
-            let model_id = resolve_model_id_for_dir(dir);
-            match PotionLocalEmbedder::load_from_dir(dir, &model_id) {
-                Ok(embedder) => return Arc::new(embedder),
-                Err(err) => {
-                    eprintln!(
-                        "obsidian-mcp: local embedding model not loaded ({err}); using BM25F + Graph mode"
-                    );
-                }
-            }
-        }
-
-        return Arc::new(NoopEmbedder);
-    }
-
-    for preset in [
-        ModelPreset::PotionRetrieval32M,
-        ModelPreset::StaticRetrievalMrl,
-        ModelPreset::PotionBase8M,
-    ] {
-        let Ok(candidate_dir) = preset.default_dir() else {
-            continue;
-        };
-        if candidate_dir.is_dir() {
-            match PotionLocalEmbedder::load_from_dir(&candidate_dir, preset.model_id()) {
-                Ok(embedder) => return Arc::new(embedder),
-                Err(err) => {
-                    eprintln!(
-                        "obsidian-mcp: local embedding model {} not loaded ({err}); trying fallback",
-                        preset.model_id()
-                    );
-                }
-            }
-        }
-    }
-
-    Arc::new(NoopEmbedder)
-}
-
-#[allow(clippy::disallowed_methods)]
-fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes as u64 {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let mut bounded = file.take(max_bytes as u64 + 1);
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    bounded.read_to_end(&mut buf).ok()?;
-    if buf.len() > max_bytes {
-        return None;
-    }
-    Some(buf)
-}
-
-#[allow(clippy::disallowed_methods)]
-fn file_byte_len(path: &Path) -> Option<u64> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    Some(meta.len())
-}
-
-fn identify_model_label(
-    dir: &Path,
-    config_bytes: Option<&[u8]>,
-    is_st_layout: bool,
-) -> &'static str {
-    if let Some(raw) = config_bytes
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw)
-    {
-        for key in ["model_id", "_name_or_path", "name_or_path"] {
-            if let Some(s) = val.get(key).and_then(serde_json::Value::as_str) {
-                let lower = s.to_ascii_lowercase();
-                if lower.contains("potion-retrieval-32m") {
-                    return ModelPreset::PotionRetrieval32M.model_id();
-                }
-                if lower.contains("static-retrieval-mrl") {
-                    return ModelPreset::StaticRetrievalMrl.model_id();
-                }
-                if lower.contains("potion-base-8m") {
-                    return ModelPreset::PotionBase8M.model_id();
-                }
-            }
-        }
-
-        let model_type = val.get("model_type").and_then(serde_json::Value::as_str);
-        let hidden_dim = val
-            .get("hidden_dim")
-            .or_else(|| val.get("apply_pca"))
-            .and_then(serde_json::Value::as_u64);
-        if hidden_dim == Some(1024) {
-            return ModelPreset::StaticRetrievalMrl.model_id();
-        }
-        if model_type == Some("model2vec") && hidden_dim == Some(512) {
-            return ModelPreset::PotionRetrieval32M.model_id();
-        }
-        if model_type == Some("model2vec") && hidden_dim == Some(256) {
-            return ModelPreset::PotionBase8M.model_id();
-        }
-    }
-
-    if dir.ends_with(ModelPreset::PotionRetrieval32M.dir_slug()) {
-        ModelPreset::PotionRetrieval32M.model_id()
-    } else if dir.ends_with(ModelPreset::StaticRetrievalMrl.dir_slug())
-        || dir.ends_with("static-retrieval-mrl-en-v1")
-        || is_st_layout
-    {
-        ModelPreset::StaticRetrievalMrl.model_id()
-    } else if dir.ends_with(ModelPreset::PotionBase8M.dir_slug()) {
-        ModelPreset::PotionBase8M.model_id()
-    } else {
-        "custom-local-model"
-    }
-}
-
-fn resolve_model_id_for_dir(dir: &Path) -> String {
-    let config_path = dir.join("config.json");
-    let st_config_path = dir.join("config_sentence_transformers.json");
-    let (config_bytes, is_st_layout) =
-        match read_bounded_regular_file(&config_path, MAX_CONFIG_JSON_BYTES) {
-            Some(bytes) => (Some(bytes), false),
-            None => match read_bounded_regular_file(&st_config_path, MAX_CONFIG_JSON_BYTES) {
-                Some(bytes) => (Some(bytes), true),
-                None => (None, dir.join("0_StaticEmbedding").is_dir()),
-            },
-        };
-
-    let tokenizer_bytes =
-        read_bounded_regular_file(&dir.join("tokenizer.json"), MAX_TOKENIZER_JSON_BYTES).or_else(
-            || {
-                read_bounded_regular_file(
-                    &dir.join("0_StaticEmbedding").join("tokenizer.json"),
-                    MAX_TOKENIZER_JSON_BYTES,
-                )
-            },
-        );
-    let safetensors_len = file_byte_len(&dir.join("model.safetensors"))
-        .or_else(|| file_byte_len(&dir.join("0_StaticEmbedding").join("model.safetensors")));
-
-    let label = identify_model_label(dir, config_bytes.as_deref(), is_st_layout);
-
-    for preset in [
-        ModelPreset::PotionBase8M,
-        ModelPreset::PotionRetrieval32M,
-        ModelPreset::StaticRetrievalMrl,
-    ] {
-        if preset.default_dir().ok().as_deref() == Some(dir) && label == preset.model_id() {
-            return label.to_string();
-        }
-    }
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"config:");
-    if let Some(cfg) = &config_bytes {
-        hasher.update(&(cfg.len() as u64).to_le_bytes());
-        hasher.update(cfg);
-    } else {
-        hasher.update(&0_u64.to_le_bytes());
-    }
-    hasher.update(b"tokenizer:");
-    if let Some(tok) = &tokenizer_bytes {
-        hasher.update(&(tok.len() as u64).to_le_bytes());
-        hasher.update(tok);
-    } else {
-        hasher.update(&0_u64.to_le_bytes());
-    }
-    hasher.update(b"safetensors_len:");
-    hasher.update(&safetensors_len.unwrap_or(0).to_le_bytes());
-
-    let digest_hex = hasher.finalize().to_hex();
-    let fp = &digest_hex.as_str()[..16];
-    format!("{label}#{fp}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
     use obsidian_mcp::cli::init::Harness;
-    use obsidian_mcp::cli::model::ModelCommand;
+    use obsidian_mcp::cli::model::{ModelCommand, ModelPreset};
     use obsidian_mcp::cli::store::{RemindersCommand, StoreCommand, TasksCommand};
 
     #[test]
@@ -454,54 +272,6 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)]
-    fn resolve_model_id_for_custom_dir_identifies_presets_and_prevents_swap_collisions() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let custom = dir.path().join("my-custom-model");
-        std::fs::create_dir(&custom).unwrap();
-        std::fs::write(
-            custom.join("config.json"),
-            br#"{"model_type":"model2vec","hidden_dim":256}"#,
-        )
-        .unwrap();
-        std::fs::write(custom.join("tokenizer.json"), b"{}").unwrap();
-        std::fs::write(custom.join("model.safetensors"), b"weights-v1").unwrap();
-
-        let id1 = resolve_model_id_for_dir(&custom);
-        assert!(id1.starts_with("minishlab/potion-base-8M#"));
-
-        // Swapping weights length in the same directory must yield a distinct model_id.
-        std::fs::write(
-            custom.join("model.safetensors"),
-            b"weights-v2-different-len",
-        )
-        .unwrap();
-        let id2 = resolve_model_id_for_dir(&custom);
-        assert!(id2.starts_with("minishlab/potion-base-8M#"));
-        assert_ne!(id1, id2);
-
-        // Changing config.json to 1024-dim static retrieval identifies StaticRetrievalMrl cleanly.
-        std::fs::write(
-            custom.join("config.json"),
-            br#"{"hidden_dim":1024,"_name_or_path":"sentence-transformers/static-retrieval-mrl-en-v1"}"#,
-        )
-        .unwrap();
-        let id3 = resolve_model_id_for_dir(&custom);
-        assert!(id3.starts_with("sentence-transformers/static-retrieval-mrl-en-v1#"));
-        assert_ne!(id2, id3);
-
-        // Changing config.json to 512-dim model2vec identifies PotionRetrieval32M cleanly.
-        std::fs::write(
-            custom.join("config.json"),
-            br#"{"model_type":"model2vec","hidden_dim":512}"#,
-        )
-        .unwrap();
-        let id4 = resolve_model_id_for_dir(&custom);
-        assert!(id4.starts_with("minishlab/potion-retrieval-32M#"));
-        assert_ne!(id3, id4);
     }
 
     #[test]

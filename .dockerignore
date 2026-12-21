@@ -1,0 +1,13 @@
+target
+.git
+.github
+.claude
+obsidian-plugin/node_modules
+obsidian-plugin/main.js
+deploy
+docs
+*.obsp
+.env*
+*token*
+.DS_Store
+**/*.log

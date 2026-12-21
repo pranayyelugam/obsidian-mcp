@@ -8,14 +8,14 @@ import {
   type TaskStatus,
 } from "./helpers";
 import type {
-  McpStdioClient,
+  BaseMcpClient,
   ReminderRecurrence,
   ReminderTriggerType,
   ScratchpadKind,
 } from "./protocol";
 
 export interface TaskModalOptions {
-  client: McpStdioClient;
+  client: BaseMcpClient;
   spaces: SpaceDto[];
   projects: ProjectDto[];
   existing?: TaskDto;
@@ -236,12 +236,12 @@ export class CreateOrEditTaskModal extends Modal {
 }
 
 export class CreateSpaceModal extends Modal {
-  private readonly client: McpStdioClient;
+  private readonly client: BaseMcpClient;
   private readonly onSaved: () => Promise<void> | void;
   private nameVal = "";
   private descVal = "";
 
-  constructor(app: App, client: McpStdioClient, onSaved: () => Promise<void> | void) {
+  constructor(app: App, client: BaseMcpClient, onSaved: () => Promise<void> | void) {
     super(app);
     this.client = client;
     this.onSaved = onSaved;
@@ -293,7 +293,7 @@ export class CreateSpaceModal extends Modal {
 }
 
 export class CreateProjectModal extends Modal {
-  private readonly client: McpStdioClient;
+  private readonly client: BaseMcpClient;
   private readonly spaces: SpaceDto[];
   private readonly projects: ProjectDto[];
   private readonly onSaved: () => Promise<void> | void;
@@ -305,7 +305,7 @@ export class CreateProjectModal extends Modal {
 
   constructor(
     app: App,
-    client: McpStdioClient,
+    client: BaseMcpClient,
     spaces: SpaceDto[],
     projects: ProjectDto[],
     defaultSpaceId: string | undefined,
@@ -431,7 +431,7 @@ export class CreateProjectModal extends Modal {
 }
 
 export class CreateScratchpadModal extends Modal {
-  private readonly client: McpStdioClient;
+  private readonly client: BaseMcpClient;
   private readonly spaces: SpaceDto[];
   private readonly projects: ProjectDto[];
   private readonly onSaved: () => Promise<void> | void;
@@ -445,7 +445,7 @@ export class CreateScratchpadModal extends Modal {
 
   constructor(
     app: App,
-    client: McpStdioClient,
+    client: BaseMcpClient,
     spaces: SpaceDto[],
     projects: ProjectDto[],
     defaultProjectId: string | undefined,
@@ -580,7 +580,7 @@ export class CreateScratchpadModal extends Modal {
 }
 
 export class CreateReminderModal extends Modal {
-  private readonly client: McpStdioClient;
+  private readonly client: BaseMcpClient;
   private readonly projects: ProjectDto[];
   private readonly spaces: SpaceDto[];
   private readonly onSaved: () => Promise<void> | void;
@@ -595,7 +595,7 @@ export class CreateReminderModal extends Modal {
 
   constructor(
     app: App,
-    client: McpStdioClient,
+    client: BaseMcpClient,
     spaces: SpaceDto[],
     projects: ProjectDto[],
     defaultNotePath: string | undefined,

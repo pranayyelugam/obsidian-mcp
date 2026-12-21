@@ -22,6 +22,25 @@ declare module "obsidian" {
     isLinux: boolean;
   };
 
+  export interface RequestUrlParam {
+    url: string;
+    method?: string;
+    contentType?: string;
+    body?: string | ArrayBuffer;
+    headers?: Record<string, string>;
+    throw?: boolean;
+  }
+
+  export interface RequestUrlResponse {
+    status: number;
+    headers: Record<string, string>;
+    arrayBuffer: ArrayBuffer;
+    json: unknown;
+    text: string;
+  }
+
+  export function requestUrl(request: RequestUrlParam): Promise<RequestUrlResponse>;
+
   export function setIcon(parent: HTMLElement, iconId: string, size?: number): void;
 
   export class TAbstractFile {

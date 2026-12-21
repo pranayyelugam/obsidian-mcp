@@ -153,6 +153,9 @@ fn e2e_cli_init_generates_and_applies_configs_for_all_11_harnesses() {
         command: "obsidian-mcp".into(),
         project: false,
         apply: true,
+        url: None,
+        token_env: "OBSIDIAN_MCP_TOKEN".into(),
+        allow_insecure_http: false,
         config_dir_override: None,
     };
     apply_harness_config_to_path(&codex_toml_path, Harness::Codex, &opts).unwrap();

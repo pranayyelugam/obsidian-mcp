@@ -53,7 +53,7 @@ Most Obsidian MCP servers wrap raw filesystem read/write and naive grep, forcing
 
 ## Architecture
 
-`obsidian-mcp` runs completely locally over MCP `stdio` with zero external daemons, zero runtime network calls, and `#![forbid(unsafe_code)]`.
+`obsidian-mcp` runs **100% locally over MCP `stdio` with zero listening sockets** (`tokio/net` is not compiled into the core binary), zero external daemons, zero runtime network calls, and `#![forbid(unsafe_code)]`—ideal for clean single-PC and corporate workstation installs. For optional remote/multi-device Streamable HTTP hosting, see the [`crates/obsidian-hub`](crates/obsidian-hub/README.md) (`obsidian-mcp-hub`) add-on crate.
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,8 @@ flowchart LR
 | `crates/obsidian-core/src/index/` | Incremental indexing & hybrid RAG | 4-level domain-separated BLAKE3 Merkle tree, 512-bit trigram Bloom filters, BM25F inverted index, CSR Personalized PageRank + link repair suggestions, `pulp` SIMD `i8` `VectorSlab`, split `0600` out-of-vault `postcard` cache (`chunks` / `vectors` / `graph`) |
 | `crates/obsidian-core/src/store/` | Binary workspace, tasks & reminders | `OBSPv1` footer-indexed binary engine, Spaces/Projects/bi-temporal Scratchpads, event-sourced `TaskRecord` timer intervals, min-indexed `ReminderRecord`, CRDT LWW merge, compaction, & Markdown board generator |
 | `src/mcp/` | MCP 2025-11-25 server surface | Split read (`9`) / write (`12`) `ToolRouter`s, resources, `resources/subscribe`, `ui://obsidian-mcp/*` MCP Apps HTML views, `completion/complete`, `logging/setLevel`, Tokio push reminder & staleness watchers, prompts |
-| `src/cli/` | Local tooling & setup automation | `init` (11 harnesses), `model` (`potion-base-8m` / `potion-retrieval-32m` downloader), `tasks`, `reminders`, and `store` subcommands |
+| `src/cli/` | Local tooling & setup automation | `init` (11 harnesses), `model` (`potion-base-8m` / `potion-retrieval-32m` downloader), `tasks`, `reminders`, `store`, and `plugin` subcommands |
+| `crates/obsidian-hub/` | Optional remote hub add-on (`obsidian-mcp-hub`) | Streamable HTTP (`2025-11-25`) server, bearer auth, `daemon` (`token`/`launchd`/`systemd`), remote `init --url`, and remote `plugin install` |
 | `crates/obsidian-core/src/config/` | Vault discovery & Obsidian settings | Parses global `obsidian.json`, `.obsidian/app.json`, `.obsidian/daily-notes.json`, and `.mcpignore` |
 
 ### The `.obsp` Binary Workspace Store & CQRS Projections
@@ -227,36 +228,38 @@ Omitted cleanly in `--read-only` mode; mutating writes return unified diffs and 
 
 ## CLI Reference
 
-Running `obsidian-mcp` with no subcommand (or `obsidian-mcp serve`) launches the MCP stdio server.
+Running `obsidian-mcp` with no subcommand (or `obsidian-mcp serve`) launches the pure local-first MCP `stdio` server (with zero listening sockets and `tokio/net` excluded at compile time).
 
 | Command | Purpose | Key Flags / Subcommands |
 | :--- | :--- | :--- |
-| `obsidian-mcp [serve]` | Start MCP stdio server | `--vault <PATH>` (repeatable), `--all-vaults`, `--read-only`, `--allow-permanent-delete`, `--no-cache`, `--no-projections`, `--model-dir <DIR>`, env `OBSIDIAN_VAULT_PATH` |
-| `obsidian-mcp init <HARNESS>` | Print or write client config | `<claude-desktop \| claude-code \| cursor \| windsurf \| vscode \| antigravity \| gemini-cli \| zed \| cline \| roo-code \| codex \| all>`, `--vault`, `--read-only`, `--project`, `--apply` |
+| `obsidian-mcp [serve]` | Start local `stdio` MCP server | `--vault <PATH>` (repeatable), `--all-vaults`, `--read-only`, `--allow-permanent-delete`, `--no-cache`, `--no-projections`, `--model-dir <DIR>` |
+| `obsidian-mcp init <HARNESS>` | Print or write local `stdio` client config | `<claude-desktop \| claude-code \| cursor \| windsurf \| vscode \| antigravity \| gemini-cli \| zed \| cline \| roo-code \| codex \| all>`, `--vault`, `--read-only`, `--project`, `--apply` |
 | `obsidian-mcp model` | Manage local embeddings | `status`, `download [--model potion-base-8m \| potion-retrieval-32m] [--model-dir <DIR>]` |
 | `obsidian-mcp spaces` | Manage workspace `.obsp` spaces | `list`, `create <NAME> [--slug] [--description]` (`--vault`, `--json`, `--no-projections`) |
 | `obsidian-mcp projects` | Manage workspace `.obsp` projects | `list [--space] [--parent]`, `create <NAME> --space <SPACE> [--parent <P>] [--include-subproject-tasks] [--slug] [--description]` (`--vault`, `--json`, `--no-projections`) |
 | `obsidian-mcp tasks` | Manage native `.obsp` tasks | `list`, `create <TITLE>`, `start <ID>`, `pause <ID>`, `done <ID>` (`--vault`, `--space`, `--project`, `--json`, `--no-projections`) |
 | `obsidian-mcp reminders` | Manage `.obsp` reminders | `list`, `due`, `add <MSG> [--at \| --on-note \| --on-project \| --task]`, `dismiss <ID>` (`--vault`, `--json`) |
 | `obsidian-mcp store` | Maintain `.obsp` binary store | `status`, `compact`, `merge --from <OTHER.obsp>`, `sync` (`--vault`, `--json`) |
-| `obsidian-mcp plugin` | Install/check Obsidian plugin | `install [--vault <PATH>] [--plugin-dir <DIR>] [--binary <PATH>] [--enable] [--force] [--json]`, `status [--vault <PATH>] [--json]` |
+| `obsidian-mcp plugin` | Install/check local Obsidian plugin | `install [--vault <PATH>] [--plugin-dir <DIR>] [--binary <PATH>] [--enable] [--force] [--json]`, `status [--vault <PATH>] [--json]` |
+
+> Need remote Streamable HTTP hosting or daemon management? Use the optional [`obsidian-mcp-hub`](crates/obsidian-hub/README.md) binary (`cargo build --offline --release -p obsidian-hub`), which provides `serve --http`, `daemon` (`token`, `launchd`, `systemd`), `init <HARNESS> --url ...`, and `plugin install --remote-url ...`.
 
 ---
 
-## Native Obsidian Companion Plugin
+## Native Obsidian Companion Plugin & Optional Remote Hub
 
-A desktop Obsidian plugin lives in [`obsidian-plugin/`](obsidian-plugin/README.md) so you can use drag-and-drop Kanban boards, live task timers, bi-temporal scratchpads, hybrid search, reminders, and interactive graph exploration **inside Obsidian** without leaving the app:
+An Obsidian companion plugin lives in [`obsidian-plugin/`](obsidian-plugin/README.md). On desktop it defaults to **100% local `stdio`** against `obsidian-mcp` (zero open ports) for drag-and-drop Kanban boards, live task timers, bi-temporal scratchpads, hybrid search, reminders, and interactive graph exploration inside Obsidian:
 
 ```bash
-# 1. Build the companion plugin CommonJS bundle (requires Bun, zero npm install)
-(cd obsidian-plugin && bun run build && bun test)
+# 1. Build the companion plugin bundle (requires Bun, zero npm install)
+(cd obsidian-plugin && bun run build)
 
-# 2. Build the Rust binary and install + enable the plugin in your vault
+# 2. Build the pure local-first Rust binary and install + enable the plugin in your vault
 cargo build --offline --release
 ./target/release/obsidian-mcp plugin install --vault /path/to/Vault --enable
 ```
 
-The plugin spawns `obsidian-mcp --vault <Vault>` over stdio MCP (no network port opened), subscribes to push reminder and store-update notifications, and registers `obsidian://obsidian-mcp?view=board|dashboard|graph` deep links.
+If you optionally want **one canonical remote hub** (Mac mini + Tailscale Serve + hourly VPC backup) shared by mobile devices and remote AI harnesses over Streamable HTTP (`2025-11-25`), build the [`crates/obsidian-hub`](crates/obsidian-hub/README.md) add-on crate (`obsidian-mcp-hub`) and follow the step-by-step runbook in [`docs/HOSTING.md`](docs/HOSTING.md).
 
 ---
 

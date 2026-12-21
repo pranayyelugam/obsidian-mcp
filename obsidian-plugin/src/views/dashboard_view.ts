@@ -4,6 +4,7 @@ import {
   effectiveActiveSecs,
   formatDurationSecs,
   formatDueLabel,
+  formatNoteRefLabel,
   slugifyFilename,
   type ProjectDto,
   type SpaceDto,
@@ -302,7 +303,11 @@ export class WorkspaceDashboardView extends ItemView {
           });
         }
         if (task.note_ref) {
-          const link = meta.createEl("button", { cls: "omcp-chip omcp-chip-link", text: task.note_ref });
+          const link = meta.createEl("button", {
+            cls: "omcp-chip omcp-chip-link",
+            text: `📄 ${formatNoteRefLabel(task.note_ref)}`,
+            attr: { title: `Open ${task.note_ref}` },
+          });
           link.addEventListener("click", () => {
             void this.app.workspace.openLinkText(task.note_ref!, "", false);
           });
@@ -668,7 +673,8 @@ export class WorkspaceDashboardView extends ItemView {
       for (const nr of pad.note_refs) {
         const refBtn = refsRow.createEl("button", {
           cls: "omcp-chip omcp-chip-link",
-          text: `📄 ${nr}`,
+          text: `📄 ${formatNoteRefLabel(nr)}`,
+          attr: { title: `Open ${nr}` },
         });
         refBtn.addEventListener("click", () => {
           void this.app.workspace.openLinkText(nr, "", false);
@@ -772,7 +778,8 @@ export class WorkspaceDashboardView extends ItemView {
     if (rem.note_ref) {
       const link = meta.createEl("button", {
         cls: "omcp-chip omcp-chip-link",
-        text: rem.note_ref,
+        text: `📄 ${formatNoteRefLabel(rem.note_ref)}`,
+        attr: { title: `Open ${rem.note_ref}` },
       });
       link.addEventListener("click", () => {
         void this.app.workspace.openLinkText(rem.note_ref!, "", false);

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/obsidian-core"]
+members = [".", "crates/obsidian-core", "crates/obsidian-hub"]
 resolver = "3"
 
 [package]
@@ -22,7 +22,7 @@ rmcp = { version = "3.13.0", default-features = false, features = ["server", "ma
 schemars = "1.2.3"
 
 # Async runtime
-tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "io-std", "sync", "signal", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "io-std", "io-util", "sync", "signal", "time"] }
 
 # Hashing & JSON
 blake3 = "1.8.9"

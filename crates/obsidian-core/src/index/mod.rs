@@ -580,6 +580,14 @@ impl VaultEngine {
         self.refresh_internal(true)
     }
 
+    /// Incrementally refreshes the vault index and returns `true` when the combined
+    /// vault or store Merkle root changed.
+    pub fn refresh_if_changed(&self) -> VaultResult<bool> {
+        let before = self.vault_hash();
+        self.refresh()?;
+        Ok(self.vault_hash() != before)
+    }
+
     /// Incrementally updates the in-memory and persisted index for a single changed or newly
     /// created vault file without walking the entire vault.
     pub fn upsert_doc(&self, rel_path: &str) -> VaultResult<()> {

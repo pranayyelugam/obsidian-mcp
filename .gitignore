@@ -7,3 +7,4 @@
 .vscode/
 .idea/
 obsidian-plugin/node_modules/
+.claude/

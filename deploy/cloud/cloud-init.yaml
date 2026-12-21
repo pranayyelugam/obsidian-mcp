@@ -1,0 +1,114 @@
+#cloud-config
+# Hardened zero-public-port VPC backup node running ransomware-resistant
+# `restic rest-server --append-only` exposed exclusively over Tailscale Serve.
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - ufw
+  - unattended-upgrades
+  - ca-certificates
+  - curl
+
+users:
+  - default
+  - name: restic-backup
+    system: true
+    shell: /usr/sbin/nologin
+    no_create_home: true
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/99-restic-backup.conf
+    permissions: "0644"
+    owner: root:root
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      X11Forwarding no
+      AllowAgentForwarding no
+      MaxAuthTries 3
+
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    permissions: "0644"
+    owner: root:root
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+      APT::Periodic::AutocleanInterval "7";
+
+  - path: /etc/systemd/system/restic-rest-server.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Restic REST Server (Append-Only Backup Target)
+      After=network-online.target tailscaled.service
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=restic-backup
+      Group=restic-backup
+      # Append-only blocks remote delete/prune even if a client host is compromised
+      ExecStart=/usr/local/bin/rest-server --path /var/lib/restic-repo --listen 127.0.0.1:8000 --append-only --no-auth
+      Restart=on-failure
+      RestartSec=3s
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      PrivateTmp=true
+      ProtectHome=true
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectControlGroups=true
+      LockPersonality=true
+      RestrictSUIDSGID=true
+      RestrictRealtime=true
+      CapabilityBoundingSet=
+      MemoryDenyWriteExecute=true
+      UMask=0077
+      ReadWritePaths=/var/lib/restic-repo
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  # 1. Create locked-down 0700 repository directory
+  - install -d -m 0700 -o restic-backup -g restic-backup /var/lib/restic-repo
+
+  # 2. Install Tailscale (if not preinstalled)
+  - |
+    if ! command -v tailscale >/dev/null 2>&1; then
+      curl -fsSL https://tailscale.com/install.sh | sh
+    fi
+
+  # 3. Install rest-server (pin version & verify architecture)
+  - |
+    REST_SERVER_VER="0.13.0"
+    ARCH="$(dpkg --print-architecture)"
+    case "${ARCH}" in
+      amd64) RS_ARCH="linux_amd64" ;;
+      arm64) RS_ARCH="linux_arm64" ;;
+      *) echo "Unsupported arch: ${ARCH}" >&2; exit 1 ;;
+    esac
+    TMPDIR="$(mktemp -d)"
+    curl -fsSL "https://github.com/restic/rest-server/releases/download/v${REST_SERVER_VER}/rest-server_${REST_SERVER_VER}_${RS_ARCH}.tar.gz" -o "${TMPDIR}/rs.tgz"
+    tar -xzf "${TMPDIR}/rs.tgz" -C "${TMPDIR}"
+    install -m 0755 "${TMPDIR}/rest-server_${REST_SERVER_VER}_${RS_ARCH}/rest-server" /usr/local/bin/rest-server
+    rm -rf "${TMPDIR}"
+
+  # 4. Firewall: zero public ports, Tailscale interface only
+  - ufw --force reset
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow in on tailscale0
+  - ufw --force enable
+
+  # 5. Reload hardened sshd
+  - sshd -t && (systemctl reload ssh || systemctl reload sshd || true)
+
+  # 6. Enable restic-rest-server on loopback; expose after `tailscale up`:
+  #    tailscale serve --bg http://127.0.0.1:8000
+  - systemctl daemon-reload
+  - systemctl enable --now restic-rest-server.service

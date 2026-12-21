@@ -1,5 +1,3 @@
-var __create = Object.create;
-var __getProtoOf = Object.getPrototypeOf;
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -7,28 +5,6 @@ var __hasOwnProp = Object.prototype.hasOwnProperty;
 function __accessProp(key) {
   return this[key];
 }
-var __toESMCache_node;
-var __toESMCache_esm;
-var __toESM = (mod, isNodeMode, target) => {
-  var canCache = mod != null && typeof mod === "object";
-  if (canCache) {
-    var cache = isNodeMode ? __toESMCache_node ??= new WeakMap : __toESMCache_esm ??= new WeakMap;
-    var cached = cache.get(mod);
-    if (cached)
-      return cached;
-  }
-  target = mod != null ? __create(__getProtoOf(mod)) : {};
-  const to = isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target;
-  for (let key of __getOwnPropNames(mod))
-    if (!__hasOwnProp.call(to, key))
-      __defProp(to, key, {
-        get: __accessProp.bind(mod, key),
-        enumerable: true
-      });
-  if (canCache)
-    cache.set(mod, to);
-  return to;
-};
 var __toCommonJS = (from) => {
   var entry = (__moduleCache ??= new WeakMap).get(from), desc;
   if (entry)
@@ -69,7 +45,6 @@ module.exports = __toCommonJS(exports_main);
 var import_obsidian6 = require("obsidian");
 
 // src/helpers.ts
-var path = __toESM(require("node:path"));
 function formatDurationSecs(totalSecs) {
   const safe = Math.max(0, Math.floor(Number.isFinite(totalSecs) ? totalSecs : 0));
   const hours = Math.floor(safe / 3600);
@@ -225,8 +200,12 @@ function computeGraphLayout(nodes, edges) {
   }
   return { nodes: layoutNodes, edges: [...edges], viewBox };
 }
-function resolveBinaryCandidates(configuredPath, homeDir, platform = process.platform) {
+function joinPortablePath(sep, ...parts) {
+  return parts.filter((p) => p.length > 0).map((p, idx) => idx === 0 ? p.replace(/[\\/]+$/, "") : p.replace(/^[\\/]+|[\\/]+$/g, "")).join(sep);
+}
+function resolveBinaryCandidates(configuredPath, homeDir, platform = "darwin") {
   const exeName = platform === "win32" ? "obsidian-mcp.exe" : "obsidian-mcp";
+  const sep = platform === "win32" ? "\\" : "/";
   const raw = [];
   const trimmed = configuredPath.trim();
   if (trimmed.length > 0) {
@@ -234,8 +213,8 @@ function resolveBinaryCandidates(configuredPath, homeDir, platform = process.pla
   }
   raw.push(exeName);
   if (homeDir.trim().length > 0) {
-    raw.push(path.join(homeDir, ".cargo", "bin", exeName));
-    raw.push(path.join(homeDir, ".local", "bin", exeName));
+    raw.push(joinPortablePath(sep, homeDir, ".cargo", "bin", exeName));
+    raw.push(joinPortablePath(sep, homeDir, ".local", "bin", exeName));
   }
   if (platform === "darwin") {
     raw.push("/opt/homebrew/bin/obsidian-mcp");
@@ -257,6 +236,42 @@ function resolveBinaryCandidates(configuredPath, homeDir, platform = process.pla
 function slugifyFilename(input) {
   const cleaned = input.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   return cleaned || "scratchpad-note";
+}
+function formatNoteRefLabel(notePath) {
+  const normalized = notePath.replace(/\\/g, "/");
+  const lastSlash = normalized.lastIndexOf("/");
+  const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+  const stripped = base.replace(/\.md$/i, "").trim();
+  return stripped || notePath;
+}
+function splitInlineCodeSegments(text) {
+  const segments = [];
+  let i = 0;
+  let plainStart = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      const close = text.indexOf("`", i + 1);
+      if (close === -1) {
+        break;
+      }
+      if (close > i + 1) {
+        if (i > plainStart) {
+          segments.push({ text: text.slice(plainStart, i), code: false });
+        }
+        segments.push({ text: text.slice(i + 1, close), code: true });
+        i = close + 1;
+        plainStart = i;
+        continue;
+      }
+      i = close + 1;
+      continue;
+    }
+    i += 1;
+  }
+  if (plainStart < text.length) {
+    segments.push({ text: text.slice(plainStart), code: false });
+  }
+  return segments;
 }
 
 // src/modals.ts
@@ -790,12 +805,6 @@ class CreateReminderModal extends import_obsidian.Modal {
 }
 
 // src/protocol.ts
-var import_node_child_process = require("node:child_process");
-var fs = __toESM(require("node:fs"));
-var os = __toESM(require("node:os"));
-var path2 = __toESM(require("node:path"));
-var MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
-var MAX_STDERR_CHARS = 8000;
 var SUBSCRIBED_URIS = [
   "obsidian://reminders/due",
   "ui://obsidian-mcp/board",
@@ -810,47 +819,38 @@ function stripUndefined(obj) {
   }
   return clean;
 }
-function isExecutableCandidate(candidate) {
-  if (!path2.isAbsolute(candidate)) {
-    return true;
+function extractToolResult(name, res) {
+  if (res && res.isError === true) {
+    const content = Array.isArray(res.content) ? res.content : [];
+    const firstText = content.find((c) => Boolean(c) && typeof c === "object" && typeof c.text === "string");
+    throw new Error(firstText?.text || `Tool '${name}' failed`);
   }
-  try {
-    const stat = fs.statSync(candidate);
-    return stat.isFile();
-  } catch {
-    return false;
+  if (res && res.structuredContent !== undefined) {
+    return res.structuredContent;
   }
+  if (res && Array.isArray(res.content)) {
+    const firstText = res.content.find((c) => Boolean(c) && typeof c === "object" && typeof c.text === "string");
+    if (firstText) {
+      try {
+        return JSON.parse(firstText.text);
+      } catch {
+        return firstText.text;
+      }
+    }
+  }
+  return res;
 }
 
-class McpStdioClient {
-  options;
-  proc = null;
-  startPromise = null;
-  nextId = 1;
-  stdoutBuf = "";
-  stderrTail = "";
+class BaseMcpClient {
   state = "disconnected";
   lastError = null;
-  pending = new Map;
   notificationHandlers = new Set;
   stateHandlers = new Set;
-  constructor(options) {
-    this.options = {
-      binaryPath: options.binaryPath,
-      vaultPath: options.vaultPath,
-      autoSyncProjections: options.autoSyncProjections ?? true,
-      modelDir: options.modelDir ?? "",
-      requestTimeoutMs: options.requestTimeoutMs ?? 30000
-    };
-  }
   getState() {
     return this.state;
   }
   getLastError() {
     return this.lastError;
-  }
-  getStderrTail() {
-    return this.stderrTail;
   }
   onNotification(handler) {
     this.notificationHandlers.add(handler);
@@ -869,254 +869,12 @@ class McpStdioClient {
       } catch {}
     }
   }
-  async start() {
-    if (this.state === "connected" && this.proc && !this.proc.killed) {
-      return;
-    }
-    if (this.startPromise) {
-      return this.startPromise;
-    }
-    this.startPromise = this.startInternal().finally(() => {
-      this.startPromise = null;
-    });
-    return this.startPromise;
-  }
-  async startInternal() {
-    await this.stop();
-    this.setState("connecting", null);
-    const candidates = resolveBinaryCandidates(this.options.binaryPath, os.homedir(), process.platform);
-    const executable = candidates.find(isExecutableCandidate) ?? (this.options.binaryPath.trim() || "obsidian-mcp");
-    const args = ["--vault", this.options.vaultPath];
-    if (!this.options.autoSyncProjections) {
-      args.push("--no-projections");
-    }
-    const modelDir = this.options.modelDir.trim();
-    if (modelDir.length > 0) {
-      args.push("--model-dir", modelDir);
-    }
-    const child = import_node_child_process.spawn(executable, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: false
-    });
-    this.proc = child;
-    this.stdoutBuf = "";
-    this.stderrTail = "";
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      this.handleStdoutChunk(chunk);
-    });
-    child.stderr.on("data", (chunk) => {
-      this.stderrTail = (this.stderrTail + chunk).slice(-MAX_STDERR_CHARS);
-    });
-    const spawnFailed = new Promise((_, reject) => {
-      child.once("error", (err) => {
-        const msg = `Failed to launch '${executable}': ${err.message}`;
-        this.rejectAllPending(new Error(msg));
-        if (this.proc === child) {
-          this.proc = null;
-          this.setState("error", msg);
-        }
-        reject(new Error(msg));
-      });
-      child.once("exit", (code, signal) => {
-        const msg = `obsidian-mcp exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
-        this.rejectAllPending(new Error(msg));
-        if (this.proc === child) {
-          this.proc = null;
-          if (this.state !== "disconnected") {
-            this.setState("disconnected", code === 0 ? null : msg);
-          }
-        }
-        reject(new Error(msg));
-      });
-    });
-    const initFlow = (async () => {
-      await this.request("initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: {
-          name: "obsidian-mcp-plugin",
-          version: "0.2.0"
-        }
-      });
-      this.sendNotification("notifications/initialized", {});
-      this.setState("connected", null);
-      for (const uri of SUBSCRIBED_URIS) {
-        try {
-          await this.request("resources/subscribe", { uri });
-        } catch {}
-      }
-    })();
-    try {
-      await Promise.race([initFlow, spawnFailed]);
-    } catch (err) {
-      await this.stop();
-      const message = err instanceof Error ? err.message : String(err);
-      this.setState("error", message);
-      throw err;
-    }
-  }
-  handleStdoutChunk(chunk) {
-    this.stdoutBuf += chunk;
-    if (this.stdoutBuf.length > MAX_STDOUT_BUFFER_BYTES) {
-      this.stdoutBuf = "";
-      this.rejectAllPending(new Error("MCP stdout buffer exceeded 16 MiB limit"));
-      this.stop();
-      this.setState("error", "MCP response exceeded 16 MiB buffer limit");
-      return;
-    }
-    let nlIndex = this.stdoutBuf.indexOf(`
-`);
-    while (nlIndex !== -1) {
-      const line = this.stdoutBuf.slice(0, nlIndex).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(nlIndex + 1);
-      if (line.length > 0) {
-        this.handleJsonLine(line);
-      }
-      nlIndex = this.stdoutBuf.indexOf(`
-`);
-    }
-  }
-  handleJsonLine(line) {
-    let msg;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      return;
-    }
-    if (typeof msg.id === "number") {
-      const pending = this.pending.get(msg.id);
-      if (!pending) {
-        return;
-      }
-      this.pending.delete(msg.id);
-      clearTimeout(pending.timer);
-      if (msg.error && typeof msg.error === "object") {
-        const errObj = msg.error;
-        const message = typeof errObj.message === "string" ? errObj.message : `MCP error calling ${pending.method}`;
-        pending.reject(new Error(message));
-      } else {
-        pending.resolve(msg.result);
-      }
-      return;
-    }
-    if (typeof msg.method === "string") {
-      const params = msg.params && typeof msg.params === "object" ? msg.params : {};
-      const ev = { method: msg.method, params };
-      for (const h of this.notificationHandlers) {
-        try {
-          h(ev);
-        } catch {}
-      }
-    }
-  }
-  rejectAllPending(err) {
-    for (const [id, entry] of this.pending.entries()) {
-      this.pending.delete(id);
-      clearTimeout(entry.timer);
-      entry.reject(err);
-    }
-  }
-  sendNotification(method, params) {
-    if (!this.proc || !this.proc.stdin.writable) {
-      return;
-    }
-    const payload = JSON.stringify({ jsonrpc: "2.0", method, params });
-    this.proc.stdin.write(`${payload}
-`);
-  }
-  async request(method, params) {
-    if (!this.proc || !this.proc.stdin.writable) {
-      throw new Error("obsidian-mcp process is not running");
-    }
-    const id = this.nextId++;
-    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`MCP request '${method}' timed out after ${this.options.requestTimeoutMs}ms`));
-      }, this.options.requestTimeoutMs);
-      this.pending.set(id, {
-        resolve,
-        reject,
-        timer,
-        method
-      });
-      this.proc?.stdin.write(`${payload}
-`, (writeErr) => {
-        if (writeErr) {
-          const entry = this.pending.get(id);
-          if (entry) {
-            this.pending.delete(id);
-            clearTimeout(entry.timer);
-            entry.reject(new Error(`Failed to write MCP request '${method}': ${writeErr.message}`));
-          }
-        }
-      });
-    });
-  }
-  async callTool(name, args = {}) {
-    if (this.state !== "connected") {
-      await this.start();
-    }
-    const res = await this.request("tools/call", {
-      name,
-      arguments: stripUndefined(args)
-    });
-    if (res && res.isError === true) {
-      const content = Array.isArray(res.content) ? res.content : [];
-      const firstText = content.find((c) => Boolean(c) && typeof c === "object" && typeof c.text === "string");
-      throw new Error(firstText?.text || `Tool '${name}' failed`);
-    }
-    if (res && res.structuredContent !== undefined) {
-      return res.structuredContent;
-    }
-    if (res && Array.isArray(res.content)) {
-      const firstText = res.content.find((c) => Boolean(c) && typeof c === "object" && typeof c.text === "string");
-      if (firstText) {
-        try {
-          return JSON.parse(firstText.text);
-        } catch {
-          return firstText.text;
-        }
-      }
-    }
-    return res;
-  }
-  async stop() {
-    const child = this.proc;
-    this.proc = null;
-    this.setState("disconnected", null);
-    this.rejectAllPending(new Error("obsidian-mcp client stopped"));
-    if (!child) {
-      return;
-    }
-    await new Promise((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(killTimer);
-          resolve();
-        }
-      };
-      const killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {}
-        done();
-      }, 1500);
-      child.once("exit", done);
+  emitNotification(ev) {
+    for (const h of this.notificationHandlers) {
       try {
-        child.stdin.end();
+        h(ev);
       } catch {}
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        done();
-      }
-    });
+    }
   }
   vaultStats() {
     return this.callTool("vault_overview", { mode: "stats" });
@@ -1334,10 +1092,618 @@ class McpStdioClient {
     });
   }
 }
+var MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
+var MAX_STDERR_CHARS = 8000;
+function lazyNodeRequire(mod) {
+  const g = globalThis;
+  const reqFn = require;
+  if (typeof reqFn !== "function") {
+    throw new Error(`Local stdio mode requires Desktop Obsidian/Node ('${mod}' unavailable). Switch Connection Mode to 'remote'.`);
+  }
+  return reqFn(mod);
+}
+function isExecutableCandidate(candidate, fsMod) {
+  if (!candidate.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(candidate)) {
+    return true;
+  }
+  try {
+    return fsMod.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+class McpStdioClient extends BaseMcpClient {
+  options;
+  proc = null;
+  startPromise = null;
+  nextId = 1;
+  stdoutBuf = "";
+  stderrTail = "";
+  pending = new Map;
+  constructor(options) {
+    super();
+    this.options = {
+      binaryPath: options.binaryPath,
+      vaultPath: options.vaultPath,
+      autoSyncProjections: options.autoSyncProjections ?? true,
+      modelDir: options.modelDir ?? "",
+      requestTimeoutMs: options.requestTimeoutMs ?? 30000
+    };
+  }
+  getStderrTail() {
+    return this.stderrTail;
+  }
+  async start() {
+    if (this.state === "connected" && this.proc && !this.proc.killed) {
+      return;
+    }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+    this.startPromise = this.startInternal().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+  async startInternal() {
+    await this.stop();
+    this.setState("connecting", null);
+    const cp = lazyNodeRequire("child_process");
+    const fsMod = lazyNodeRequire("fs");
+    const osMod = lazyNodeRequire("os");
+    const candidates = resolveBinaryCandidates(this.options.binaryPath, osMod.homedir(), osMod.platform());
+    const executable = candidates.find((c) => isExecutableCandidate(c, fsMod)) ?? (this.options.binaryPath.trim() || "obsidian-mcp");
+    const args = ["--vault", this.options.vaultPath];
+    if (!this.options.autoSyncProjections) {
+      args.push("--no-projections");
+    }
+    const modelDir = this.options.modelDir.trim();
+    if (modelDir.length > 0) {
+      args.push("--model-dir", modelDir);
+    }
+    const child = cp.spawn(executable, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      shell: false
+    });
+    this.proc = child;
+    this.stdoutBuf = "";
+    this.stderrTail = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      this.handleStdoutChunk(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-MAX_STDERR_CHARS);
+    });
+    const spawnFailed = new Promise((_, reject) => {
+      child.once("error", (err) => {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const msg = `Failed to launch '${executable}': ${errMsg}`;
+        this.rejectAllPending(new Error(msg));
+        if (this.proc === child) {
+          this.proc = null;
+          this.setState("error", msg);
+        }
+        reject(new Error(msg));
+      });
+      child.once("exit", (code, signal) => {
+        const msg = `obsidian-mcp exited (code=${String(code ?? "null")}, signal=${String(signal ?? "null")})`;
+        this.rejectAllPending(new Error(msg));
+        if (this.proc === child) {
+          this.proc = null;
+          if (this.state !== "disconnected") {
+            this.setState("disconnected", code === 0 ? null : msg);
+          }
+        }
+        reject(new Error(msg));
+      });
+    });
+    const initFlow = (async () => {
+      await this.request("initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: {
+          name: "obsidian-mcp-plugin",
+          version: "0.2.0"
+        }
+      });
+      this.sendNotification("notifications/initialized", {});
+      this.setState("connected", null);
+      for (const uri of SUBSCRIBED_URIS) {
+        try {
+          await this.request("resources/subscribe", { uri });
+        } catch {}
+      }
+    })();
+    try {
+      await Promise.race([initFlow, spawnFailed]);
+    } catch (err) {
+      await this.stop();
+      const message = err instanceof Error ? err.message : String(err);
+      this.setState("error", message);
+      throw err;
+    }
+  }
+  handleStdoutChunk(chunk) {
+    this.stdoutBuf += chunk;
+    if (this.stdoutBuf.length > MAX_STDOUT_BUFFER_BYTES) {
+      this.stdoutBuf = "";
+      this.rejectAllPending(new Error("MCP stdout buffer exceeded 16 MiB limit"));
+      this.stop();
+      this.setState("error", "MCP response exceeded 16 MiB buffer limit");
+      return;
+    }
+    let nlIndex = this.stdoutBuf.indexOf(`
+`);
+    while (nlIndex !== -1) {
+      const line = this.stdoutBuf.slice(0, nlIndex).trim();
+      this.stdoutBuf = this.stdoutBuf.slice(nlIndex + 1);
+      if (line.length > 0) {
+        this.handleJsonLine(line);
+      }
+      nlIndex = this.stdoutBuf.indexOf(`
+`);
+    }
+  }
+  handleJsonLine(line) {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (typeof msg.id === "number") {
+      const pending = this.pending.get(msg.id);
+      if (!pending)
+        return;
+      this.pending.delete(msg.id);
+      clearTimeout(pending.timer);
+      if (msg.error && typeof msg.error === "object") {
+        const errObj = msg.error;
+        const message = typeof errObj.message === "string" ? errObj.message : `MCP error calling ${pending.method}`;
+        pending.reject(new Error(message));
+      } else {
+        pending.resolve(msg.result);
+      }
+      return;
+    }
+    if (typeof msg.method === "string") {
+      const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+      this.emitNotification({ method: msg.method, params });
+    }
+  }
+  rejectAllPending(err) {
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+  }
+  sendNotification(method, params) {
+    if (!this.proc || !this.proc.stdin.writable)
+      return;
+    const payload = JSON.stringify({ jsonrpc: "2.0", method, params });
+    this.proc.stdin.write(`${payload}
+`);
+  }
+  async request(method, params) {
+    if (!this.proc || !this.proc.stdin.writable) {
+      throw new Error("obsidian-mcp process is not running");
+    }
+    const id = this.nextId++;
+    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP request '${method}' timed out after ${this.options.requestTimeoutMs}ms`));
+      }, this.options.requestTimeoutMs);
+      this.pending.set(id, {
+        resolve,
+        reject,
+        timer,
+        method
+      });
+      this.proc?.stdin.write(`${payload}
+`, (writeErr) => {
+        if (writeErr) {
+          const entry = this.pending.get(id);
+          if (entry) {
+            this.pending.delete(id);
+            clearTimeout(entry.timer);
+            entry.reject(new Error(`Failed to write MCP request '${method}': ${writeErr.message}`));
+          }
+        }
+      });
+    });
+  }
+  async callTool(name, args = {}) {
+    if (this.state !== "connected") {
+      await this.start();
+    }
+    const res = await this.request("tools/call", {
+      name,
+      arguments: stripUndefined(args)
+    });
+    return extractToolResult(name, res);
+  }
+  async stop() {
+    const child = this.proc;
+    this.proc = null;
+    this.setState("disconnected", null);
+    this.rejectAllPending(new Error("obsidian-mcp client stopped"));
+    if (!child)
+      return;
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(killTimer);
+          resolve();
+        }
+      };
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        done();
+      }, 1500);
+      child.once("exit", done);
+      try {
+        child.stdin.end();
+      } catch {}
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        done();
+      }
+    });
+  }
+}
+function getHeaderCI(headers, name) {
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) {
+      return v;
+    }
+  }
+  return;
+}
+function tryLoadObsidianRequestUrl() {
+  try {
+    const g = globalThis;
+    const reqFn = require;
+    if (typeof reqFn === "function") {
+      const mod = reqFn("obsidian");
+      if (mod && typeof mod.requestUrl === "function") {
+        return mod.requestUrl;
+      }
+    }
+  } catch {}
+  return null;
+}
+function validateRemoteServerUrl(rawUrl) {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error("Remote MCP URL is empty. Configure it in Plugin Settings.");
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("https://")) {
+    return trimmed;
+  }
+  if (lower.startsWith("http://")) {
+    const after = lower.slice("http://".length);
+    const isLoopback = after.startsWith("localhost") || after.startsWith("127.0.0.1") || after.startsWith("[::1]");
+    if (isLoopback) {
+      return trimmed;
+    }
+    throw new Error("Remote MCP URL must use https:// (Tailscale Serve / Caddy) unless pointing at localhost.");
+  }
+  throw new Error("Remote MCP URL must begin with https:// (or http://127.0.0.1).");
+}
+
+class McpHttpClient extends BaseMcpClient {
+  serverUrl;
+  authToken;
+  requestTimeoutMs;
+  customRequestFn;
+  sessionId = null;
+  nextId = 1;
+  startPromise = null;
+  stopped = true;
+  sseAbort = null;
+  constructor(options) {
+    super();
+    this.serverUrl = validateRemoteServerUrl(options.serverUrl);
+    this.authToken = options.authToken.trim();
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 30000;
+    this.customRequestFn = options.customRequestFn;
+  }
+  async start() {
+    if (this.state === "connected" && this.sessionId) {
+      return;
+    }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+    this.startPromise = this.startInternal().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+  async startInternal() {
+    this.stopped = false;
+    this.sessionId = null;
+    this.closeSse();
+    this.setState("connecting", null);
+    try {
+      const initId = this.nextId++;
+      const initResp = await this.sendHttp({
+        url: this.serverUrl,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${this.authToken}`
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: initId,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-11-25",
+            capabilities: {},
+            clientInfo: {
+              name: "obsidian-mcp-plugin-http",
+              version: "0.2.0"
+            }
+          }
+        })
+      });
+      if (initResp.status === 401 || initResp.status === 403) {
+        throw new Error(`HTTP ${initResp.status}: authentication or host check failed`);
+      }
+      if (initResp.status < 200 || initResp.status >= 300) {
+        throw new Error(`HTTP ${initResp.status} initializing session: ${initResp.text}`);
+      }
+      const sid = getHeaderCI(initResp.headers, "mcp-session-id");
+      if (!sid) {
+        throw new Error("Server omitted required Mcp-Session-Id response header");
+      }
+      this.sessionId = sid;
+      const parsedInit = JSON.parse(initResp.text);
+      if (parsedInit.error && typeof parsedInit.error === "object") {
+        const msg = parsedInit.error.message ?? "initialize failed";
+        throw new Error(msg);
+      }
+      await this.sendHttp({
+        url: this.serverUrl,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${this.authToken}`,
+          "Mcp-Session-Id": sid
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+          params: {}
+        })
+      });
+      this.setState("connected", null);
+      for (const uri of SUBSCRIBED_URIS) {
+        try {
+          await this.rpcRequest("resources/subscribe", { uri }, false);
+        } catch {}
+      }
+      this.openSseLoop();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.sessionId = null;
+      this.setState("error", msg);
+      throw err;
+    }
+  }
+  closeSse() {
+    if (this.sseAbort) {
+      this.sseAbort.abort();
+      this.sseAbort = null;
+    }
+  }
+  openSseLoop() {
+    if (this.stopped || !this.sessionId || typeof fetch !== "function") {
+      return;
+    }
+    this.closeSse();
+    const ac = new AbortController;
+    this.sseAbort = ac;
+    const sid = this.sessionId;
+    (async () => {
+      let attempt = 0;
+      while (!this.stopped && !ac.signal.aborted && this.sessionId === sid) {
+        try {
+          const resp = await fetch(this.serverUrl, {
+            method: "GET",
+            headers: {
+              Accept: "text/event-stream",
+              Authorization: `Bearer ${this.authToken}`,
+              "Mcp-Session-Id": sid
+            },
+            signal: ac.signal
+          });
+          if (!resp.ok || !resp.body) {
+            break;
+          }
+          attempt = 0;
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder;
+          let buf = "";
+          while (!ac.signal.aborted && !this.stopped) {
+            const { done, value } = await reader.read();
+            if (done)
+              break;
+            buf += decoder.decode(value, { stream: true });
+            let sepIdx = buf.indexOf(`
+
+`);
+            while (sepIdx !== -1) {
+              const rawEvent = buf.slice(0, sepIdx);
+              buf = buf.slice(sepIdx + 2);
+              this.handleSseFrame(rawEvent);
+              sepIdx = buf.indexOf(`
+
+`);
+            }
+          }
+        } catch {
+          if (ac.signal.aborted || this.stopped)
+            break;
+        }
+        attempt += 1;
+        if (attempt >= 3 || ac.signal.aborted || this.stopped)
+          break;
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+    })();
+  }
+  handleSseFrame(frame) {
+    const dataLines = [];
+    for (const rawLine of frame.split(/\r?\n/)) {
+      if (rawLine.startsWith("data:")) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0)
+      return;
+    const payload = dataLines.join(`
+`).trim();
+    if (!payload)
+      return;
+    try {
+      const msg = JSON.parse(payload);
+      if (typeof msg.method === "string") {
+        const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+        this.emitNotification({ method: msg.method, params });
+      }
+    } catch {}
+  }
+  async sendHttp(req) {
+    if (this.customRequestFn) {
+      return this.customRequestFn(req);
+    }
+    const obsidianReqUrl = tryLoadObsidianRequestUrl();
+    if (obsidianReqUrl) {
+      const res = await obsidianReqUrl({
+        url: req.url,
+        method: req.method,
+        contentType: req.headers["Content-Type"],
+        body: req.body,
+        headers: req.headers,
+        throw: false
+      });
+      return {
+        status: res.status,
+        headers: res.headers ?? {},
+        text: res.text ?? ""
+      };
+    }
+    const controller = new AbortController;
+    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    try {
+      const resp = await fetch(req.url, {
+        method: req.method,
+        headers: req.headers,
+        body: req.body,
+        signal: controller.signal
+      });
+      const hdrs = {};
+      resp.headers.forEach((v, k) => {
+        hdrs[k.toLowerCase()] = v;
+      });
+      const text = await resp.text();
+      return { status: resp.status, headers: hdrs, text };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async rpcRequest(method, params, allowReinit = true) {
+    if (!this.sessionId || this.state !== "connected") {
+      await this.start();
+    }
+    const id = this.nextId++;
+    const resp = await this.sendHttp({
+      url: this.serverUrl,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${this.authToken}`,
+        "Mcp-Session-Id": this.sessionId
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method,
+        params
+      })
+    });
+    if (resp.status === 404 && allowReinit) {
+      this.sessionId = null;
+      this.setState("connecting", null);
+      await this.start();
+      return this.rpcRequest(method, params, false);
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      const errMsg = `HTTP ${resp.status}: unauthorized or forbidden host`;
+      this.setState("error", errMsg);
+      throw new Error(errMsg);
+    }
+    if (resp.status < 200 || resp.status >= 300) {
+      throw new Error(`HTTP ${resp.status} calling ${method}: ${resp.text}`);
+    }
+    const parsed = JSON.parse(resp.text);
+    if (parsed.error && typeof parsed.error === "object") {
+      const message = typeof parsed.error.message === "string" ? parsed.error.message : `MCP error calling ${method}`;
+      throw new Error(message);
+    }
+    return parsed.result;
+  }
+  async callTool(name, args = {}) {
+    const res = await this.rpcRequest("tools/call", {
+      name,
+      arguments: stripUndefined(args)
+    });
+    return extractToolResult(name, res);
+  }
+  async stop() {
+    this.stopped = true;
+    const sid = this.sessionId;
+    this.sessionId = null;
+    this.closeSse();
+    this.setState("disconnected", null);
+    if (sid) {
+      try {
+        await this.sendHttp({
+          url: this.serverUrl,
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${this.authToken}`,
+            "Mcp-Session-Id": sid
+          }
+        });
+      } catch {}
+    }
+  }
+}
 
 // src/settings.ts
 var import_obsidian2 = require("obsidian");
 var DEFAULT_SETTINGS = {
+  connectionMode: import_obsidian2.Platform.isDesktopApp ? "local" : "remote",
+  remoteUrl: "",
+  remoteToken: "",
   binaryPath: "",
   autoSyncProjections: true,
   showReminderToasts: true,
@@ -1355,10 +1721,28 @@ class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     new import_obsidian2.Setting(containerEl).setName("Obsidian MCP Workspace").setHeading();
-    new import_obsidian2.Setting(containerEl).setName("obsidian-mcp binary path").setDesc("Path to the compiled obsidian-mcp executable. Leave blank to auto-detect on PATH, ~/.cargo/bin, or Homebrew.").addText((text) => text.setPlaceholder("/usr/local/bin/obsidian-mcp").setValue(this.plugin.settings.binaryPath).onChange(async (value) => {
-      this.plugin.settings.binaryPath = value.trim();
-      await this.plugin.saveSettings();
-    })).addButton((btn) => btn.setButtonText("Test & Reconnect").setCta().onClick(async () => {
+    if (import_obsidian2.Platform.isDesktopApp) {
+      new import_obsidian2.Setting(containerEl).setName("obsidian-mcp binary path").setDesc("Path to the compiled obsidian-mcp executable (pure local stdio). Leave blank to auto-detect on PATH, ~/.cargo/bin, or Homebrew.").addText((text) => text.setPlaceholder("/usr/local/bin/obsidian-mcp").setValue(this.plugin.settings.binaryPath).onChange(async (value) => {
+        this.plugin.settings.binaryPath = value.trim();
+        await this.plugin.saveSettings();
+      }));
+      new import_obsidian2.Setting(containerEl).setName("Auto-sync Markdown boards").setDesc("Keep Spaces/_dashboard.md and Spaces/<space>/<project>/_board.md in sync with .obsidian-mcp/store.obsp.").addToggle((toggle) => toggle.setValue(this.plugin.settings.autoSyncProjections).onChange(async (value) => {
+        this.plugin.settings.autoSyncProjections = value;
+        await this.plugin.saveSettings();
+        await this.plugin.reconnectClient().catch(() => {});
+      }));
+      new import_obsidian2.Setting(containerEl).setName("Local embedding model directory").setDesc("Optional override directory containing model.safetensors, tokenizer.json, and config.json (passed via --model-dir).").addText((text) => text.setPlaceholder("/path/to/model-dir (optional)").setValue(this.plugin.settings.modelDir).onChange(async (value) => {
+        this.plugin.settings.modelDir = value.trim();
+        await this.plugin.saveSettings();
+      }));
+    } else {
+      containerEl.createDiv({
+        cls: "omcp-muted-note",
+        text: "Mobile Obsidian connects via Remote Streamable HTTP (https://your-hub.ts.net/mcp)."
+      });
+      this.renderRemoteFields(containerEl);
+    }
+    new import_obsidian2.Setting(containerEl).setName("Test & Reconnect").setDesc("Verify connection and fetch live vault stats + Merkle root.").addButton((btn) => btn.setButtonText("Test & Reconnect").setCta().onClick(async () => {
       btn.setDisabled(true);
       btn.setButtonText("Connecting...");
       try {
@@ -1376,11 +1760,6 @@ class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
         btn.setButtonText("Test & Reconnect");
       }
     }));
-    new import_obsidian2.Setting(containerEl).setName("Auto-sync Markdown boards").setDesc("Keep Spaces/_dashboard.md and Spaces/<space>/<project>/_board.md in sync with .obsidian-mcp/store.obsp.").addToggle((toggle) => toggle.setValue(this.plugin.settings.autoSyncProjections).onChange(async (value) => {
-      this.plugin.settings.autoSyncProjections = value;
-      await this.plugin.saveSettings();
-      await this.plugin.reconnectClient().catch(() => {});
-    }));
     new import_obsidian2.Setting(containerEl).setName("Show reminder toast notifications").setDesc("Display native Obsidian notifications when due reminders fire over the MCP session.").addToggle((toggle) => toggle.setValue(this.plugin.settings.showReminderToasts).onChange(async (value) => {
       this.plugin.settings.showReminderToasts = value;
       await this.plugin.saveSettings();
@@ -1389,10 +1768,32 @@ class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
       this.plugin.settings.refreshOnExternalChange = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian2.Setting(containerEl).setName("Local embedding model directory").setDesc("Optional override directory containing model.safetensors, tokenizer.json, and config.json (passed via --model-dir).").addText((text) => text.setPlaceholder("/path/to/model-dir (optional)").setValue(this.plugin.settings.modelDir).onChange(async (value) => {
-      this.plugin.settings.modelDir = value.trim();
+    if (import_obsidian2.Platform.isDesktopApp) {
+      const detailsEl = containerEl.createEl("details", { cls: "omcp-remote-details" });
+      detailsEl.open = this.plugin.settings.connectionMode === "remote";
+      detailsEl.createEl("summary", {
+        text: "Remote Hub Add-On (Optional — obsidian-mcp-hub)"
+      });
+      new import_obsidian2.Setting(detailsEl).setName("Use Remote Hub (Streamable HTTP)").setDesc("Connect to an external obsidian-mcp-hub server instead of spawning local obsidian-mcp over stdio.").addToggle((toggle) => toggle.setValue(this.plugin.settings.connectionMode === "remote").onChange(async (value) => {
+        this.plugin.settings.connectionMode = value ? "remote" : "local";
+        await this.plugin.saveSettings();
+        this.display();
+      }));
+      this.renderRemoteFields(detailsEl);
+    }
+  }
+  renderRemoteFields(parentEl) {
+    new import_obsidian2.Setting(parentEl).setName("Remote MCP server URL").setDesc("HTTPS endpoint exposed via Tailscale Serve or reverse proxy (e.g. https://mac-mini.tailnet.ts.net/mcp).").addText((text) => text.setPlaceholder("https://mac-mini.tailnet.ts.net/mcp").setValue(this.plugin.settings.remoteUrl).onChange(async (value) => {
+      this.plugin.settings.remoteUrl = value.trim();
       await this.plugin.saveSettings();
     }));
+    new import_obsidian2.Setting(parentEl).setName("Bearer auth token").setDesc("Secret token generated via 'obsidian-mcp-hub daemon token'.").addText((text) => {
+      text.inputEl.type = "password";
+      text.setPlaceholder("omcp_...").setValue(this.plugin.settings.remoteToken).onChange(async (value) => {
+        this.plugin.settings.remoteToken = value.trim();
+        await this.plugin.saveSettings();
+      });
+    });
   }
 }
 
@@ -1633,7 +2034,11 @@ class WorkspaceDashboardView extends import_obsidian3.ItemView {
           });
         }
         if (task.note_ref) {
-          const link = meta.createEl("button", { cls: "omcp-chip omcp-chip-link", text: task.note_ref });
+          const link = meta.createEl("button", {
+            cls: "omcp-chip omcp-chip-link",
+            text: `\uD83D\uDCC4 ${formatNoteRefLabel(task.note_ref)}`,
+            attr: { title: `Open ${task.note_ref}` }
+          });
           link.addEventListener("click", () => {
             this.app.workspace.openLinkText(task.note_ref, "", false);
           });
@@ -1931,7 +2336,8 @@ class WorkspaceDashboardView extends import_obsidian3.ItemView {
       for (const nr of pad.note_refs) {
         const refBtn = refsRow.createEl("button", {
           cls: "omcp-chip omcp-chip-link",
-          text: `\uD83D\uDCC4 ${nr}`
+          text: `\uD83D\uDCC4 ${formatNoteRefLabel(nr)}`,
+          attr: { title: `Open ${nr}` }
         });
         refBtn.addEventListener("click", () => {
           this.app.workspace.openLinkText(nr, "", false);
@@ -2018,7 +2424,8 @@ class WorkspaceDashboardView extends import_obsidian3.ItemView {
     if (rem.note_ref) {
       const link = meta.createEl("button", {
         cls: "omcp-chip omcp-chip-link",
-        text: rem.note_ref
+        text: `\uD83D\uDCC4 ${formatNoteRefLabel(rem.note_ref)}`,
+        attr: { title: `Open ${rem.note_ref}` }
       });
       link.addEventListener("click", () => {
         this.app.workspace.openLinkText(rem.note_ref, "", false);
@@ -2098,11 +2505,11 @@ class GraphExplorerView extends import_obsidian4.ItemView {
   getIcon() {
     return "git-fork";
   }
-  async openCenter(path3, hops = 1) {
+  async openCenter(path, hops = 1) {
     this.mode = "neighborhood";
-    this.targetPath = path3;
+    this.targetPath = path;
     this.hops = Math.max(1, Math.min(3, hops));
-    this.selectedId = path3;
+    this.selectedId = path;
     await this.refresh();
   }
   async onOpen() {
@@ -2662,12 +3069,27 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     const titleWrap = header.createDiv({ cls: "omcp-toolbar-title" });
     titleWrap.createSpan({ cls: "omcp-title-text", text: "Kanban Board" });
     const visibleTasks = this.filteredTasks();
-    titleWrap.createSpan({
+    const countBadge = titleWrap.createSpan({
       cls: "omcp-badge omcp-badge-muted",
       text: `${visibleTasks.length} tasks`
     });
     const controls = header.createDiv({ cls: "omcp-toolbar-controls" });
-    const spaceSel = controls.createEl("select", { cls: "omcp-select" });
+    const addTaskBtn = controls.createEl("button", { cls: "omcp-btn omcp-btn-primary", text: "+ Task" });
+    addTaskBtn.addEventListener("click", () => this.openTaskModal());
+    const addSpaceBtn = controls.createEl("button", { cls: "omcp-btn", text: "+ Space" });
+    addSpaceBtn.addEventListener("click", () => this.openSpaceModal());
+    const addProjBtn = controls.createEl("button", { cls: "omcp-btn", text: "+ Project" });
+    addProjBtn.addEventListener("click", () => this.openProjectModal());
+    const syncBtn = controls.createEl("button", { cls: "omcp-btn", text: "Sync" });
+    syncBtn.addEventListener("click", () => {
+      this.handleSync();
+    });
+    const refreshBtn = controls.createEl("button", { cls: "omcp-btn", text: "Refresh" });
+    refreshBtn.addEventListener("click", () => {
+      this.refresh();
+    });
+    const filterBar = root.createDiv({ cls: "omcp-filterbar" });
+    const spaceSel = filterBar.createEl("select", { cls: "omcp-select" });
     const allSpaceOpt = spaceSel.createEl("option", { value: "", text: "All Spaces" });
     allSpaceOpt.value = "";
     for (const sp of this.spaces) {
@@ -2682,7 +3104,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       }
       this.render();
     });
-    const projSel = controls.createEl("select", { cls: "omcp-select" });
+    const projSel = filterBar.createEl("select", { cls: "omcp-select" });
     const allProjOpt = projSel.createEl("option", { value: "", text: "All Projects" });
     allProjOpt.value = "";
     for (const p of this.projects) {
@@ -2699,7 +3121,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       this.filter.projectId = projSel.value;
       this.render();
     });
-    const prioSel = controls.createEl("select", { cls: "omcp-select" });
+    const prioSel = filterBar.createEl("select", { cls: "omcp-select" });
     for (const [val, label] of [
       ["", "All Priorities"],
       ["urgent", "Urgent"],
@@ -2715,16 +3137,17 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       this.filter.priority = prioSel.value;
       this.render();
     });
-    const searchInput = controls.createEl("input", {
+    const searchInput = filterBar.createEl("input", {
       cls: "omcp-input",
       attr: { type: "search", placeholder: "Filter tasks..." }
     });
     searchInput.value = this.filter.search;
     searchInput.addEventListener("input", () => {
       this.filter.search = searchInput.value;
+      countBadge.textContent = `${this.filteredTasks().length} tasks`;
       this.renderColumns(boardEl, spaceById, projectLabels);
     });
-    const cancelBtn = controls.createEl("button", {
+    const cancelBtn = filterBar.createEl("button", {
       cls: this.filter.showCancelled ? "omcp-btn omcp-btn-active" : "omcp-btn",
       text: "Cancelled",
       attr: { title: "Toggle cancelled column" }
@@ -2732,20 +3155,6 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     cancelBtn.addEventListener("click", () => {
       this.filter.showCancelled = !this.filter.showCancelled;
       this.render();
-    });
-    const addTaskBtn = controls.createEl("button", { cls: "omcp-btn omcp-btn-primary", text: "+ Task" });
-    addTaskBtn.addEventListener("click", () => this.openTaskModal());
-    const addSpaceBtn = controls.createEl("button", { cls: "omcp-btn", text: "+ Space" });
-    addSpaceBtn.addEventListener("click", () => this.openSpaceModal());
-    const addProjBtn = controls.createEl("button", { cls: "omcp-btn", text: "+ Project" });
-    addProjBtn.addEventListener("click", () => this.openProjectModal());
-    const syncBtn = controls.createEl("button", { cls: "omcp-btn", text: "Sync" });
-    syncBtn.addEventListener("click", () => {
-      this.handleSync();
-    });
-    const refreshBtn = controls.createEl("button", { cls: "omcp-btn", text: "Refresh" });
-    refreshBtn.addEventListener("click", () => {
-      this.refresh();
     });
     if (this.errorMessage) {
       const errBanner = root.createDiv({ cls: "omcp-error-banner" });
@@ -2755,7 +3164,9 @@ class KanbanBoardView extends import_obsidian5.ItemView {
         this.plugin.reconnectClient().then(() => this.refresh());
       });
     }
-    const boardEl = root.createDiv({ cls: "omcp-board" });
+    const boardEl = root.createDiv({
+      cls: this.filter.showCancelled ? "omcp-board omcp-board-has-cancelled" : "omcp-board"
+    });
     this.renderColumns(boardEl, spaceById, projectLabels);
   }
   renderColumns(boardEl, spaceById, projectLabels) {
@@ -2822,7 +3233,8 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     });
   }
   renderCard(listEl, task, spaceById, projectLabels, nowMs) {
-    const card = listEl.createDiv({ cls: `omcp-card omcp-prio-${task.priority}` });
+    const statusCls = task.status === "done" ? " omcp-card-done" : task.status === "in_progress" ? " omcp-card-active" : "";
+    const card = listEl.createDiv({ cls: `omcp-card omcp-prio-${task.priority}${statusCls}` });
     card.draggable = true;
     card.setAttr("data-task-id", task.id);
     card.addEventListener("dragstart", (ev) => {
@@ -2837,28 +3249,47 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       this.draggedTaskId = null;
       card.removeClass("omcp-card-dragging");
     });
+    card.addEventListener("dblclick", (ev) => {
+      if (ev.target?.closest("button"))
+        return;
+      this.openTaskModal(task);
+    });
     const topRow = card.createDiv({ cls: "omcp-card-top" });
     topRow.createSpan({
       cls: `omcp-prio-pill omcp-prio-pill-${task.priority}`,
       text: task.priority
     });
-    const timerText = `⏱ ${formatDurationSecs(effectiveActiveSecs(task, nowMs))}`;
-    const timerEl = topRow.createSpan({
-      cls: task.status === "in_progress" ? "omcp-timer omcp-timer-live" : "omcp-timer",
-      text: timerText
-    });
-    if (task.status === "in_progress") {
-      timerEl.setAttr("data-timer-task-id", task.id);
+    const activeSecs = effectiveActiveSecs(task, nowMs);
+    if (task.status === "in_progress" || activeSecs > 0) {
+      const timerEl = topRow.createSpan({
+        cls: task.status === "in_progress" ? "omcp-timer omcp-timer-live" : "omcp-timer",
+        text: `⏱ ${formatDurationSecs(activeSecs)}`
+      });
+      if (task.status === "in_progress") {
+        timerEl.setAttr("data-timer-task-id", task.id);
+      }
     }
     card.createDiv({ cls: "omcp-card-title", text: task.title });
     if (task.description) {
-      card.createDiv({ cls: "omcp-card-desc", text: task.description });
+      const descEl = card.createDiv({
+        cls: "omcp-card-desc",
+        attr: { title: task.description }
+      });
+      for (const seg of splitInlineCodeSegments(task.description)) {
+        if (seg.code) {
+          descEl.createEl("code", { cls: "omcp-inline-code", text: seg.text });
+        } else {
+          descEl.appendText(seg.text);
+        }
+      }
     }
     const metaRow = card.createDiv({ cls: "omcp-card-meta" });
     if (task.project_id) {
-      const label = projectLabels.get(task.project_id) ?? task.project_id;
-      metaRow.createSpan({ cls: "omcp-chip", text: label });
-    } else if (task.space_id) {
+      if (!this.filter.projectId) {
+        const label = projectLabels.get(task.project_id) ?? task.project_id;
+        metaRow.createSpan({ cls: "omcp-chip", text: label });
+      }
+    } else if (task.space_id && !this.filter.spaceId) {
       const sName = spaceById.get(task.space_id)?.name ?? task.space_id;
       metaRow.createSpan({ cls: "omcp-chip", text: sName });
     }
@@ -2872,7 +3303,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     if (task.note_ref) {
       const noteChip = metaRow.createEl("button", {
         cls: "omcp-chip omcp-chip-link",
-        text: `\uD83D\uDCC4 ${task.note_ref}`,
+        text: `\uD83D\uDCC4 ${formatNoteRefLabel(task.note_ref)}`,
         attr: { title: `Open ${task.note_ref}` }
       });
       noteChip.addEventListener("click", (ev) => {
@@ -2883,32 +3314,77 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     for (const tag of task.tags) {
       metaRow.createSpan({ cls: "omcp-tag", text: `#${tag}` });
     }
+    if (metaRow.childElementCount === 0) {
+      metaRow.remove();
+    }
     const actions = card.createDiv({ cls: "omcp-card-actions" });
-    if (task.status !== "in_progress") {
-      const startBtn = actions.createEl("button", { cls: "omcp-btn-xs", text: "▶ Start" });
-      startBtn.addEventListener("click", () => {
-        this.handleTransition(task.id, "in_progress");
+    const primaryActions = actions.createDiv({ cls: "omcp-card-actions-primary" });
+    const secondaryActions = actions.createDiv({ cls: "omcp-card-actions-secondary" });
+    if (task.status === "done" || task.status === "cancelled") {
+      const reopenBtn = primaryActions.createEl("button", {
+        cls: "omcp-btn-xs",
+        text: "↺ Reopen",
+        attr: { title: "Reopen task to Todo" }
       });
-    } else {
-      const pauseBtn = actions.createEl("button", { cls: "omcp-btn-xs", text: "⏸ Pause" });
+      reopenBtn.addEventListener("click", () => {
+        this.handleTransition(task.id, "todo");
+      });
+    } else if (task.status === "in_progress") {
+      const pauseBtn = primaryActions.createEl("button", {
+        cls: "omcp-btn-xs",
+        text: "⏸ Pause",
+        attr: { title: "Pause task" }
+      });
       pauseBtn.addEventListener("click", () => {
         this.handleTransition(task.id, "todo");
       });
-    }
-    if (task.status !== "done") {
-      const doneBtn = actions.createEl("button", { cls: "omcp-btn-xs omcp-btn-success", text: "✓ Done" });
+      const doneBtn = primaryActions.createEl("button", {
+        cls: "omcp-btn-xs omcp-btn-success",
+        text: "✓ Done",
+        attr: { title: "Mark task done" }
+      });
+      doneBtn.addEventListener("click", () => {
+        this.handleTransition(task.id, "done");
+      });
+    } else {
+      const startBtn = primaryActions.createEl("button", {
+        cls: "omcp-btn-xs",
+        text: "▶ Start",
+        attr: { title: "Start task timer" }
+      });
+      startBtn.addEventListener("click", () => {
+        this.handleTransition(task.id, "in_progress");
+      });
+      const doneBtn = primaryActions.createEl("button", {
+        cls: "omcp-btn-xs omcp-btn-success",
+        text: "✓ Done",
+        attr: { title: "Mark task done" }
+      });
       doneBtn.addEventListener("click", () => {
         this.handleTransition(task.id, "done");
       });
     }
-    const logBtn = actions.createEl("button", { cls: "omcp-btn-xs", text: "+15m" });
-    logBtn.addEventListener("click", () => {
-      this.handleLogTime(task.id, 900);
+    if (task.status !== "cancelled") {
+      const logBtn = secondaryActions.createEl("button", {
+        cls: "omcp-btn-xs",
+        text: "+15m",
+        attr: { title: "Log +15m to task" }
+      });
+      logBtn.addEventListener("click", () => {
+        this.handleLogTime(task.id, 900);
+      });
+    }
+    const editBtn = secondaryActions.createEl("button", {
+      cls: "omcp-btn-xs",
+      text: "Edit",
+      attr: { title: "Edit task" }
     });
-    const editBtn = actions.createEl("button", { cls: "omcp-btn-xs", text: "Edit" });
     editBtn.addEventListener("click", () => this.openTaskModal(task));
-    const delBtn = actions.createEl("button", { cls: "omcp-btn-xs omcp-btn-danger", text: "✕" });
-    delBtn.setAttr("title", "Delete task");
+    const delBtn = secondaryActions.createEl("button", {
+      cls: "omcp-btn-xs omcp-btn-danger",
+      text: "✕",
+      attr: { title: "Delete task" }
+    });
     delBtn.addEventListener("click", () => {
       this.handleDelete(task.id);
     });
@@ -3123,6 +3599,9 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
   async loadSettings() {
     const raw = await this.loadData();
     this.settings = { ...DEFAULT_SETTINGS, ...raw ?? {} };
+    if (!import_obsidian6.Platform.isDesktopApp) {
+      this.settings.connectionMode = "remote";
+    }
   }
   async saveSettings() {
     await this.saveData(this.settings);
@@ -3132,7 +3611,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     if (adapter instanceof import_obsidian6.FileSystemAdapter || typeof adapter.getBasePath === "function") {
       return adapter.getBasePath();
     }
-    throw new Error("Obsidian MCP Workspace requires a desktop local filesystem vault.");
+    throw new Error("Obsidian MCP Workspace local stdio mode requires a desktop local filesystem vault.");
   }
   async ensureClient() {
     if (!this.client) {
@@ -3153,7 +3632,11 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     return this.ensureClient();
   }
   createClient() {
-    const client = new McpStdioClient({
+    const useRemote = !import_obsidian6.Platform.isDesktopApp || this.settings.connectionMode === "remote";
+    const client = useRemote ? new McpHttpClient({
+      serverUrl: this.settings.remoteUrl,
+      authToken: this.settings.remoteToken
+    }) : new McpStdioClient({
       binaryPath: this.settings.binaryPath,
       vaultPath: this.getVaultBasePath(),
       autoSyncProjections: this.settings.autoSyncProjections,

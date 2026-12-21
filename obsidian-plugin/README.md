@@ -1,6 +1,9 @@
 # Obsidian MCP Workspace (Native Obsidian Companion Plugin)
 
-Desktop companion plugin in [`obsidian-plugin/`](./) that brings the `obsidian-mcp` workspace directly into native Obsidian `ItemView` tabs—with **no external network ports** and full live `.obsp` synchronization alongside AI agents and CLI workflows.
+Desktop **and mobile** companion plugin in [`obsidian-plugin/`](./) that brings the `obsidian-mcp` workspace directly into native Obsidian `ItemView` tabs.
+
+- **Local-first by default on desktop**: Spawns core `obsidian-mcp` over pure `stdio` (zero listening sockets; `tokio/net` is not compiled into core `obsidian-mcp` for clean single-PC and work usage).
+- **Optional Remote Hub Add-On**: On desktop (inside the collapsible **Remote Hub Add-On (Optional — obsidian-mcp-hub)** settings section) and on mobile (iOS/iPadOS/Android), connects over Streamable HTTP (`2025-11-25`) to the optional [`crates/obsidian-hub`](../crates/obsidian-hub/README.md) (`obsidian-mcp-hub`) server—see [`docs/HOSTING.md`](../docs/HOSTING.md).
 
 ## Views & Features
 
@@ -30,16 +33,18 @@ Requires [Bun](https://bun.sh/) (`>= 1.0`, zero npm runtime dependencies):
 ```bash
 cd obsidian-plugin
 bun run build   # emits CommonJS bundle main.js
-bun test        # unit tests + real obsidian-mcp binary E2E lifecycle test
+bun test        # unit tests + stdio (obsidian-mcp) & HTTP (obsidian-mcp-hub) E2E lifecycle tests
 ```
 
 ## Install into an Obsidian Vault
 
-From the repository root after building both Rust (`cargo build --offline --release`) and the plugin (`bun run build`):
+From the repository root after building core `obsidian-mcp` (`cargo build --offline --release`) and the plugin (`bun run build`):
 
 ```bash
 ./target/release/obsidian-mcp plugin install --vault "/path/to/Vault" --enable
 ./target/release/obsidian-mcp plugin status --vault "/path/to/Vault"
 ```
 
-This atomically copies `manifest.json`, `main.js`, and `styles.css` into `<vault>/.obsidian/plugins/obsidian-mcp/`, initializes `data.json` with the binary path, and enables the plugin in `.obsidian/community-plugins.json`. Reload/reopen Obsidian to activate the new tabs.
+For remote/mobile installs pointing at your `obsidian-mcp-hub` endpoint, use [`obsidian-mcp-hub plugin install --remote-url ...`](../crates/obsidian-hub/README.md).
+
+This atomically copies `manifest.json`, `main.js`, and `styles.css` into `<vault>/.obsidian/plugins/obsidian-mcp/`, initializes `data.json` with the binary path (or remote URL), and enables the plugin in `.obsidian/community-plugins.json`. Reload/reopen Obsidian to activate the new tabs.
