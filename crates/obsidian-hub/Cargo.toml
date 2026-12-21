@@ -12,8 +12,8 @@ name = "obsidian-mcp-hub"
 path = "src/main.rs"
 
 [dependencies]
-obsidian-mcp = { path = "../.." }
-obsidian-core = { path = "../obsidian-core" }
+obsidian-mcp = { version = "0.2.0", path = "../.." }
+obsidian-core = { version = "0.2.0", path = "../obsidian-core" }
 
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "io-util", "net", "sync", "signal", "time"] }
 clap = { version = "4.6.10", features = ["derive"] }
