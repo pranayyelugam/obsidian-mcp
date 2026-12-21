@@ -104,7 +104,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build single-arch image for pre-push Trivy scan
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
@@ -132,7 +132,7 @@ jobs:
 
       - name: Build and push multi-arch Distroless image (with SBOM & provenance)
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
