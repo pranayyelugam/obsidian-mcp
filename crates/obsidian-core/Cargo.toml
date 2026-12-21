@@ -32,7 +32,7 @@ regex = "1.13.2"
 regex-syntax = "0.8.12"
 memchr = "2"
 unicode-normalization = "0.1.26"
-base64 = "0.22"
+base64 = "0.23"
 
 # SIMD, parallelism, local static embeddings
 pulp = "0.22.3"
