@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { formatNoteRefLabel, splitInlineCodeSegments } from "../src/helpers";
+import { formatConnectionBadge, formatNoteRefLabel, splitInlineCodeSegments } from "../src/helpers";
 import { McpHttpClient, McpStdioClient, type McpNotificationEvent } from "../src/protocol";
 
 function resolveTargetBinary(binaryName: string, buildCommand: string): string {
@@ -287,5 +287,97 @@ describe("UI helper formatters", () => {
     expect(splitInlineCodeSegments("Plain description without code")).toEqual([
       { text: "Plain description without code", code: false },
     ]);
+  });
+
+  test("formatConnectionBadge formats Tailscale, IP/custom host, fallback, local mode, and all 4 states", () => {
+    const tsNoVault = formatConnectionBadge({
+      mode: "remote",
+      remoteUrl: "https://pranays-mac-mini.tail8f44ef.ts.net/mcp",
+      state: "connected",
+    });
+    expect(tsNoVault).toEqual({
+      mode: "remote",
+      shortHost: "pranays-mac-mini",
+      pillText: "🌐 Remote · pranays-mac-mini",
+      statusBarText: "MCP ● Remote (pranays-mac-mini)",
+      tooltip: "Remote Streamable HTTP hub · https://pranays-mac-mini.tail8f44ef.ts.net/mcp",
+    });
+
+    const tsWithVault = formatConnectionBadge({
+      mode: "remote",
+      remoteUrl: "https://pranays-mac-mini.tail8f44ef.ts.net/mcp",
+      state: "connecting",
+      vaultName: "ObsidianVault",
+    });
+    expect(tsWithVault.shortHost).toBe("pranays-mac-mini");
+    expect(tsWithVault.pillText).toBe("🌐 Remote · pranays-mac-mini (ObsidianVault)");
+    expect(tsWithVault.statusBarText).toBe("MCP ◐ Remote (pranays-mac-mini)");
+    expect(tsWithVault.tooltip).toContain("Remote Streamable HTTP hub");
+    expect(tsWithVault.tooltip).toContain("https://pranays-mac-mini.tail8f44ef.ts.net/mcp");
+    expect(tsWithVault.tooltip).toContain("ObsidianVault");
+
+    const ipHost = formatConnectionBadge({
+      mode: "remote",
+      remoteUrl: "https://100.70.46.121:8787/mcp",
+      state: "error",
+    });
+    expect(ipHost.shortHost).toBe("100.70.46.121");
+    expect(ipHost.pillText).toBe("🌐 Remote · 100.70.46.121");
+    expect(ipHost.statusBarText).toBe("MCP ✕ Remote (100.70.46.121)");
+
+    const customDomain = formatConnectionBadge({
+      mode: "remote",
+      remoteUrl: "https://hub.example.com/mcp",
+      state: "disconnected",
+    });
+    expect(customDomain.shortHost).toBe("hub.example.com");
+    expect(customDomain.statusBarText).toBe("MCP ○ Remote (hub.example.com)");
+
+    const emptyFallback = formatConnectionBadge({
+      mode: "remote",
+      remoteUrl: "",
+      state: "disconnected",
+    });
+    expect(emptyFallback.shortHost).toBe("hub");
+    expect(emptyFallback.pillText).toBe("🌐 Remote · hub");
+    expect(emptyFallback.statusBarText).toBe("MCP ○ Remote (hub)");
+
+    const invalidFallback = formatConnectionBadge({
+      mode: "remote",
+      remoteUrl: "not a valid url",
+      state: "error",
+    });
+    expect(invalidFallback.shortHost).toBe("hub");
+    expect(invalidFallback.statusBarText).toBe("MCP ✕ Remote (hub)");
+
+    const localWithVault = formatConnectionBadge({
+      mode: "local",
+      state: "connected",
+      vaultName: "old_vault",
+    });
+    expect(localWithVault).toEqual({
+      mode: "local",
+      shortHost: "",
+      pillText: "💻 Local · old_vault",
+      statusBarText: "MCP ● Local",
+      tooltip: "Local obsidian-mcp (stdio) · Vault: old_vault",
+    });
+
+    const localWithoutVault = formatConnectionBadge({
+      mode: "local",
+      state: "connecting",
+    });
+    expect(localWithoutVault).toEqual({
+      mode: "local",
+      shortHost: "",
+      pillText: "💻 Local",
+      statusBarText: "MCP ◐ Local",
+      tooltip: "Local obsidian-mcp (stdio)",
+    });
+
+    expect(formatConnectionBadge({ mode: "local", state: "error" }).statusBarText).toBe("MCP ✕ Local");
+    expect(formatConnectionBadge({ mode: "local", state: "disconnected" }).statusBarText).toBe(
+      "MCP ○ Local",
+    );
   });
 });

@@ -1,5 +1,11 @@
 import { FileSystemAdapter, Notice, Platform, Plugin, type WorkspaceLeaf } from "obsidian";
-import { effectiveActiveSecs, formatDurationSecs, type TaskDto } from "./helpers";
+import {
+  effectiveActiveSecs,
+  formatConnectionBadge,
+  formatDurationSecs,
+  type ConnectionBadgeInfo,
+  type TaskDto,
+} from "./helpers";
 import { CreateOrEditTaskModal, CreateReminderModal, CreateScratchpadModal } from "./modals";
 import {
   BaseMcpClient,
@@ -17,6 +23,7 @@ export default class ObsidianMcpPlugin extends Plugin {
   private client: BaseMcpClient | null = null;
   private statusBarEl: HTMLElement | null = null;
   private activeTask: TaskDto | null = null;
+  private connectedVaultName: string | null = null;
   private refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private unloading = false;
@@ -190,12 +197,34 @@ export default class ObsidianMcpPlugin extends Plugin {
     return this.client;
   }
 
+  getConnectionSummary(): ConnectionBadgeInfo {
+    const mode: "local" | "remote" =
+      !Platform.isDesktopApp || this.settings.connectionMode === "remote" ? "remote" : "local";
+    const vaultName =
+      this.connectedVaultName ?? (mode === "local" ? this.app.vault.getName() : undefined);
+    return formatConnectionBadge({
+      mode,
+      remoteUrl: this.settings.remoteUrl,
+      state: this.client?.getState() ?? "disconnected",
+      vaultName,
+    });
+  }
+
+  setConnectedVaultName(name: string | null): void {
+    const normalized = name?.trim() || null;
+    if (this.connectedVaultName === normalized) return;
+    this.connectedVaultName = normalized;
+    this.updateStatusBar();
+  }
+
   async reconnectClient(): Promise<BaseMcpClient> {
+    this.connectedVaultName = null;
     if (this.client) {
       await this.client.stop();
       this.client = null;
     }
     this.reconnectAttempts = 0;
+    this.updateStatusBar();
     return this.ensureClient();
   }
 
@@ -295,6 +324,14 @@ export default class ObsidianMcpPlugin extends Plugin {
       this.updateStatusBar();
       return;
     }
+    if (this.connectedVaultName === null) {
+      try {
+        const statsRes = await this.client.vaultStats();
+        this.connectedVaultName = statsRes.stats?.vault_name ?? null;
+      } catch {
+        // Ignore vaultStats errors so timer status still updates.
+      }
+    }
     try {
       const res = await this.client.callTool<{ active_task?: TaskDto }>("tasks_and_reminders", {
         action: "active_timer",
@@ -309,20 +346,17 @@ export default class ObsidianMcpPlugin extends Plugin {
   private updateStatusBar(): void {
     if (!this.statusBarEl) return;
     const state = this.client?.getState() ?? "disconnected";
+    const summary = this.getConnectionSummary();
     if (state === "connected" && this.activeTask) {
       const secs = effectiveActiveSecs(this.activeTask, Date.now());
-      this.statusBarEl.setText(`⏱ ${this.activeTask.title} (${formatDurationSecs(secs)})`);
-      return;
-    }
-    if (state === "connected") {
-      this.statusBarEl.setText("MCP ● Ready");
-    } else if (state === "connecting") {
-      this.statusBarEl.setText("MCP ◐ Connecting");
-    } else if (state === "error") {
-      this.statusBarEl.setText("MCP ✕ Error");
+      const suffix = summary.mode === "remote" ? `Remote (${summary.shortHost})` : "Local";
+      this.statusBarEl.setText(`⏱ ${this.activeTask.title} (${formatDurationSecs(secs)}) · ${suffix}`);
     } else {
-      this.statusBarEl.setText("MCP ○ Idle");
+      this.statusBarEl.setText(summary.statusBarText);
     }
+    this.statusBarEl.setAttr("title", summary.tooltip);
+    this.statusBarEl.toggleClass("omcp-statusbar-remote", summary.mode === "remote");
+    this.statusBarEl.toggleClass("omcp-statusbar-local", summary.mode === "local");
   }
 
   private async activateLeaf(viewType: string): Promise<WorkspaceLeaf> {

@@ -183,6 +183,12 @@ export class KanbanBoardView extends ItemView {
     const header = root.createDiv({ cls: "omcp-toolbar" });
     const titleWrap = header.createDiv({ cls: "omcp-toolbar-title" });
     titleWrap.createSpan({ cls: "omcp-title-text", text: "Kanban Board" });
+    const conn = this.plugin.getConnectionSummary();
+    titleWrap.createSpan({
+      cls: conn.mode === "remote" ? "omcp-badge omcp-badge-remote" : "omcp-badge omcp-badge-local",
+      text: conn.pillText,
+      attr: { title: conn.tooltip },
+    });
     const visibleTasks = this.filteredTasks();
     const countBadge = titleWrap.createSpan({
       cls: "omcp-badge omcp-badge-muted",

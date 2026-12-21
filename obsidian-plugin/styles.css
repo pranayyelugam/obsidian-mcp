@@ -192,6 +192,18 @@
   color: var(--text-muted);
 }
 
+.omcp-badge-remote {
+  color: var(--color-blue);
+  border-color: color-mix(in srgb, var(--color-blue) 45%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--color-blue) 12%, var(--background-secondary));
+}
+
+.omcp-badge-local {
+  color: var(--color-green);
+  border-color: color-mix(in srgb, var(--color-green) 40%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--color-green) 10%, var(--background-secondary));
+}
+
 .omcp-error-banner {
   display: flex;
   align-items: center;
@@ -926,6 +938,11 @@
 
 .omcp-statusbar {
   cursor: pointer;
+}
+
+.omcp-statusbar-remote {
+  color: var(--color-blue);
+  font-weight: 600;
 }
 
 /* Settings: Optional Remote Hub Add-On */

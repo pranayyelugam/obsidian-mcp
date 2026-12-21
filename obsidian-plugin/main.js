@@ -273,6 +273,74 @@ function splitInlineCodeSegments(text) {
   }
   return segments;
 }
+function extractShortHost(remoteUrl) {
+  const raw = (remoteUrl ?? "").trim();
+  if (!raw)
+    return "hub";
+  try {
+    const parsed = new URL(raw);
+    const hostname = parsed.hostname.trim();
+    if (!hostname)
+      return "hub";
+    if (hostname.toLowerCase().endsWith(".ts.net")) {
+      const firstLabel = hostname.split(".")[0]?.trim();
+      return firstLabel || "hub";
+    }
+    return hostname;
+  } catch {
+    return "hub";
+  }
+}
+function connectionStateGlyph(state) {
+  switch (state) {
+    case "connected":
+      return "●";
+    case "connecting":
+      return "◐";
+    case "error":
+      return "✕";
+    default:
+      return "○";
+  }
+}
+function formatConnectionBadge(opts) {
+  const glyph = connectionStateGlyph(opts.state);
+  const vaultName = opts.vaultName?.trim() || undefined;
+  if (opts.mode === "remote") {
+    const shortHost = extractShortHost(opts.remoteUrl);
+    const cleanUrl = (opts.remoteUrl ?? "").trim();
+    let safeUrl = "";
+    if (cleanUrl) {
+      try {
+        const parsed = new URL(cleanUrl);
+        parsed.username = "";
+        parsed.password = "";
+        safeUrl = parsed.toString();
+      } catch {
+        safeUrl = cleanUrl;
+      }
+    }
+    const tooltipParts = ["Remote Streamable HTTP hub"];
+    if (safeUrl)
+      tooltipParts.push(safeUrl);
+    if (vaultName)
+      tooltipParts.push(`Vault: ${vaultName}`);
+    return {
+      mode: "remote",
+      shortHost,
+      pillText: vaultName ? `\uD83C\uDF10 Remote · ${shortHost} (${vaultName})` : `\uD83C\uDF10 Remote · ${shortHost}`,
+      statusBarText: `MCP ${glyph} Remote (${shortHost})`,
+      tooltip: tooltipParts.join(" · ")
+    };
+  }
+  return {
+    mode: "local",
+    shortHost: "",
+    pillText: vaultName ? `\uD83D\uDCBB Local · ${vaultName}` : "\uD83D\uDCBB Local",
+    statusBarText: `MCP ${glyph} Local`,
+    tooltip: vaultName ? `Local obsidian-mcp (stdio) · Vault: ${vaultName}` : "Local obsidian-mcp (stdio)"
+  };
+}
 
 // src/modals.ts
 var import_obsidian = require("obsidian");
@@ -1867,6 +1935,9 @@ class WorkspaceDashboardView extends import_obsidian3.ItemView {
         client.listReminders(100)
       ]);
       this.vaultStats = overviewRes.stats ?? null;
+      if (this.vaultStats?.vault_name) {
+        this.plugin.setConnectedVaultName(this.vaultStats.vault_name);
+      }
       this.storeStats = storeRes.stats ?? null;
       this.briefing = briefingRes.daily_briefing ?? null;
       this.spaces = spacesRes.spaces ?? [];
@@ -1914,6 +1985,12 @@ class WorkspaceDashboardView extends import_obsidian3.ItemView {
     titleWrap.createSpan({
       cls: "omcp-title-text",
       text: this.vaultStats ? `Workspace: ${this.vaultStats.vault_name}` : "Workspace Dashboard"
+    });
+    const conn = this.plugin.getConnectionSummary();
+    titleWrap.createSpan({
+      cls: conn.mode === "remote" ? "omcp-badge omcp-badge-remote" : "omcp-badge omcp-badge-local",
+      text: conn.pillText,
+      attr: { title: conn.tooltip }
     });
     if (this.vaultStats) {
       titleWrap.createSpan({
@@ -2610,6 +2687,12 @@ class GraphExplorerView extends import_obsidian4.ItemView {
     const header = root.createDiv({ cls: "omcp-toolbar" });
     const titleWrap = header.createDiv({ cls: "omcp-toolbar-title" });
     titleWrap.createSpan({ cls: "omcp-title-text", text: "Knowledge Graph" });
+    const conn = this.plugin.getConnectionSummary();
+    titleWrap.createSpan({
+      cls: conn.mode === "remote" ? "omcp-badge omcp-badge-remote" : "omcp-badge omcp-badge-local",
+      text: conn.pillText,
+      attr: { title: conn.tooltip }
+    });
     if (this.graphData) {
       let badgeText = "";
       if (this.mode === "hubs") {
@@ -3068,6 +3151,12 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     const header = root.createDiv({ cls: "omcp-toolbar" });
     const titleWrap = header.createDiv({ cls: "omcp-toolbar-title" });
     titleWrap.createSpan({ cls: "omcp-title-text", text: "Kanban Board" });
+    const conn = this.plugin.getConnectionSummary();
+    titleWrap.createSpan({
+      cls: conn.mode === "remote" ? "omcp-badge omcp-badge-remote" : "omcp-badge omcp-badge-local",
+      text: conn.pillText,
+      attr: { title: conn.tooltip }
+    });
     const visibleTasks = this.filteredTasks();
     const countBadge = titleWrap.createSpan({
       cls: "omcp-badge omcp-badge-muted",
@@ -3479,6 +3568,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
   client = null;
   statusBarEl = null;
   activeTask = null;
+  connectedVaultName = null;
   refreshDebounceTimer = null;
   reconnectAttempts = 0;
   unloading = false;
@@ -3623,12 +3713,31 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     }
     return this.client;
   }
+  getConnectionSummary() {
+    const mode = !import_obsidian6.Platform.isDesktopApp || this.settings.connectionMode === "remote" ? "remote" : "local";
+    const vaultName = this.connectedVaultName ?? (mode === "local" ? this.app.vault.getName() : undefined);
+    return formatConnectionBadge({
+      mode,
+      remoteUrl: this.settings.remoteUrl,
+      state: this.client?.getState() ?? "disconnected",
+      vaultName
+    });
+  }
+  setConnectedVaultName(name) {
+    const normalized = name?.trim() || null;
+    if (this.connectedVaultName === normalized)
+      return;
+    this.connectedVaultName = normalized;
+    this.updateStatusBar();
+  }
   async reconnectClient() {
+    this.connectedVaultName = null;
     if (this.client) {
       await this.client.stop();
       this.client = null;
     }
     this.reconnectAttempts = 0;
+    this.updateStatusBar();
     return this.ensureClient();
   }
   createClient() {
@@ -3708,6 +3817,12 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
       this.updateStatusBar();
       return;
     }
+    if (this.connectedVaultName === null) {
+      try {
+        const statsRes = await this.client.vaultStats();
+        this.connectedVaultName = statsRes.stats?.vault_name ?? null;
+      } catch {}
+    }
     try {
       const res = await this.client.callTool("tasks_and_reminders", {
         action: "active_timer"
@@ -3722,20 +3837,17 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     if (!this.statusBarEl)
       return;
     const state = this.client?.getState() ?? "disconnected";
+    const summary = this.getConnectionSummary();
     if (state === "connected" && this.activeTask) {
       const secs = effectiveActiveSecs(this.activeTask, Date.now());
-      this.statusBarEl.setText(`⏱ ${this.activeTask.title} (${formatDurationSecs(secs)})`);
-      return;
-    }
-    if (state === "connected") {
-      this.statusBarEl.setText("MCP ● Ready");
-    } else if (state === "connecting") {
-      this.statusBarEl.setText("MCP ◐ Connecting");
-    } else if (state === "error") {
-      this.statusBarEl.setText("MCP ✕ Error");
+      const suffix = summary.mode === "remote" ? `Remote (${summary.shortHost})` : "Local";
+      this.statusBarEl.setText(`⏱ ${this.activeTask.title} (${formatDurationSecs(secs)}) · ${suffix}`);
     } else {
-      this.statusBarEl.setText("MCP ○ Idle");
+      this.statusBarEl.setText(summary.statusBarText);
     }
+    this.statusBarEl.setAttr("title", summary.tooltip);
+    this.statusBarEl.toggleClass("omcp-statusbar-remote", summary.mode === "remote");
+    this.statusBarEl.toggleClass("omcp-statusbar-local", summary.mode === "local");
   }
   async activateLeaf(viewType) {
     const existing = this.app.workspace.getLeavesOfType(viewType);

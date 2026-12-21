@@ -366,3 +366,89 @@ export function splitInlineCodeSegments(text: string): Array<{ text: string; cod
   }
   return segments;
 }
+
+export interface ConnectionBadgeInfo {
+  mode: "local" | "remote";
+  shortHost: string;
+  pillText: string;
+  statusBarText: string;
+  tooltip: string;
+}
+
+function extractShortHost(remoteUrl?: string): string {
+  const raw = (remoteUrl ?? "").trim();
+  if (!raw) return "hub";
+  try {
+    const parsed = new URL(raw);
+    const hostname = parsed.hostname.trim();
+    if (!hostname) return "hub";
+    if (hostname.toLowerCase().endsWith(".ts.net")) {
+      const firstLabel = hostname.split(".")[0]?.trim();
+      return firstLabel || "hub";
+    }
+    return hostname;
+  } catch {
+    return "hub";
+  }
+}
+
+function connectionStateGlyph(state?: string): string {
+  switch (state) {
+    case "connected":
+      return "●";
+    case "connecting":
+      return "◐";
+    case "error":
+      return "✕";
+    default:
+      return "○";
+  }
+}
+
+/** Format Live Local vs. Remote connection badge text, status bar text, and tooltip (never includes tokens). */
+export function formatConnectionBadge(opts: {
+  mode: "local" | "remote";
+  remoteUrl?: string;
+  state?: string;
+  vaultName?: string;
+}): ConnectionBadgeInfo {
+  const glyph = connectionStateGlyph(opts.state);
+  const vaultName = opts.vaultName?.trim() || undefined;
+
+  if (opts.mode === "remote") {
+    const shortHost = extractShortHost(opts.remoteUrl);
+    const cleanUrl = (opts.remoteUrl ?? "").trim();
+    let safeUrl = "";
+    if (cleanUrl) {
+      try {
+        const parsed = new URL(cleanUrl);
+        // Strip any accidental userinfo while preserving protocol/host/port/path
+        parsed.username = "";
+        parsed.password = "";
+        safeUrl = parsed.toString();
+      } catch {
+        safeUrl = cleanUrl;
+      }
+    }
+    const tooltipParts = ["Remote Streamable HTTP hub"];
+    if (safeUrl) tooltipParts.push(safeUrl);
+    if (vaultName) tooltipParts.push(`Vault: ${vaultName}`);
+    return {
+      mode: "remote",
+      shortHost,
+      pillText: vaultName ? `🌐 Remote · ${shortHost} (${vaultName})` : `🌐 Remote · ${shortHost}`,
+      statusBarText: `MCP ${glyph} Remote (${shortHost})`,
+      tooltip: tooltipParts.join(" · "),
+    };
+  }
+
+  return {
+    mode: "local",
+    shortHost: "",
+    pillText: vaultName ? `💻 Local · ${vaultName}` : "💻 Local",
+    statusBarText: `MCP ${glyph} Local`,
+    tooltip: vaultName
+      ? `Local obsidian-mcp (stdio) · Vault: ${vaultName}`
+      : "Local obsidian-mcp (stdio)",
+  };
+}

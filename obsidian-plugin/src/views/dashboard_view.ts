@@ -110,6 +110,9 @@ export class WorkspaceDashboardView extends ItemView {
         ]);
 
       this.vaultStats = overviewRes.stats ?? null;
+      if (this.vaultStats?.vault_name) {
+        this.plugin.setConnectedVaultName(this.vaultStats.vault_name);
+      }
       this.storeStats = storeRes.stats ?? null;
       this.briefing = briefingRes.daily_briefing ?? null;
       this.spaces = spacesRes.spaces ?? [];
@@ -160,6 +163,12 @@ export class WorkspaceDashboardView extends ItemView {
     titleWrap.createSpan({
       cls: "omcp-title-text",
       text: this.vaultStats ? `Workspace: ${this.vaultStats.vault_name}` : "Workspace Dashboard",
+    });
+    const conn = this.plugin.getConnectionSummary();
+    titleWrap.createSpan({
+      cls: conn.mode === "remote" ? "omcp-badge omcp-badge-remote" : "omcp-badge omcp-badge-local",
+      text: conn.pillText,
+      attr: { title: conn.tooltip },
     });
     if (this.vaultStats) {
       titleWrap.createSpan({

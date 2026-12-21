@@ -162,6 +162,12 @@ export class GraphExplorerView extends ItemView {
     const header = root.createDiv({ cls: "omcp-toolbar" });
     const titleWrap = header.createDiv({ cls: "omcp-toolbar-title" });
     titleWrap.createSpan({ cls: "omcp-title-text", text: "Knowledge Graph" });
+    const conn = this.plugin.getConnectionSummary();
+    titleWrap.createSpan({
+      cls: conn.mode === "remote" ? "omcp-badge omcp-badge-remote" : "omcp-badge omcp-badge-local",
+      text: conn.pillText,
+      attr: { title: conn.tooltip },
+    });
 
     if (this.graphData) {
       let badgeText = "";
