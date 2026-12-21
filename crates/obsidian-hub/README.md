@@ -48,8 +48,9 @@ Keep `obsidian-mcp-hub` bound to loopback (`127.0.0.1:8787`) and let Tailscale S
 ./target/release/obsidian-mcp-hub daemon token
 
 # 2. Install & start launchd service (macOS)
+# Keep the hub vault outside ~/Documents/ (e.g. /Users/you/ObsidianVault) so macOS TCC does not block background launchd agents from reading it.
 ./target/release/obsidian-mcp-hub daemon launchd \
-  --vault "/Users/you/Documents/ObsidianVault" \
+  --vault "/Users/you/ObsidianVault" \
   --allowed-host "mac-mini.tail1234.ts.net" \
   --apply
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.obsidian-mcp-hub.server.plist

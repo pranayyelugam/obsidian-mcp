@@ -2440,11 +2440,12 @@ fn reject_hardlinks_if_unix(meta: &Metadata) -> VaultResult<()> {
 fn sync_dir(dir: &Dir) -> VaultResult<()> {
     #[cfg(unix)]
     {
-        let cloned = dir
-            .try_clone()
-            .map_err(|e| map_io_err("clone directory handle for sync", e))?;
-        cloned
-            .into_std_file()
+        // On Linux, `cap_std::fs::Dir` opens handles with `O_PATH`, which rejects
+        // `fsync(2)` with `EBADF`. Opening `.` via `Dir::open` uses `O_RDONLY | O_CLOEXEC`
+        // (no `O_PATH`) inside the capability sandbox so `sync_all()` works on both Linux
+        // and macOS.
+        dir.open(".")
+            .map_err(|e| map_io_err("open directory handle for sync", e))?
             .sync_all()
             .map_err(|e| map_io_err("sync parent directory", e))?;
     }
@@ -3536,5 +3537,15 @@ mod tests {
         jail.write_obsp_store_atomic(b"OBSP-DATA").unwrap();
         let fp = jail.obsp_file_fingerprint().unwrap().unwrap();
         assert_eq!(fp.0, 9);
+    }
+
+    #[test]
+    fn sync_dir_succeeds_on_vault_root_and_subdir() {
+        let (_tmp, jail) = setup_vault();
+        sync_dir(&jail.root).unwrap();
+
+        jail.root.create_dir_all("Nested/Subdir").unwrap();
+        let subdir = jail.root.open_dir("Nested/Subdir").unwrap();
+        sync_dir(&subdir).unwrap();
     }
 }

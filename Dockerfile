@@ -4,6 +4,10 @@ FROM rust:1.89-slim-bookworm AS builder
 
 WORKDIR /src
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
 # Copy workspace manifests and source trees for locked release build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src

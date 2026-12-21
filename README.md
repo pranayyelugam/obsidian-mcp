@@ -3,7 +3,7 @@
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![Unsafe Forbidden](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](#security-and-safety-guarantees)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-blue.svg)](https://modelcontextprotocol.io/)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#contributing--license)
 [![Version](https://img.shields.io/badge/version-0.2.0-informational.svg)](Cargo.toml)
 
 **A fast, local-first, pure-safe-Rust Model Context Protocol (MCP) knowledgebase engine and binary agent workspace for Obsidian vaults.**
@@ -15,13 +15,13 @@
 ## Table of Contents
 
 - [Why obsidian-mcp?](#why-obsidian-mcp)
+- [Setup: Fully Local & Safe vs. Remote Hub](#setup-fully-local--safe-vs-remote-hub)
+  - [Option A: Fully Local & Safe (Step-by-Step)](#option-a-fully-local--safe-step-by-step)
+  - [Option B: Remote Multi-Device Hub (Step-by-Step)](#option-b-remote-multi-device-hub-step-by-step)
 - [Architecture](#architecture)
   - [Module Breakdown](#module-breakdown)
   - [The `.obsp` Binary Workspace Store & CQRS Projections](#the-obsp-binary-workspace-store--cqrs-projections)
-- [Quickstart](#quickstart)
-  - [Build from Source](#build-from-source)
-  - [Configure Any Supported MCP Harness](#configure-any-supported-mcp-harness)
-  - [Optional Local Semantic Embeddings](#optional-local-semantic-embeddings)
+- [Native Obsidian Companion Plugin](#native-obsidian-companion-plugin)
 - [MCP Surface Reference](#mcp-surface-reference)
   - [Read-Only Tools (9)](#read-only-tools-9)
   - [Write Tools (12)](#write-tools-12)
@@ -115,55 +115,149 @@ Designed around a self-describing, footer-indexed single-file binary layout (`OB
 
 ---
 
-## Quickstart
+## Setup: Fully Local & Safe vs. Remote Hub
 
-### Build from Source
+Choose the deployment mode that fits your environment. The core `obsidian-mcp` binary and the optional `obsidian-hub` (`obsidian-mcp-hub`) add-on live in separate crates so single-machine installs never compile or carry network-listening code.
 
-Requires Rust `1.89+` (Edition 2024):
+| Aspect | Option A — Fully Local & Safe (`obsidian-mcp` core) | Option B — Remote Multi-Device Hub (`obsidian-mcp-hub` optional add-on) |
+| :--- | :--- | :--- |
+| **Best for** | Single PC, laptop, & corporate/workstation installs | Mac mini, Linux server, or Docker sharing across devices & mobile |
+| **Transport & sockets** | Pure `stdio`; **zero listening sockets** (`tokio/net`, `getrandom`, `subtle` not compiled in) | Streamable HTTP (`2025-11-25`) loopback-only (`127.0.0.1:8787`) behind Tailscale Serve / Caddy HTTPS |
+| **Runtime network & auth** | Zero runtime network calls; optional `--read-only` mode | 256-bit constant-time bearer auth (`0600` token), `Host`/`Origin` validation, per-IP `429` rate limit, strict HTTP security headers |
+| **Obsidian Companion Plugin** | Runs locally over `stdio` (`MCP ● Local` badge) | Runs in Remote HTTP mode on desktop & iOS/Android (`MCP ● Remote (<host>)` badge) |
 
-```bash
-git clone https://github.com/pranayyelugam/obsidian-mcp.git
-cd obsidian-mcp
-cargo build --release --offline
+### Option A: Fully Local & Safe (Step-by-Step)
 
-# Or build a fat-LTO shipping binary:
-cargo build --profile dist --offline
-```
+**Prerequisites**: Rust `1.89+` (Edition 2024).
 
-The release binary is placed at `target/release/obsidian-mcp`. Install onto your `PATH` if desired:
+1. **Build ONLY the socket-free core binary**:
 
-```bash
-cargo install --path . --offline
-```
+   ```bash
+   git clone https://github.com/pranayyelugam/obsidian-mcp.git
+   cd obsidian-mcp
+   cargo build --release --locked -p obsidian-mcp
 
-### Configure Any Supported MCP Harness
+   # Optional: fat-LTO shipping binary or install onto your PATH
+   cargo build --profile dist --locked -p obsidian-mcp
+   cargo install --path . --locked
+   ```
 
-Generate and apply configuration automatically for your coding agent or desktop client:
+   Verify that no remote/hub flags are compiled into the core binary:
 
-```bash
-# Inspect generated config without modifying files
-obsidian-mcp init claude-code --vault /path/to/Vault
+   ```bash
+   ./target/release/obsidian-mcp --help | grep -E -- '(--http|daemon|--url|--remote-url|tailscale)' \
+     || echo "OK: zero remote/hub flags in core obsidian-mcp"
+   ```
 
-# Apply directly to the harness configuration
-obsidian-mcp init cursor --vault /path/to/Vault --apply
-```
+2. **(Optional) Download a local static embedding model**:
 
-Add `--read-only` to hide all 12 mutating tools from `tools/list` and enforce strict read-only guarantees.
+   Zero-network **BM25F + Bloom + Personalized PageRank** works out of the box with no model files. To add SIMD-accelerated local semantic similarity (powered purely in Rust via `model2vec-rs` + `pulp`), download one of the bundled presets (runtime `serve` remains strictly offline):
 
-### Optional Local Semantic Embeddings
+   ```bash
+   obsidian-mcp model download --model potion-base-8m
+   # Or higher-precision 32M retrieval preset (auto-preferred when both are installed)
+   obsidian-mcp model download --model potion-retrieval-32m
 
-`obsidian-mcp` works out of the box using BM25F + Bloom + Personalized PageRank with zero model files required. To enable SIMD-accelerated local semantic similarity (powered purely in Rust via `model2vec-rs` + `pulp`), download one of the bundled presets:
+   obsidian-mcp model status
+   ```
 
-```bash
-# Default ultra-lightweight 8M static embedding model
-obsidian-mcp model download --model potion-base-8m
+3. **Configure any of the 11 local MCP harnesses**:
 
-# Or higher-precision 32M retrieval preset (auto-preferred when both are installed)
-obsidian-mcp model download --model potion-retrieval-32m
+   ```bash
+   # Dry run: inspect generated config without modifying files
+   obsidian-mcp init claude-code --vault /path/to/Vault
 
-# Verify installed model status
-obsidian-mcp model status
-```
+   # Apply directly to the harness configuration
+   obsidian-mcp init claude-code --vault /path/to/Vault --apply
+
+   # Optional: hide all 12 write tools and enforce strict read-only guarantees
+   obsidian-mcp init claude-code --vault /path/to/Vault --read-only --apply
+   ```
+
+4. **(Optional) Build & install the Obsidian Companion Plugin in pure local `stdio` mode**:
+
+   ```bash
+   (cd obsidian-plugin && bun run build)
+   ./target/release/obsidian-mcp plugin install --vault /path/to/Vault --enable
+   ```
+
+5. **Work-PC Safety Checklist**:
+   - **Zero open ports or listening sockets**: `obsidian-mcp` uses `stdio` only (`tokio/net` is excluded from the core crate).
+   - **No background daemon & no Tailscale**: The MCP host spawns `obsidian-mcp` only for active sessions.
+   - **Capability-jailed vault**: All reads/writes route through `cap-std` with `FollowSymlinks::No` and lexical/Unicode/secret path gating.
+   - **Safe mutations & undo**: Deletions soft-delete to `.trash/` by default with `manage_trash` restore, and writes require `expected_hash`.
+   - **Memory safety**: `#![forbid(unsafe_code)]` across core and server crates.
+
+### Option B: Remote Multi-Device Hub (Step-by-Step)
+
+1. **Build the optional hub add-on**:
+
+   ```bash
+   cargo build --release --locked -p obsidian-hub
+   ```
+
+2. **Generate a `0600` 256-bit HTTP bearer token**:
+
+   ```bash
+   ./target/release/obsidian-mcp-hub daemon token
+   ```
+
+3. **Start the hub daemon safely** (pick one host path):
+
+   - **macOS `launchd` + Tailscale Serve** (place the hub vault at `/Users/you/ObsidianVault`, outside `~/Documents/`, so macOS TCC does not block background `launchd` agents from reading the vault):
+
+     ```bash
+     ./target/release/obsidian-mcp-hub daemon launchd \
+       --vault "/Users/you/ObsidianVault" \
+       --allowed-host "mac-mini.tail1234.ts.net" \
+       --apply
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.obsidian-mcp-hub.server.plist
+     tailscale serve --bg http://127.0.0.1:8787
+     ```
+
+   - **Linux `systemd --user` + Tailscale Serve**:
+
+     ```bash
+     ./target/release/obsidian-mcp-hub daemon systemd \
+       --vault "/srv/obsidian/vault" \
+       --allowed-host "<tailnet-host>" \
+       --apply
+     systemctl --user enable --now obsidian-mcp-hub.service
+     loginctl enable-linger "$USER"
+     tailscale serve --bg http://127.0.0.1:8787
+     ```
+
+   - **Rootless Distroless Docker + Seccomp**:
+
+     Use [`deploy/docker/docker-compose.yml`](deploy/docker/docker-compose.yml) to run `gcr.io/distroless/cc-debian12:nonroot` (`65532:65532`) with a read-only root filesystem, `cap_drop: [ALL]`, `no-new-privileges:true`, and the seccomp profile in [`deploy/docker/seccomp-obsidian-hub.json`](deploy/docker/seccomp-obsidian-hub.json).
+
+4. **Wire remote AI harnesses**:
+
+   Export your token in your shell profile (`~/.zshrc` / `~/.bashrc`), then generate and apply the remote config (note that `claude-code` automatically emits `"type": "http"`):
+
+   ```bash
+   export OBSIDIAN_MCP_TOKEN="omcp_..."
+   obsidian-mcp-hub init claude-code --url https://<tailnet-host>/mcp --apply
+   ```
+
+5. **Connect the Obsidian Companion Plugin on Desktop & Mobile**:
+
+   ```bash
+   (cd obsidian-plugin && bun run build)
+   ./target/release/obsidian-mcp-hub plugin install \
+     --vault /path/to/Vault \
+     --remote-url https://<tailnet-host>/mcp \
+     --enable
+   ```
+
+   - **Exclude `.obsidian-mcp/` from note sync** (Obsidian Sync or LiveSync) so `store.obsp` has one canonical writer on the hub.
+   - Verify the live status bar badge reads `MCP ● Remote (<host>)` on desktop and iOS/Android.
+
+6. **Further Reading**:
+   - [`docs/HOSTING.md`](docs/HOSTING.md) — Complete Mac mini, Linux VPC, mobile setup, and `restic` backup runbook
+   - [`crates/obsidian-hub/README.md`](crates/obsidian-hub/README.md) — Hub crate CLI reference and Tailscale Serve details
+   - [`deploy/README.md`](deploy/README.md) — Hardened Docker, Packer AWS AMI, and append-only `restic` deployments
+   - [`SECURITY.md`](SECURITY.md) — Defense-in-depth architecture and threat model
 
 ---
 
@@ -246,20 +340,12 @@ Running `obsidian-mcp` with no subcommand (or `obsidian-mcp serve`) launches the
 
 ---
 
-## Native Obsidian Companion Plugin & Optional Remote Hub
+## Native Obsidian Companion Plugin
 
-An Obsidian companion plugin lives in [`obsidian-plugin/`](obsidian-plugin/README.md). On desktop it defaults to **100% local `stdio`** against `obsidian-mcp` (zero open ports) for drag-and-drop Kanban boards, live task timers, bi-temporal scratchpads, hybrid search, reminders, and interactive graph exploration inside Obsidian:
+An Obsidian companion plugin lives in [`obsidian-plugin/`](obsidian-plugin/README.md), bringing drag-and-drop Kanban boards, live task timers, bi-temporal scratchpads, hybrid search, reminders, and interactive graph exploration directly inside Obsidian:
 
-```bash
-# 1. Build the companion plugin bundle (requires Bun, zero npm install)
-(cd obsidian-plugin && bun run build)
-
-# 2. Build the pure local-first Rust binary and install + enable the plugin in your vault
-cargo build --offline --release
-./target/release/obsidian-mcp plugin install --vault /path/to/Vault --enable
-```
-
-If you optionally want **one canonical remote hub** (Mac mini + Tailscale Serve + hourly VPC backup) shared by mobile devices and remote AI harnesses over Streamable HTTP (`2025-11-25`), build the [`crates/obsidian-hub`](crates/obsidian-hub/README.md) add-on crate (`obsidian-mcp-hub`) and follow the step-by-step runbook in [`docs/HOSTING.md`](docs/HOSTING.md).
+- **Desktop local `stdio` mode** (`MCP ● Local` badge): Zero open ports—follow [Option A: Fully Local & Safe](#option-a-fully-local--safe-step-by-step).
+- **Desktop & mobile Remote HTTP mode** (`MCP ● Remote (<host>)` badge): Connects to `obsidian-mcp-hub` over Tailscale/HTTPS—follow [Option B: Remote Multi-Device Hub](#option-b-remote-multi-device-hub-step-by-step) and [`docs/HOSTING.md`](docs/HOSTING.md).
 
 ---
 

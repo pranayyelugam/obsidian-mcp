@@ -29,7 +29,6 @@ allow = [
     "MPL-2.0",
     "CDLA-Permissive-2.0",
     "BSL-1.0",
-    "OpenSSL",
     "CC0-1.0",
     "Unlicense",
 ]
@@ -37,6 +36,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

@@ -59,9 +59,11 @@ cargo build --offline --release
 
 Replace `<VAULT_PATH>` and `<TAILNET_HOST>` (your Mac mini's Tailscale MagicDNS hostname, e.g. `mac-mini.tail1234.ts.net`):
 
+> **macOS TCC note**: Keep the hub vault outside `~/Documents/` (for example `/Users/you/ObsidianVault`) because macOS TCC blocks background `launchd` agents from reading `~/Documents/` and can cause startup hangs.
+
 ```bash
 ./target/release/obsidian-mcp-hub daemon launchd \
-  --vault "/Users/you/Documents/ObsidianVault" \
+  --vault "/Users/you/ObsidianVault" \
   --allowed-host "mac-mini.tail1234.ts.net" \
   --apply
 
@@ -132,7 +134,7 @@ Markdown/Excalidraw files still sync to each device via either **Obsidian Sync**
    ```bash
    (cd obsidian-plugin && bun run build)
    ./target/release/obsidian-mcp-hub plugin install \
-     --vault "/Users/you/Documents/ObsidianVault" \
+     --vault "/Users/you/ObsidianVault" \
      --remote-url "https://mac-mini.tail1234.ts.net/mcp" \
      --enable
    ```
@@ -154,7 +156,7 @@ Use your VPC as an encrypted off-site backup target over Tailscale (`sftp:` / `r
 export RESTIC_REPOSITORY="sftp:backup@vpc.tail1234.ts.net:/var/backups/obsidian-restic"
 export RESTIC_PASSWORD_FILE="$HOME/.config/obsidian-mcp/restic-pass"
 
-restic backup "/Users/you/Documents/ObsidianVault" --exclude ".obsidian-mcp/*.tmp*"
+restic backup "/Users/you/ObsidianVault" --exclude ".obsidian-mcp/*.tmp*"
 restic forget --keep-hourly 24 --keep-daily 14 --keep-weekly 8 --prune
 ```
 
