@@ -984,33 +984,32 @@
 }
 
 /* Workspace-wide Local vs. Remote indicators */
-.omcp-mode-remote .workspace-split.mod-root {
-  border-top: 2px solid var(--color-blue);
-}
-
-.omcp-mode-remote.omcp-mode-offline .workspace-split.mod-root {
-  border-top-color: var(--color-orange);
-}
-
 .omcp-workspace-banner {
-  padding: 4px 12px;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 28px;
+  padding: 3px 12px;
+  line-height: 1.2;
   font-size: var(--font-ui-smaller);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  border-top: 2px solid var(--color-blue);
   border-bottom: 1px solid var(--background-modifier-border);
   flex: 0 0 auto;
 }
 
 .omcp-banner-remote-mirrored {
+  border-top-color: var(--color-blue);
   background: color-mix(in srgb, var(--color-blue) 12%, var(--background-secondary));
   border-bottom-color: color-mix(in srgb, var(--color-blue) 35%, var(--background-modifier-border));
 }
 
 .omcp-banner-remote-metadata-only,
 .omcp-banner-remote-offline {
+  border-top-color: var(--color-orange);
   background: color-mix(in srgb, var(--color-orange) 14%, var(--background-secondary));
   border-bottom-color: color-mix(in srgb, var(--color-orange) 40%, var(--background-modifier-border));
 }

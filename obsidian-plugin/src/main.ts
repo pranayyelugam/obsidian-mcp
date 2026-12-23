@@ -574,16 +574,14 @@ export default class ObsidianMcpPlugin extends Plugin {
     document.body.classList.toggle("omcp-mode-offline", info.variant === "remote-offline");
 
     if (info.showBanner) {
-      const host =
-        document.querySelector(".workspace-split.mod-root") ??
-        document.querySelector(".workspace");
-      if (host) {
+      const mainContainer = document.querySelector(".horizontal-main-container");
+      if (mainContainer?.parentElement) {
         if (!this.workspaceBannerEl) {
           this.workspaceBannerEl = document.createElement("div");
           this.workspaceBannerEl.className = "omcp-workspace-banner";
         }
-        if (this.workspaceBannerEl.parentElement !== host) {
-          host.prepend(this.workspaceBannerEl);
+        if (this.workspaceBannerEl.nextElementSibling !== mainContainer) {
+          mainContainer.before(this.workspaceBannerEl);
         }
         this.workspaceBannerEl.classList.remove(
           "omcp-banner-remote-mirrored",
@@ -625,6 +623,9 @@ export default class ObsidianMcpPlugin extends Plugin {
 
         actionsEl.append(pullBtn, dashBtn);
         this.workspaceBannerEl.append(labelBtn, actionsEl);
+      } else if (this.workspaceBannerEl) {
+        this.workspaceBannerEl.remove();
+        this.workspaceBannerEl = null;
       }
     } else if (this.workspaceBannerEl) {
       this.workspaceBannerEl.remove();
