@@ -1,5 +1,6 @@
 import { Notice, Platform, PluginSettingTab, Setting, type App } from "obsidian";
 import type ObsidianMcpPlugin from "./main";
+import { McpHttpClient } from "./protocol";
 
 export type ConnectionMode = "local" | "remote";
 
@@ -7,6 +8,7 @@ export interface ObsidianMcpSettings {
   connectionMode: ConnectionMode;
   remoteUrl: string;
   remoteToken: string;
+  pinnedServerPubkey: string;
   binaryPath: string;
   autoSyncProjections: boolean;
   showReminderToasts: boolean;
@@ -22,6 +24,7 @@ export const DEFAULT_SETTINGS: ObsidianMcpSettings = {
   connectionMode: Platform.isDesktopApp ? "local" : "remote",
   remoteUrl: "",
   remoteToken: "",
+  pinnedServerPubkey: "",
   binaryPath: "",
   autoSyncProjections: true,
   showReminderToasts: true,
@@ -215,6 +218,54 @@ export class ObsidianMcpSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           });
       });
+
+    new Setting(parentEl)
+      .setName("Pinned Server Public Key (Ed25519)")
+      .setDesc(
+        "Optional 64-char hex Ed25519 public key for zero-trust server identity pinning (verified on every response).",
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder("Optional 64-hex Ed25519 public key")
+          .setValue(this.plugin.settings.pinnedServerPubkey)
+          .onChange(async (value) => {
+            this.plugin.settings.pinnedServerPubkey = value.trim().toLowerCase();
+            await this.plugin.saveSettings();
+          }),
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Verify & Pin Server Key").onClick(async () => {
+          btn.setDisabled(true);
+          btn.setButtonText("Verifying...");
+          try {
+            const probe = new McpHttpClient({
+              serverUrl: this.plugin.settings.remoteUrl,
+              authToken: this.plugin.settings.remoteToken,
+              pinnedServerPubkey: "",
+            });
+            const res = await probe.verifyHealthAndIdentity();
+            if (!res.proofVerified || res.serverPublicKey.length !== 64) {
+              throw new Error(
+                "Hub did not return a valid signed Ed25519 server identity proof.",
+              );
+            }
+            this.plugin.settings.pinnedServerPubkey = res.serverPublicKey;
+            await this.plugin.saveSettings();
+            new Notice(
+              `Pinned Ed25519 server key: key:${res.serverKeyId.slice(0, 8)} (TLS=${res.tlsEnabled}, mTLS=${res.mtlsEnabled})`,
+              6000,
+            );
+            await this.plugin.reconnectClient();
+            this.display();
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            new Notice(`Failed to verify & pin server key: ${msg}`, 7000);
+          } finally {
+            btn.setDisabled(false);
+            btn.setButtonText("Verify & Pin Server Key");
+          }
+        }),
+      );
 
     new Setting(parentEl).setName("Offline Mirror (Pull-Only from Hub)").setHeading();
 

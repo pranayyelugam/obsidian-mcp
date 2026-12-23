@@ -11,6 +11,8 @@ use obsidian_core::error::{VaultError, VaultResult};
 use obsidian_core::index::VaultEngine;
 use obsidian_hub::daemon::{DaemonArgs, run_daemon};
 use obsidian_hub::http::{HttpServerConfig, generate_random_hex_token, serve_http};
+use obsidian_hub::identity::{ServerIdentity, default_identity_key_path};
+use obsidian_hub::tls::TlsServerFiles;
 use obsidian_mcp::cli::init::{Harness, InitOptions, run_init_with_options};
 use obsidian_mcp::cli::model::resolve_local_embedder;
 use obsidian_mcp::cli::plugin::{install_plugin, print_plugin_install_output};
@@ -91,6 +93,26 @@ struct HubServeArgs {
     /// Maximum concurrent Streamable HTTP sessions.
     #[arg(long, default_value_t = 32, value_name = "N")]
     max_sessions: usize,
+
+    /// Path to 0600 PKCS#8 Ed25519 server identity key (defaults to `~/.config/obsidian-mcp/identity.ed25519`).
+    #[arg(long, value_name = "PATH")]
+    identity_key_file: Option<PathBuf>,
+
+    /// Require `X-Obsidian-Client-Nonce` + `X-Obsidian-Client-Timestamp` anti-replay headers on `/mcp`.
+    #[arg(long)]
+    require_client_nonce: bool,
+
+    /// Path to PEM TLS 1.3 server certificate chain (`--tls-key` is also required).
+    #[arg(long, value_name = "PATH")]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to `0600` PEM TLS 1.3 server private key (`--tls-cert` is also required).
+    #[arg(long, value_name = "PATH")]
+    tls_key: Option<PathBuf>,
+
+    /// Path to PEM client CA certificate(s) to enforce mTLS (`--tls-cert` and `--tls-key` required).
+    #[arg(long, value_name = "PATH")]
+    tls_client_ca: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -253,6 +275,33 @@ fn load_http_auth_token(args: &HubServeArgs) -> VaultResult<String> {
 }
 
 async fn run_serve(args: HubServeArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let tls = match (&args.tls_cert, &args.tls_key, &args.tls_client_ca) {
+        (Some(cert_path), Some(key_path), client_ca) => Some(TlsServerFiles {
+            cert_path: cert_path.clone(),
+            key_path: key_path.clone(),
+            client_ca_path: client_ca.clone(),
+        }),
+        (None, None, None) => None,
+        (None, None, Some(_)) => {
+            return Err(VaultError::validation(
+                "--tls-client-ca requires both --tls-cert and --tls-key",
+            )
+            .into());
+        }
+        _ => {
+            return Err(VaultError::validation(
+                "--tls-cert and --tls-key must be specified together",
+            )
+            .into());
+        }
+    };
+
+    let identity_path = match args.identity_key_file.clone() {
+        Some(p) => p,
+        None => default_identity_key_path()?,
+    };
+    let identity = Arc::new(ServerIdentity::load_or_create(&identity_path)?);
+
     let auth_token = load_http_auth_token(&args)?;
     let cfg = HttpServerConfig {
         bind_addr: args.http,
@@ -262,6 +311,9 @@ async fn run_serve(args: HubServeArgs) -> Result<(), Box<dyn std::error::Error>>
         allowed_origins: args.allowed_origins.clone(),
         watch_interval_ms: args.watch_interval_ms,
         max_sessions: args.max_sessions,
+        identity: Some(identity),
+        tls,
+        require_client_nonce: args.require_client_nonce,
     };
     cfg.validate()?;
 

@@ -1,4 +1,12 @@
 import {
+  buildServerProofMessage,
+  computeKeyId,
+  extractHostWithoutPort,
+  generateClientNonceHex,
+  hexToBytes,
+  verifyEd25519,
+} from "./crypto";
+import {
   resolveBinaryCandidates,
   type ProjectDto,
   type SpaceDto,
@@ -367,6 +375,18 @@ export abstract class BaseMcpClient {
 
   getLastError(): string | null {
     return this.lastError;
+  }
+
+  getVerifiedServerKeyId(): string | null {
+    return null;
+  }
+
+  getVerifiedServerPubkey(): string | null {
+    return null;
+  }
+
+  isServerIdentityPinned(): boolean {
+    return false;
   }
 
   onNotification(handler: (ev: McpNotificationEvent) => void): () => void {
@@ -1171,6 +1191,7 @@ export interface HttpTransportResponse {
 export interface McpHttpClientOptions {
   serverUrl: string;
   authToken: string;
+  pinnedServerPubkey?: string;
   requestTimeoutMs?: number;
   customRequestFn?: (req: HttpTransportRequest) => Promise<HttpTransportResponse>;
 }
@@ -1242,9 +1263,22 @@ export function validateRemoteServerUrl(rawUrl: string): string {
   throw new Error("Remote MCP URL must begin with https:// (or http://127.0.0.1).");
 }
 
+const MAX_SERVER_PROOF_SKEW_SECS = 120;
+const PROOF_ENCODER = new TextEncoder();
+
+export interface HealthIdentityVerificationResult {
+  vaultStatus: string;
+  serverPublicKey: string;
+  serverKeyId: string;
+  proofVerified: boolean;
+  tlsEnabled: boolean;
+  mtlsEnabled: boolean;
+}
+
 export class McpHttpClient extends BaseMcpClient {
   private readonly serverUrl: string;
   private readonly authToken: string;
+  private readonly pinnedServerPubkey: string;
   private readonly requestTimeoutMs: number;
   private readonly customRequestFn?: (req: HttpTransportRequest) => Promise<HttpTransportResponse>;
   private sessionId: string | null = null;
@@ -1252,13 +1286,189 @@ export class McpHttpClient extends BaseMcpClient {
   private startPromise: Promise<void> | null = null;
   private stopped = true;
   private sseAbort: AbortController | null = null;
+  private verifiedServerPubkey: string | null = null;
+  private verifiedServerKeyId: string | null = null;
+  private serverIdentityPinned = false;
 
   constructor(options: McpHttpClientOptions) {
     super();
     this.serverUrl = validateRemoteServerUrl(options.serverUrl);
     this.authToken = options.authToken.trim();
+    this.pinnedServerPubkey = (options.pinnedServerPubkey ?? "").trim().toLowerCase();
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
     this.customRequestFn = options.customRequestFn;
+  }
+
+  override getVerifiedServerKeyId(): string | null {
+    return this.verifiedServerKeyId;
+  }
+
+  override getVerifiedServerPubkey(): string | null {
+    return this.verifiedServerPubkey;
+  }
+
+  override isServerIdentityPinned(): boolean {
+    return this.serverIdentityPinned;
+  }
+
+  private verifyServerProof(
+    method: string,
+    reqUrl: string,
+    nonce: string,
+    resp: HttpTransportResponse,
+    bodyBytesOverride?: Uint8Array | null,
+  ): { pubkey: string; keyId: string; verified: boolean } {
+    const pubkeyRaw = getHeaderCI(resp.headers, "x-obsidian-server-pubkey")?.trim() ?? "";
+    const keyIdRaw = getHeaderCI(resp.headers, "x-obsidian-server-key-id")?.trim() ?? "";
+    const tsStr = getHeaderCI(resp.headers, "x-obsidian-server-timestamp")?.trim() ?? "";
+    const proofHex = getHeaderCI(resp.headers, "x-obsidian-server-proof")?.trim() ?? "";
+
+    const hasAllHeaders = Boolean(pubkeyRaw && keyIdRaw && tsStr && proofHex);
+    const bodyBytes =
+      bodyBytesOverride !== undefined ? bodyBytesOverride : PROOF_ENCODER.encode(resp.text);
+
+    if (this.pinnedServerPubkey.length > 0) {
+      if (!hasAllHeaders) {
+        throw new Error(
+          "SERVER IDENTITY MISMATCH: server did not return Ed25519 identity proof headers.",
+        );
+      }
+
+      const pubkeyLower = pubkeyRaw.toLowerCase();
+      if (pubkeyLower !== this.pinnedServerPubkey) {
+        throw new Error(
+          `SERVER IDENTITY MISMATCH: expected key ${this.pinnedServerPubkey.slice(0, 12)}..., got ${pubkeyLower.slice(0, 12)}...`,
+        );
+      }
+
+      const tsNum = Number(tsStr);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > MAX_SERVER_PROOF_SKEW_SECS) {
+        throw new Error(
+          "SERVER IDENTITY MISMATCH: server Ed25519 proof timestamp outside +/-120s window.",
+        );
+      }
+
+      const msg = buildServerProofMessage(
+        method,
+        new URL(reqUrl).pathname,
+        extractHostWithoutPort(reqUrl),
+        nonce,
+        tsStr,
+        bodyBytes,
+      );
+
+      let validSig = false;
+      try {
+        validSig = verifyEd25519(hexToBytes(pubkeyLower), msg, hexToBytes(proofHex));
+      } catch {
+        validSig = false;
+      }
+      if (!validSig) {
+        throw new Error(
+          "SERVER IDENTITY MISMATCH: invalid Ed25519 signature over response!",
+        );
+      }
+
+      this.verifiedServerPubkey = pubkeyLower;
+      this.verifiedServerKeyId = keyIdRaw.toLowerCase() || computeKeyId(pubkeyLower);
+      this.serverIdentityPinned = true;
+      return {
+        pubkey: this.verifiedServerPubkey,
+        keyId: this.verifiedServerKeyId,
+        verified: true,
+      };
+    }
+
+    if (hasAllHeaders) {
+      const pubkeyLower = pubkeyRaw.toLowerCase();
+      const tsNum = Number(tsStr);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > MAX_SERVER_PROOF_SKEW_SECS) {
+        throw new Error("Invalid Ed25519 server identity proof timestamp.");
+      }
+
+      const msg = buildServerProofMessage(
+        method,
+        new URL(reqUrl).pathname,
+        extractHostWithoutPort(reqUrl),
+        nonce,
+        tsStr,
+        bodyBytes,
+      );
+
+      let validSig = false;
+      try {
+        validSig = verifyEd25519(hexToBytes(pubkeyLower), msg, hexToBytes(proofHex));
+      } catch {
+        validSig = false;
+      }
+      if (!validSig) {
+        throw new Error("Invalid Ed25519 server identity proof signature.");
+      }
+
+      this.verifiedServerPubkey = pubkeyLower;
+      this.verifiedServerKeyId = keyIdRaw.toLowerCase() || computeKeyId(pubkeyLower);
+      this.serverIdentityPinned = false;
+      return {
+        pubkey: this.verifiedServerPubkey,
+        keyId: this.verifiedServerKeyId,
+        verified: true,
+      };
+    }
+
+    return { pubkey: "", keyId: "", verified: false };
+  }
+
+  async verifyHealthAndIdentity(): Promise<HealthIdentityVerificationResult> {
+    const parsedUrl = new URL(this.serverUrl);
+    if (/\/mcp\/?$/.test(parsedUrl.pathname)) {
+      parsedUrl.pathname = parsedUrl.pathname.replace(/\/mcp\/?$/, "/health");
+    } else if (!parsedUrl.pathname.endsWith("/health")) {
+      parsedUrl.pathname = parsedUrl.pathname.replace(/\/+$/, "") + "/health";
+    }
+    const healthUrl = parsedUrl.toString();
+
+    const nonce = generateClientNonceHex();
+    const ts = String(Math.floor(Date.now() / 1000));
+
+    const resp = await this.sendHttp({
+      url: healthUrl,
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "X-Obsidian-Client-Nonce": nonce,
+        "X-Obsidian-Client-Timestamp": ts,
+      },
+    });
+
+    if (resp.status < 200 || resp.status >= 300) {
+      throw new Error(`HTTP ${resp.status} checking hub /health: ${resp.text}`);
+    }
+
+    const proof = this.verifyServerProof("GET", healthUrl, nonce, resp);
+    const body = JSON.parse(resp.text) as Record<string, unknown>;
+    const bodyPubkey =
+      typeof body.server_public_key === "string"
+        ? body.server_public_key.trim().toLowerCase()
+        : "";
+    const bodyKeyId =
+      typeof body.server_key_id === "string" ? body.server_key_id.trim().toLowerCase() : "";
+
+    if (proof.verified && bodyPubkey && bodyPubkey !== proof.pubkey) {
+      throw new Error(
+        "SERVER IDENTITY MISMATCH: /health JSON server_public_key does not match signed header pubkey.",
+      );
+    }
+
+    return {
+      vaultStatus: typeof body.status === "string" ? body.status : "unknown",
+      serverPublicKey: proof.pubkey || bodyPubkey,
+      serverKeyId: proof.keyId || bodyKeyId,
+      proofVerified: proof.verified,
+      tlsEnabled: Boolean(body.tls_enabled),
+      mtlsEnabled: Boolean(body.mtls_enabled),
+    };
   }
 
   async start(): Promise<void> {
@@ -1277,11 +1487,16 @@ export class McpHttpClient extends BaseMcpClient {
   private async startInternal(): Promise<void> {
     this.stopped = false;
     this.sessionId = null;
+    this.verifiedServerPubkey = null;
+    this.verifiedServerKeyId = null;
+    this.serverIdentityPinned = false;
     this.closeSse();
     this.setState("connecting", null);
 
     try {
       const initId = this.nextId++;
+      const initNonce = generateClientNonceHex();
+      const initTs = String(Math.floor(Date.now() / 1000));
       const initResp = await this.sendHttp({
         url: this.serverUrl,
         method: "POST",
@@ -1289,6 +1504,8 @@ export class McpHttpClient extends BaseMcpClient {
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
           Authorization: `Bearer ${this.authToken}`,
+          "X-Obsidian-Client-Nonce": initNonce,
+          "X-Obsidian-Client-Timestamp": initTs,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -1312,6 +1529,8 @@ export class McpHttpClient extends BaseMcpClient {
         throw new Error(`HTTP ${initResp.status} initializing session: ${initResp.text}`);
       }
 
+      this.verifyServerProof("POST", this.serverUrl, initNonce, initResp);
+
       const sid = getHeaderCI(initResp.headers, "mcp-session-id");
       if (!sid) {
         throw new Error("Server omitted required Mcp-Session-Id response header");
@@ -1324,6 +1543,8 @@ export class McpHttpClient extends BaseMcpClient {
         throw new Error(msg);
       }
 
+      const notifNonce = generateClientNonceHex();
+      const notifTs = String(Math.floor(Date.now() / 1000));
       await this.sendHttp({
         url: this.serverUrl,
         method: "POST",
@@ -1331,6 +1552,8 @@ export class McpHttpClient extends BaseMcpClient {
           "Content-Type": "application/json",
           Authorization: `Bearer ${this.authToken}`,
           "Mcp-Session-Id": sid,
+          "X-Obsidian-Client-Nonce": notifNonce,
+          "X-Obsidian-Client-Timestamp": notifTs,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -1378,12 +1601,16 @@ export class McpHttpClient extends BaseMcpClient {
       let attempt = 0;
       while (!this.stopped && !ac.signal.aborted && this.sessionId === sid) {
         try {
+          const sseNonce = generateClientNonceHex();
+          const sseTs = String(Math.floor(Date.now() / 1000));
           const resp = await fetch(this.serverUrl, {
             method: "GET",
             headers: {
               Accept: "text/event-stream",
               Authorization: `Bearer ${this.authToken}`,
               "Mcp-Session-Id": sid,
+              "X-Obsidian-Client-Nonce": sseNonce,
+              "X-Obsidian-Client-Timestamp": sseTs,
             },
             redirect: "error",
             signal: ac.signal,
@@ -1391,6 +1618,26 @@ export class McpHttpClient extends BaseMcpClient {
           if (!resp.ok || !resp.body) {
             break;
           }
+
+          const sseHeaders: Record<string, string> = {};
+          resp.headers.forEach((v, k) => {
+            sseHeaders[k.toLowerCase()] = v;
+          });
+          try {
+            this.verifyServerProof(
+              "GET",
+              this.serverUrl,
+              sseNonce,
+              { status: resp.status, headers: sseHeaders, text: "" },
+              null,
+            );
+          } catch (proofErr) {
+            const msg = proofErr instanceof Error ? proofErr.message : String(proofErr);
+            this.setState("error", msg);
+            this.closeSse();
+            return;
+          }
+
           attempt = 0;
           const reader = resp.body.getReader();
           const decoder = new TextDecoder();
@@ -1498,6 +1745,8 @@ export class McpHttpClient extends BaseMcpClient {
     }
 
     const id = this.nextId++;
+    const nonce = generateClientNonceHex();
+    const ts = String(Math.floor(Date.now() / 1000));
     const resp = await this.sendHttp({
       url: this.serverUrl,
       method: "POST",
@@ -1506,6 +1755,8 @@ export class McpHttpClient extends BaseMcpClient {
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${this.authToken}`,
         "Mcp-Session-Id": this.sessionId!,
+        "X-Obsidian-Client-Nonce": nonce,
+        "X-Obsidian-Client-Timestamp": ts,
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -1530,6 +1781,16 @@ export class McpHttpClient extends BaseMcpClient {
 
     if (resp.status < 200 || resp.status >= 300) {
       throw new Error(`HTTP ${resp.status} calling ${method}: ${resp.text}`);
+    }
+
+    if (!(resp.status === 202 && resp.text.length === 0)) {
+      try {
+        this.verifyServerProof("POST", this.serverUrl, nonce, resp);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setState("error", msg);
+        throw err;
+      }
     }
 
     const parsed = JSON.parse(resp.text) as Record<string, unknown>;
@@ -1570,6 +1831,8 @@ export class McpHttpClient extends BaseMcpClient {
           headers: {
             Authorization: `Bearer ${this.authToken}`,
             "Mcp-Session-Id": sid,
+            "X-Obsidian-Client-Nonce": generateClientNonceHex(),
+            "X-Obsidian-Client-Timestamp": String(Math.floor(Date.now() / 1000)),
           },
         });
       } catch {

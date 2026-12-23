@@ -207,6 +207,7 @@ export default class ObsidianMcpPlugin extends Plugin {
   async loadSettings(): Promise<void> {
     const raw = (await this.loadData()) as Partial<ObsidianMcpSettings> | null;
     this.settings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
+    this.settings.pinnedServerPubkey = (this.settings.pinnedServerPubkey ?? "").trim().toLowerCase();
     if (!Platform.isDesktopApp) {
       this.settings.connectionMode = "remote";
     }
@@ -381,6 +382,8 @@ export default class ObsidianMcpPlugin extends Plugin {
       remoteUrl: this.settings.remoteUrl,
       state: this.client?.getState() ?? "disconnected",
       vaultName,
+      serverKeyId: this.client?.getVerifiedServerKeyId(),
+      serverIdentityPinned: this.client?.isServerIdentityPinned(),
     });
   }
 
@@ -409,6 +412,7 @@ export default class ObsidianMcpPlugin extends Plugin {
       ? new McpHttpClient({
           serverUrl: this.settings.remoteUrl,
           authToken: this.settings.remoteToken,
+          pinnedServerPubkey: this.settings.pinnedServerPubkey,
         })
       : new McpStdioClient({
           binaryPath: this.settings.binaryPath,
@@ -567,6 +571,8 @@ export default class ObsidianMcpPlugin extends Plugin {
         this.connectedVaultName ?? (mode === "local" ? this.app.vault.getName() : undefined),
       offlineMirrorEnabled: this.settings.offlineMirrorEnabled,
       mirroredFileCount: this.cachedMirrorFileCount,
+      serverKeyId: this.client?.getVerifiedServerKeyId(),
+      serverIdentityPinned: this.client?.isServerIdentityPinned(),
     });
 
     document.body.classList.toggle("omcp-mode-remote", mode === "remote");

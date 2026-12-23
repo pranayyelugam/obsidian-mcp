@@ -26,7 +26,10 @@
 
 ### 3. Remote Streamable HTTP Hub Hardening (`obsidian-mcp-hub`)
 
-- **Loopback-only default**: Refuses non-loopback binds (`0.0.0.0`) unless `--allow-non-loopback` is explicitly supplied; TLS termination is delegated to Tailscale Serve or a reverse proxy on loopback.
+- **Loopback-only default & optional native TLS 1.3 / mTLS**: Refuses non-loopback binds (`0.0.0.0`) unless `--allow-non-loopback` is explicitly supplied. Traffic can be terminated by Tailscale Serve / a local reverse proxy on loopback or directly by `obsidian-mcp-hub` via native `rustls` TLS 1.3-only (`--tls-cert`, `--tls-key`) with optional WebPKI mutual TLS (`--tls-client-ca`). Private keys (`--tls-key`, `--identity-key-file`) are enforced to be `0600` non-symlinks.
+- **Pure-Rust Ed25519 CA & mTLS bundle (`obsidian-mcp-hub daemon tls-init`)**: Generates a local Ed25519 private Root CA, server certificate chain, and client mTLS certificate bundle via `rcgen` (`ca.crt`/`ca.key`, `server.crt`/`server.key`, `client.crt`/`client.key`) with `0600` private key permissions.
+- **Pinned Ed25519 server identity & challenge-response anti-replay**: `obsidian-mcp-hub daemon identity` (or `serve --identity-key-file <PATH>`) manages a `0600` PKCS#8 Ed25519 server identity keypair. Responses attach `X-Obsidian-Server-Pubkey`, `X-Obsidian-Server-Key-Id`, `X-Obsidian-Server-Timestamp`, and `X-Obsidian-Server-Proof` (signing canonical `obsidian-mcp-hub-proof-v1` over method, path, host, `X-Obsidian-Client-Nonce`, server timestamp, and body SHA-256). Enabling `--require-client-nonce` enforces `X-Obsidian-Client-Nonce` + `X-Obsidian-Client-Timestamp` (`±120s` skew, bounded `8192`-entry sliding-window replay guard) on `/mcp`.
+- **Tailscale Tailnet Lock**: Pair with `tailscale lock init` to cryptographically sign your Mac mini's WireGuard node key so peers do not rely solely on Tailscale's control plane.
 - **Constant-time 256-bit Bearer authentication**: Tokens are generated via OS CSPRNG (`getrandom`) into `0600` non-symlink files (checked to be `<= 8 KiB` and `>= 32` characters) and verified via SHA-256 + `subtle::ConstantTimeEq`. Configuration `Debug` output redacts secrets (`[REDACTED]`).
 - **DNS-rebinding & Origin guards**: Every request validates the `Host` header against loopback names and explicit `--allowed-host` entries (`403 Forbidden` otherwise). Browser/WebView `Origin` headers are restricted to `app://obsidian.md`, `capacitor://localhost`, loopback origins, and explicit `--allowed-origin` entries.
 - **HTTP security headers**: All responses emit `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `Cache-Control: no-store`.
@@ -36,6 +39,7 @@
 
 ### 4. Companion Plugin Offline Mirror Hardening
 
+- **1-click Ed25519 server key pinning**: Tap **"Verify & Pin Server Key"** in plugin settings (supported on desktop and iOS/iPadOS WKWebView) to verify `X-Obsidian-Server-Proof` against an `X-Obsidian-Client-Nonce` challenge and pin the hub's Ed25519 public key.
 - **Redirect & credential isolation**: Plugin `fetch` calls enforce `redirect: "error"` so Bearer tokens cannot leak across HTTP redirects, and URLs are stripped of embedded credentials before persisting `mirror-manifest.json`.
 - **Path & size caps**: Rejects mirror paths exceeding 512 characters, targeting dot-prefixed internal directories, or using Windows-reserved filenames, and bounds downloads at 25 MiB per file and 10,000 files total.
 - **Prototype-safe state & non-destructive conflict recovery**: Manifest lookups are prototype-safe, and conflicting local edits are preserved as non-destructive `.local-edit-*` backup files rather than overwritten.

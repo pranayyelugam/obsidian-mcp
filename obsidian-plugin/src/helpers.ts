@@ -425,6 +425,8 @@ export function formatConnectionBadge(opts: {
   remoteUrl?: string;
   state?: string;
   vaultName?: string;
+  serverKeyId?: string | null;
+  serverIdentityPinned?: boolean;
 }): ConnectionBadgeInfo {
   const glyph = connectionStateGlyph(opts.state);
   const vaultName = opts.vaultName?.trim() || undefined;
@@ -432,9 +434,37 @@ export function formatConnectionBadge(opts: {
   if (opts.mode === "remote") {
     const shortHost = extractShortHost(opts.remoteUrl);
     const safeUrl = sanitizeRemoteUrl(opts.remoteUrl);
+    const isVerified =
+      opts.serverIdentityPinned === true &&
+      opts.state !== "disconnected" &&
+      opts.state !== "error";
+
+    if (isVerified) {
+      const shortKey = opts.serverKeyId ? ` · key:${opts.serverKeyId.slice(0, 8)}` : "";
+      const tooltipParts = [
+        "Remote Streamable HTTP hub",
+        `Ed25519 pinned${shortKey}`,
+      ];
+      if (safeUrl) tooltipParts.push(safeUrl);
+      if (vaultName) tooltipParts.push(`Vault: ${vaultName}`);
+      return {
+        mode: "remote",
+        shortHost,
+        pillText: vaultName
+          ? `🔒 Verified · ${shortHost} (${vaultName})`
+          : `🔒 Verified · ${shortHost}`,
+        statusBarText:
+          opts.state === "connecting" ? `MCP ${glyph} 🔒 ${shortHost}` : `MCP 🔒 ${shortHost}`,
+        tooltip: tooltipParts.join(" · "),
+      };
+    }
+
     const tooltipParts = ["Remote Streamable HTTP hub"];
     if (safeUrl) tooltipParts.push(safeUrl);
     if (vaultName) tooltipParts.push(`Vault: ${vaultName}`);
+    tooltipParts.push(
+      "Server key not pinned (pin Ed25519 key in Settings for zero-trust verification)",
+    );
     return {
       mode: "remote",
       shortHost,
@@ -477,6 +507,8 @@ export function formatWorkspaceBanner(opts: {
   vaultName?: string;
   offlineMirrorEnabled?: boolean;
   mirroredFileCount?: number | null;
+  serverKeyId?: string | null;
+  serverIdentityPinned?: boolean;
 }): WorkspaceBannerInfo {
   const vaultName = opts.vaultName?.trim() || undefined;
 
@@ -495,6 +527,8 @@ export function formatWorkspaceBanner(opts: {
   const shortHost = extractShortHost(opts.remoteUrl);
   const safeUrl = sanitizeRemoteUrl(opts.remoteUrl);
   const isOffline = opts.state === "disconnected" || opts.state === "error";
+  const isVerified = opts.serverIdentityPinned === true && !isOffline;
+  const shortKey = opts.serverKeyId ? ` · key:${opts.serverKeyId.slice(0, 8)}` : "";
 
   let variant: WorkspaceBannerVariant;
   let bannerText: string;
@@ -515,20 +549,32 @@ export function formatWorkspaceBanner(opts: {
     const vaultPart = vaultName ? ` (${vaultName})` : "";
     const countPart =
       typeof opts.mirroredFileCount === "number" ? ` (${opts.mirroredFileCount} files)` : "";
-    bannerText = `🌐 REMOTE · ${shortHost}${vaultPart} · Offline Mirror ON${countPart}`;
-    leafPillText = `🌐 Remote · ${shortHost}`;
+    bannerText = isVerified
+      ? `🔒 VERIFIED · ${shortHost}${vaultPart}${shortKey} · Offline Mirror ON${countPart}`
+      : `🌐 REMOTE · ${shortHost}${vaultPart} · Offline Mirror ON${countPart}`;
+    leafPillText = isVerified ? `🔒 Verified · ${shortHost}` : `🌐 Remote · ${shortHost}`;
     mirrorStatus = `Offline Mirror ON${countPart}`;
   } else {
     variant = "remote-metadata-only";
-    bannerText = `🌐 REMOTE HUB · ${shortHost} · Metadata only (local notes not mirrored)`;
-    leafPillText = `🌐 Remote · ${shortHost}`;
+    bannerText = isVerified
+      ? `🔒 VERIFIED · ${shortHost}${shortKey} · Metadata only (local notes not mirrored)`
+      : `🌐 REMOTE HUB · ${shortHost} · Metadata only (local notes not mirrored)`;
+    leafPillText = isVerified ? `🔒 Verified · ${shortHost}` : `🌐 Remote · ${shortHost}`;
     mirrorStatus = "Metadata only (local notes not mirrored)";
   }
 
   const tooltipParts = ["Remote Streamable HTTP hub"];
+  if (isVerified) {
+    tooltipParts.push(`Ed25519 pinned${shortKey}`);
+  }
   if (safeUrl) tooltipParts.push(safeUrl);
   if (vaultName) tooltipParts.push(`Vault: ${vaultName}`);
   tooltipParts.push(mirrorStatus);
+  if (!isVerified) {
+    tooltipParts.push(
+      "Server key not pinned (pin Ed25519 key in Settings for zero-trust verification)",
+    );
+  }
 
   return {
     showBanner: true,

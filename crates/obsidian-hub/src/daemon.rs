@@ -10,6 +10,8 @@ use obsidian_core::error::{VaultError, VaultResult};
 use serde::Serialize;
 
 use crate::http::generate_random_hex_token;
+use crate::identity::{ServerIdentity, default_identity_key_path};
+use crate::tls::{default_tls_dir, generate_mtls_bundle};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -34,6 +36,36 @@ pub enum DaemonCommand {
         /// Also print the generated secret token to stdout when writing to `--out`.
         #[arg(long)]
         print: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate or inspect the persistent Ed25519 server identity keypair (0600).
+    Identity {
+        /// Output identity key file path (defaults to `~/.config/obsidian-mcp/identity.ed25519`).
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Overwrite existing identity key file instead of loading existing key.
+        #[arg(long)]
+        force: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a pure-Rust Ed25519 private CA + TLS 1.3 server/client mTLS certificate bundle.
+    TlsInit {
+        /// Additional DNS hostnames or IP addresses to include in server cert SANs (repeatable).
+        #[arg(long = "host", value_name = "HOST")]
+        host: Vec<String>,
+        /// Output directory for CA, server, and client PEM files (defaults to `~/.config/obsidian-mcp/tls`).
+        #[arg(long, value_name = "DIR")]
+        out_dir: Option<PathBuf>,
+        /// Client certificate Common Name (CN).
+        #[arg(long, default_value = "obsidian-client", value_name = "NAME")]
+        client_name: String,
+        /// Overwrite existing TLS bundle files instead of refusing.
+        #[arg(long)]
+        force: bool,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -102,6 +134,14 @@ struct TokenCommandOutput {
     permissions: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct IdentityCommandOutput {
+    identity_key_file: String,
+    server_public_key: String,
+    server_key_id: String,
+    permissions: &'static str,
+}
+
 /// Entrypoint for `obsidian-mcp-hub daemon`.
 pub fn run_daemon(args: DaemonArgs) -> VaultResult<()> {
     match args.command {
@@ -111,6 +151,14 @@ pub fn run_daemon(args: DaemonArgs) -> VaultResult<()> {
             print,
             json,
         } => run_token(out, force, print, json),
+        DaemonCommand::Identity { out, force, json } => run_identity(out, force, json),
+        DaemonCommand::TlsInit {
+            host,
+            out_dir,
+            client_name,
+            force,
+            json,
+        } => run_tls_init(&host, out_dir, &client_name, force, json),
         DaemonCommand::Launchd {
             vault,
             bind,
@@ -179,7 +227,7 @@ fn run_token(out: Option<PathBuf>, force: bool, print: bool, json: bool) -> Vaul
         None => default_token_file_path()?,
     };
 
-    if !force && check_existing_token_file(&token_path)? {
+    if !force && check_existing_secret_file(&token_path)? {
         return Err(VaultError::validation(format!(
             "Token file '{}' already exists (pass --force to rotate it)",
             token_path.display()
@@ -213,6 +261,69 @@ fn run_token(out: Option<PathBuf>, force: bool, print: bool, json: bool) -> Vaul
                 shell_quote(&token_path.to_string_lossy())
             );
         }
+    }
+    Ok(())
+}
+
+fn run_identity(out: Option<PathBuf>, force: bool, json: bool) -> VaultResult<()> {
+    let key_path = match out {
+        Some(p) => p,
+        None => default_identity_key_path()?,
+    };
+    let identity = if force {
+        ServerIdentity::generate_to_file(&key_path, true)?
+    } else {
+        ServerIdentity::load_or_create(&key_path)?
+    };
+
+    if json {
+        let out_dto = IdentityCommandOutput {
+            identity_key_file: key_path.display().to_string(),
+            server_public_key: identity.public_key_hex,
+            server_key_id: identity.key_id,
+            permissions: "0600",
+        };
+        let rendered = serde_json::to_string_pretty(&out_dto)
+            .map_err(|e| VaultError::internal(format!("Failed to serialize JSON output: {e}")))?;
+        println!("{rendered}");
+    } else {
+        println!(
+            "Ed25519 server identity key: {} (mode 0600)",
+            key_path.display()
+        );
+        println!("server_key_id: {}", identity.key_id);
+        println!("server_public_key: {}", identity.public_key_hex);
+    }
+    Ok(())
+}
+
+fn run_tls_init(
+    hosts: &[String],
+    out_dir: Option<PathBuf>,
+    client_name: &str,
+    force: bool,
+    json: bool,
+) -> VaultResult<()> {
+    let resolved_dir = match out_dir {
+        Some(d) => d,
+        None => default_tls_dir()?,
+    };
+    let bundle = generate_mtls_bundle(&resolved_dir, hosts, client_name, force)?;
+    if json {
+        let rendered = serde_json::to_string_pretty(&bundle)
+            .map_err(|e| VaultError::internal(format!("Failed to serialize JSON output: {e}")))?;
+        println!("{rendered}");
+    } else {
+        println!(
+            "Generated TLS 1.3 mTLS bundle in {}",
+            resolved_dir.display()
+        );
+        println!("  ca_cert:     {}", bundle.ca_cert.display());
+        println!("  ca_key:      {} (mode 0600)", bundle.ca_key.display());
+        println!("  server_cert: {}", bundle.server_cert.display());
+        println!("  server_key:  {} (mode 0600)", bundle.server_key.display());
+        println!("  client_cert: {}", bundle.client_cert.display());
+        println!("  client_key:  {} (mode 0600)", bundle.client_key.display());
     }
     Ok(())
 }
@@ -498,12 +609,12 @@ fn systemd_quote(s: &str) -> String {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn check_existing_token_file(path: &Path) -> VaultResult<bool> {
+pub(crate) fn check_existing_secret_file(path: &Path) -> VaultResult<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(VaultError::policy_denied(format!(
-                    "Refusing symlinked token path: {}",
+                    "Refusing symlinked secret path: {}",
                     path.display()
                 )));
             }
@@ -518,7 +629,53 @@ fn check_existing_token_file(path: &Path) -> VaultResult<bool> {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn write_secret_atomic(target_path: &Path, bytes: &[u8], mode: u32) -> VaultResult<()> {
+pub(crate) fn read_file_checked(
+    path: &Path,
+    label: &str,
+    max_bytes: u64,
+    require_0600: bool,
+) -> VaultResult<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        VaultError::not_found(format!(
+            "Failed to inspect {label} '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VaultError::policy_denied(format!(
+            "Refusing non-regular or symlinked {label} '{}'",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if require_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(VaultError::policy_denied(format!(
+                "{label} '{}' has insecure permissions {mode:04o}; expected 0600 or stricter",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_0600;
+    if meta.len() > max_bytes {
+        return Err(VaultError::limit_exceeded(format!(
+            "{label} '{}' exceeds {max_bytes} byte limit",
+            path.display()
+        )));
+    }
+    std::fs::read(path).map_err(|err| {
+        VaultError::internal(format!(
+            "Failed to read {label} '{}': {err}",
+            path.display()
+        ))
+    })
+}
+
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn write_secret_atomic(target_path: &Path, bytes: &[u8], mode: u32) -> VaultResult<()> {
     let parent = target_path.parent().ok_or_else(|| {
         VaultError::validation(format!(
             "Target path has no parent directory: {}",

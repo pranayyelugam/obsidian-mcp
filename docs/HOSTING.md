@@ -29,10 +29,11 @@ This guide sets up **one canonical always-on `obsidian-mcp-hub` brain** (from th
 
 ## 1. Security Defaults Built Into `obsidian-mcp-hub`
 
-1. **Loopback-only by default**: `serve --http` refuses non-loopback binds (`0.0.0.0`) unless `--allow-non-loopback` is passed explicitly. Let Tailscale Serve or Caddy terminate TLS on the loopback socket.
+1. **Loopback-only by default (or native `rustls` TLS 1.3-only + mTLS)**: `serve --http` refuses non-loopback binds (`0.0.0.0`) unless `--allow-non-loopback` is passed explicitly. Terminate HTTPS via Tailscale Serve / Caddy on loopback, or pass `--tls-cert`, `--tls-key`, and `--tls-client-ca` (generated via `daemon tls-init --host <HOST>` using a pure-Rust `rcgen` Ed25519 private CA) for direct TLS 1.3-only + mTLS with `0600` non-symlink key enforcement.
 2. **Constant-time 256-bit Bearer Auth**: Every `/mcp` request (`POST`, `GET`, `DELETE`) requires `Authorization: Bearer <token>`, verified via SHA-256 + `subtle::ConstantTimeEq`. Token files must be non-symlinks with `0600` (or stricter) permissions.
-3. **DNS-Rebinding & Origin Protection**: Every request checks the `Host` header against `localhost` / `127.0.0.1` / `[::1]` plus explicit `--allowed-host` entries (`403 Forbidden` otherwise). Browser/WebView `Origin` headers allow only `app://obsidian.md`, `capacitor://localhost`, loopback origins, and explicit `--allowed-origin` entries.
-4. **Bounded HTTP/1.1 Parser**: 64 concurrent connections max, 16 KiB header limit, 8 MiB body limit, strict header/chunked validation, idle session expiry (1 hour).
+3. **Pinned Ed25519 Server Identity + Challenge-Response Anti-Replay**: `daemon identity` / `--identity-key-file` maintains a `0600` Ed25519 keypair that signs every response (`X-Obsidian-Server-Proof` bound to `X-Obsidian-Client-Nonce` and response SHA-256). Pass `--require-client-nonce` to require `X-Obsidian-Client-Nonce` + `X-Obsidian-Client-Timestamp` (`±120s` replay window) on `/mcp`.
+4. **DNS-Rebinding & Origin Protection**: Every request checks the `Host` header against `localhost` / `127.0.0.1` / `[::1]` plus explicit `--allowed-host` entries (`403 Forbidden` otherwise). Browser/WebView `Origin` headers allow only `app://obsidian.md`, `capacitor://localhost`, loopback origins, and explicit `--allowed-origin` entries.
+5. **Bounded HTTP/1.1 Parser**: 64 concurrent connections max, 16 KiB header limit, 8 MiB body limit, strict header/chunked validation, idle session expiry (1 hour).
 
 ---
 
@@ -48,11 +49,14 @@ cargo build --offline --release
 ./target/release/obsidian-mcp model download --model potion-retrieval-32m
 ```
 
-### Step B: Generate a 256-Bit HTTP Bearer Token
+### Step B: Generate Bearer Token & Server Identity
 
 ```bash
 ./target/release/obsidian-mcp-hub daemon token
 # Writes 0600 file at: ~/.config/obsidian-mcp/http-token (macOS: ~/Library/Application Support/obsidian-mcp/http-token)
+
+# Optional: pre-generate/inspect the persistent 0600 Ed25519 server identity keypair
+./target/release/obsidian-mcp-hub daemon identity
 ```
 
 ### Step C: Install & Start the `launchd` Background Service
@@ -81,6 +85,26 @@ Verify unauthenticated health check and authenticated MCP reachability:
 ```bash
 curl -fsS https://mac-mini.tail1234.ts.net/health
 ```
+
+### Step E: Zero-Trust Hardening (Optional)
+
+- **Tailscale Tailnet Lock** (cryptographically sign your Mac mini's WireGuard node key without trusting Tailscale's control plane):
+  ```bash
+  tailscale lock init
+  ```
+- **Native `rustls` TLS 1.3-only + Mutual TLS (mTLS)** (pure-Rust `rcgen` Ed25519 private CA + `0600` non-symlink key enforcement):
+  ```bash
+  ./target/release/obsidian-mcp-hub daemon tls-init --host mac-mini.tail1234.ts.net
+  ./target/release/obsidian-mcp-hub serve \
+    --vault "/Users/you/ObsidianVault" \
+    --http 127.0.0.1:8787 \
+    --allowed-host "mac-mini.tail1234.ts.net" \
+    --identity-key-file ~/.config/obsidian-mcp/identity.ed25519 \
+    --require-client-nonce \
+    --tls-cert ~/.config/obsidian-mcp/tls/server.crt \
+    --tls-key ~/.config/obsidian-mcp/tls/server.key \
+    --tls-client-ca ~/.config/obsidian-mcp/tls/ca.crt
+  ```
 
 ---
 
@@ -143,6 +167,7 @@ obsidian-mcp-hub init codex       --url https://mac-mini.tail1234.ts.net/mcp --a
    - On desktop, expand **Remote Hub Add-On (Optional — obsidian-mcp-hub)** and enable **Use Remote Hub (Streamable HTTP)** (mobile connects via Remote Streamable HTTP automatically)
    - **Remote MCP server URL**: `https://mac-mini.tail1234.ts.net/mcp`
    - **Bearer auth token**: paste your `omcp_...` token (from `obsidian-mcp-hub daemon token`) and tap **Test & Reconnect**.
+   - **Verify & Pin Server Key**: tap **"Verify & Pin Server Key"** (works on desktop AND iOS/iPadOS WKWebView!) to run an `X-Obsidian-Client-Nonce` / `X-Obsidian-Server-Proof` challenge-response check and pin the hub's Ed25519 public key.
 
 Now mobile edits sync to the Mac mini vault → `obsidian-mcp-hub`'s live watcher (`--watch-interval-ms`, default `2000`) incrementally re-indexes only the changed chunks → SSE notifies your connected Obsidian tabs and AI harnesses automatically.
 

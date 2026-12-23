@@ -3,17 +3,23 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use obsidian_core::error::{VaultError, VaultResult};
 use obsidian_mcp::mcp::server::ObsidianServer;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, WriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+    WriteHalf,
+};
+use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore, broadcast, oneshot};
 use tokio::task::JoinHandle;
+
+use crate::identity::{NonceReplayGuard, ServerIdentity};
+use crate::tls::{TlsServerFiles, build_tls_acceptor};
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const MAX_SSE_CONNECTIONS: usize = 32;
@@ -43,6 +49,9 @@ pub struct HttpServerConfig {
     pub allowed_origins: Vec<String>,
     pub watch_interval_ms: u64,
     pub max_sessions: usize,
+    pub identity: Option<Arc<ServerIdentity>>,
+    pub tls: Option<TlsServerFiles>,
+    pub require_client_nonce: bool,
 }
 
 impl std::fmt::Debug for HttpServerConfig {
@@ -55,6 +64,9 @@ impl std::fmt::Debug for HttpServerConfig {
             .field("allowed_origins", &self.allowed_origins)
             .field("watch_interval_ms", &self.watch_interval_ms)
             .field("max_sessions", &self.max_sessions)
+            .field("identity", &self.identity)
+            .field("tls", &self.tls)
+            .field("require_client_nonce", &self.require_client_nonce)
             .finish()
     }
 }
@@ -142,7 +154,7 @@ enum HttpParseError {
     Eof,
 }
 
-fn extract_host_without_port(raw_host: &str) -> Option<String> {
+pub(crate) fn extract_host_without_port(raw_host: &str) -> Option<String> {
     let trimmed = raw_host.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
         return None;
@@ -374,6 +386,11 @@ struct HttpAppState {
     global_notif_tx: broadcast::Sender<String>,
     auth_limiter: AuthRateLimiter,
     sse_sem: Arc<Semaphore>,
+    identity: Arc<ServerIdentity>,
+    nonce_guard: NonceReplayGuard,
+    require_client_nonce: bool,
+    tls_enabled: bool,
+    mtls_enabled: bool,
 }
 
 /// Start the hardened Streamable HTTP MCP 2025-11-25 server and block until Ctrl-C or `shutdown`.
@@ -383,6 +400,20 @@ pub async fn serve_http(
     shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 ) -> VaultResult<()> {
     cfg.validate()?;
+
+    let tls_acceptor = match cfg.tls.as_ref() {
+        Some(files) => Some(build_tls_acceptor(files)?),
+        None => None,
+    };
+    let tls_enabled = tls_acceptor.is_some();
+    let mtls_enabled = cfg
+        .tls
+        .as_ref()
+        .is_some_and(|files| files.client_ca_path.is_some());
+    let identity = match cfg.identity.as_ref() {
+        Some(id) => Arc::clone(id),
+        None => Arc::new(ServerIdentity::generate_ephemeral()?),
+    };
 
     let listener = TcpListener::bind(cfg.bind_addr).await.map_err(|err| {
         VaultError::internal(format!(
@@ -405,6 +436,11 @@ pub async fn serve_http(
         global_notif_tx: global_notif_tx.clone(),
         auth_limiter: AuthRateLimiter::default(),
         sse_sem: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
+        identity: Arc::clone(&identity),
+        nonce_guard: NonceReplayGuard::new(),
+        require_client_nonce: cfg.require_client_nonce,
+        tls_enabled,
+        mtls_enabled,
     });
 
     let watcher_handle = if cfg.watch_interval_ms > 0 {
@@ -417,10 +453,13 @@ pub async fn serve_http(
         None
     };
 
+    let scheme = if tls_enabled { "https" } else { "http" };
+    let short_key_id = &identity.key_id[..8.min(identity.key_id.len())];
     eprintln!(
-        "obsidian-mcp-hub listening on http://{local_addr}/mcp (vaults={}, watch_ms={})",
+        "obsidian-mcp-hub listening on {scheme}://{local_addr}/mcp (vaults={}, watch_ms={}, mtls={mtls_enabled}, identity=key:{short_key_id} pubkey={})",
         server.vault_engines().len(),
-        cfg.watch_interval_ms
+        cfg.watch_interval_ms,
+        identity.public_key_hex,
     );
 
     let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
@@ -441,20 +480,32 @@ pub async fn serve_http(
                     continue;
                 };
                 let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
-                    let mut s = stream;
-                    let _ = write_http_response(
-                        &mut s,
-                        503,
-                        "Service Unavailable",
-                        &[("Content-Type", "application/json"), ("Connection", "close")],
-                        br#"{"error":"Too many concurrent connections"}"#,
-                    ).await;
+                    if tls_acceptor.is_none() {
+                        let mut s = stream;
+                        let _ = write_http_response(
+                            &mut s,
+                            503,
+                            "Service Unavailable",
+                            &[("Content-Type", "application/json"), ("Connection", "close")],
+                            br#"{"error":"Too many concurrent connections"}"#,
+                        ).await;
+                    }
                     continue;
                 };
                 let st = Arc::clone(&state);
+                let acceptor_opt = tls_acceptor.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    handle_connection(stream, peer_addr.ip(), st).await;
+                    if let Some(acceptor) = acceptor_opt {
+                        if let Ok(Ok(tls_stream)) =
+                            tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
+                                .await
+                        {
+                            handle_connection(tls_stream, peer_addr.ip(), st).await;
+                        }
+                    } else {
+                        handle_connection(stream, peer_addr.ip(), st).await;
+                    }
                 });
             }
         }
@@ -523,7 +574,134 @@ fn spawn_http_vault_watcher(
     })
 }
 
-async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<HttpAppState>) {
+struct ProofContext {
+    method: String,
+    path: String,
+    host: String,
+    client_nonce: String,
+}
+
+fn current_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn append_proof_headers(
+    headers: &mut Vec<(String, String)>,
+    identity: &ServerIdentity,
+    ctx: &ProofContext,
+    body_bytes: Option<&[u8]>,
+) {
+    let server_ts = current_epoch_secs();
+    let proof_sig = identity.sign_response_proof(
+        &ctx.method,
+        &ctx.path,
+        &ctx.host,
+        &ctx.client_nonce,
+        server_ts,
+        body_bytes,
+    );
+    headers.push((
+        "X-Obsidian-Server-Pubkey".to_string(),
+        identity.public_key_hex.clone(),
+    ));
+    headers.push((
+        "X-Obsidian-Server-Key-Id".to_string(),
+        identity.key_id.clone(),
+    ));
+    headers.push((
+        "X-Obsidian-Server-Timestamp".to_string(),
+        server_ts.to_string(),
+    ));
+    headers.push(("X-Obsidian-Server-Proof".to_string(), proof_sig));
+}
+
+fn validate_health_challenge(req: &ParsedHttpRequest) -> Result<String, ()> {
+    if let Some(ts_str) = req
+        .headers
+        .get("x-obsidian-client-timestamp")
+        .map(|s| s.trim())
+    {
+        let ts = ts_str.parse::<i64>().map_err(|_| ())?;
+        let skew = current_epoch_secs()
+            .checked_sub(ts)
+            .and_then(i64::checked_abs);
+        if !matches!(skew, Some(d) if d <= NonceReplayGuard::MAX_CLIENT_SKEW_SECS) {
+            return Err(());
+        }
+    }
+    match req.headers.get("x-obsidian-client-nonce").map(|s| s.trim()) {
+        Some(nonce) => {
+            if !NonceReplayGuard::validate_client_nonce(nonce) {
+                return Err(());
+            }
+            Ok(nonce.to_ascii_lowercase())
+        }
+        None => Ok(String::new()),
+    }
+}
+
+fn validate_mcp_client_challenge(
+    req: &ParsedHttpRequest,
+    state: &HttpAppState,
+) -> Result<String, ()> {
+    let nonce_opt = req.headers.get("x-obsidian-client-nonce").map(|s| s.trim());
+    let ts_opt = req
+        .headers
+        .get("x-obsidian-client-timestamp")
+        .map(|s| s.trim());
+    match (nonce_opt, ts_opt) {
+        (None, None) => {
+            if state.require_client_nonce {
+                Err(())
+            } else {
+                Ok(String::new())
+            }
+        }
+        (Some(nonce), Some(ts_str)) => {
+            let ts = ts_str.parse::<i64>().map_err(|_| ())?;
+            state
+                .nonce_guard
+                .check_and_record(nonce, ts, current_epoch_secs(), Instant::now())
+                .map_err(|_| ())?;
+            Ok(nonce.to_ascii_lowercase())
+        }
+        _ => Err(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_mcp_json_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    reason: &str,
+    mut headers: Vec<(String, String)>,
+    body: &[u8],
+    state: &HttpAppState,
+    validated_origin: Option<&str>,
+    proof_ctx: &ProofContext,
+) {
+    append_cors_headers(&mut headers, validated_origin);
+    append_proof_headers(&mut headers, &state.identity, proof_ctx, Some(body));
+    let _ = write_http_response_owned(stream, status, reason, &headers, body).await;
+}
+
+async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: S,
+    peer_ip: IpAddr,
+    state: Arc<HttpAppState>,
+) {
+    handle_connection_inner(&mut stream, peer_ip, state).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_connection_inner<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: &mut S,
+    peer_ip: IpAddr,
+    state: Arc<HttpAppState>,
+) {
     let req = match read_http_request(&mut stream).await {
         Ok(r) => r,
         Err(HttpParseError::Eof) => return,
@@ -593,6 +771,12 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Ht
         return;
     }
 
+    let normalized_host = req
+        .headers
+        .get("host")
+        .and_then(|h| extract_host_without_port(h))
+        .unwrap_or_default();
+
     // Origin guard when browser/WebView Origin header is present.
     let validated_origin: Option<String> = match req.headers.get("origin") {
         Some(origin) => {
@@ -616,18 +800,53 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Ht
     };
 
     if req.method == "GET" && req.path == "/health" {
+        let Ok(client_nonce) = validate_health_challenge(&req) else {
+            let mut headers = vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Connection".to_string(), "close".to_string()),
+            ];
+            append_cors_headers(&mut headers, validated_origin.as_deref());
+            let _ = write_http_response_owned(
+                &mut stream,
+                401,
+                "Unauthorized",
+                &headers,
+                br#"{"error":"Invalid, stale, or replayed client challenge"}"#,
+            )
+            .await;
+            return;
+        };
         let body = serde_json::to_vec(&json!({
             "status": "ok",
             "service": "obsidian-mcp",
             "version": env!("CARGO_PKG_VERSION"),
+            "server_public_key": state.identity.public_key_hex,
+            "server_key_id": state.identity.key_id,
+            "tls_enabled": state.tls_enabled,
+            "mtls_enabled": state.mtls_enabled,
         }))
         .unwrap_or_else(|_| b"{}".to_vec());
-        let mut headers = vec![
+        let proof_ctx = ProofContext {
+            method: req.method.clone(),
+            path: req.path.clone(),
+            host: normalized_host,
+            client_nonce,
+        };
+        let headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Connection".to_string(), "close".to_string()),
         ];
-        append_cors_headers(&mut headers, validated_origin.as_deref());
-        let _ = write_http_response_owned(&mut stream, 200, "OK", &headers, &body).await;
+        send_mcp_json_response(
+            &mut stream,
+            200,
+            "OK",
+            headers,
+            &body,
+            &state,
+            validated_origin.as_deref(),
+            &proof_ctx,
+        )
+        .await;
         return;
     }
 
@@ -698,10 +917,68 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Ht
     }
     state.auth_limiter.record_success(peer_ip);
 
+    let client_nonce = if matches!(req.method.as_str(), "POST" | "GET" | "DELETE") {
+        match validate_mcp_client_challenge(&req, &state) {
+            Ok(nonce) => nonce,
+            Err(()) => {
+                let mut headers = vec![
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                    ("Connection".to_string(), "close".to_string()),
+                ];
+                append_cors_headers(&mut headers, validated_origin.as_deref());
+                let _ = write_http_response_owned(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &headers,
+                    br#"{"error":"Invalid, stale, or replayed client challenge"}"#,
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        String::new()
+    };
+
+    let proof_ctx = ProofContext {
+        method: req.method.clone(),
+        path: req.path.clone(),
+        host: normalized_host,
+        client_nonce,
+    };
+
     match req.method.as_str() {
-        "POST" => handle_mcp_post(&mut stream, req, &state, validated_origin.as_deref()).await,
-        "GET" => handle_mcp_sse(&mut stream, req, &state, validated_origin.as_deref()).await,
-        "DELETE" => handle_mcp_delete(&mut stream, req, &state, validated_origin.as_deref()).await,
+        "POST" => {
+            handle_mcp_post(
+                &mut stream,
+                req,
+                &state,
+                validated_origin.as_deref(),
+                &proof_ctx,
+            )
+            .await
+        }
+        "GET" => {
+            handle_mcp_sse(
+                &mut stream,
+                req,
+                &state,
+                validated_origin.as_deref(),
+                &proof_ctx,
+            )
+            .await
+        }
+        "DELETE" => {
+            handle_mcp_delete(
+                &mut stream,
+                req,
+                &state,
+                validated_origin.as_deref(),
+                &proof_ctx,
+            )
+            .await
+        }
         _ => {
             let mut headers = vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
@@ -724,26 +1001,29 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Ht
     }
 }
 
-async fn handle_mcp_post(
-    stream: &mut TcpStream,
+async fn handle_mcp_post<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     req: ParsedHttpRequest,
     state: &Arc<HttpAppState>,
     validated_origin: Option<&str>,
+    proof_ctx: &ProofContext,
 ) {
     let payload: Value = match serde_json::from_slice::<Value>(&req.body) {
         Ok(v) if v.is_object() => v,
         _ => {
-            let mut headers = vec![
+            let headers = vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
                 ("Connection".to_string(), "close".to_string()),
             ];
-            append_cors_headers(&mut headers, validated_origin);
-            let _ = write_http_response_owned(
+            send_mcp_json_response(
                 stream,
                 400,
                 "Bad Request",
-                &headers,
+                headers,
                 br#"{"error":"Request body must be a JSON-RPC 2.0 object"}"#,
+                state,
+                validated_origin,
+                proof_ctx,
             )
             .await;
             return;
@@ -760,15 +1040,19 @@ async fn handle_mcp_post(
     let serialized_line = match serde_json::to_string(&payload) {
         Ok(s) => s,
         Err(_) => {
-            let _ = write_http_response(
+            let headers = vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Connection".to_string(), "close".to_string()),
+            ];
+            send_mcp_json_response(
                 stream,
                 400,
                 "Bad Request",
-                &[
-                    ("Content-Type", "application/json"),
-                    ("Connection", "close"),
-                ],
+                headers,
                 br#"{"error":"Failed to serialize JSON-RPC message"}"#,
+                state,
+                validated_origin,
+                proof_ctx,
             )
             .await;
             return;
@@ -778,32 +1062,38 @@ async fn handle_mcp_post(
     if session_hdr.is_none() {
         let method = payload.get("method").and_then(Value::as_str);
         if method != Some("initialize") {
-            let mut headers = vec![
+            let headers = vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
                 ("Connection".to_string(), "close".to_string()),
             ];
-            append_cors_headers(&mut headers, validated_origin);
-            let _ = write_http_response_owned(
+            send_mcp_json_response(
                 stream,
                 400,
                 "Bad Request",
-                &headers,
+                headers,
                 br#"{"error":"Missing Mcp-Session-Id for non-initialize request"}"#,
+                state,
+                validated_origin,
+                proof_ctx,
             )
             .await;
             return;
         }
 
         let Some(id_val) = payload.get("id").filter(|v| !v.is_null()) else {
-            let _ = write_http_response(
+            let headers = vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Connection".to_string(), "close".to_string()),
+            ];
+            send_mcp_json_response(
                 stream,
                 400,
                 "Bad Request",
-                &[
-                    ("Content-Type", "application/json"),
-                    ("Connection", "close"),
-                ],
+                headers,
                 br#"{"error":"initialize request requires a non-null JSON-RPC id"}"#,
+                state,
+                validated_origin,
+                proof_ctx,
             )
             .await;
             return;
@@ -813,15 +1103,19 @@ async fn handle_mcp_post(
         let session_id = match generate_random_hex_token("") {
             Ok(id) => id,
             Err(_) => {
-                let _ = write_http_response(
+                let headers = vec![
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                    ("Connection".to_string(), "close".to_string()),
+                ];
+                send_mcp_json_response(
                     stream,
                     500,
                     "Internal Server Error",
-                    &[
-                        ("Content-Type", "application/json"),
-                        ("Connection", "close"),
-                    ],
+                    headers,
                     br#"{"error":"Failed to allocate session ID"}"#,
+                    state,
+                    validated_origin,
+                    proof_ctx,
                 )
                 .await;
                 return;
@@ -842,17 +1136,19 @@ async fn handle_mcp_post(
                 }
             }
             if guard.len() >= state.max_sessions {
-                let mut headers = vec![
+                let headers = vec![
                     ("Content-Type".to_string(), "application/json".to_string()),
                     ("Connection".to_string(), "close".to_string()),
                 ];
-                append_cors_headers(&mut headers, validated_origin);
-                let _ = write_http_response_owned(
+                send_mcp_json_response(
                     stream,
                     503,
                     "Service Unavailable",
-                    &headers,
+                    headers,
                     br#"{"error":"Maximum active MCP HTTP sessions reached"}"#,
+                    state,
+                    validated_origin,
+                    proof_ctx,
                 )
                 .await;
                 return;
@@ -863,15 +1159,19 @@ async fn handle_mcp_post(
                 Err(err) => {
                     let body =
                         serde_json::to_vec(&json!({ "error": err.message })).unwrap_or_default();
-                    let _ = write_http_response(
+                    let headers = vec![
+                        ("Content-Type".to_string(), "application/json".to_string()),
+                        ("Connection".to_string(), "close".to_string()),
+                    ];
+                    send_mcp_json_response(
                         stream,
                         500,
                         "Internal Server Error",
-                        &[
-                            ("Content-Type", "application/json"),
-                            ("Connection", "close"),
-                        ],
+                        headers,
                         &body,
+                        state,
+                        validated_origin,
+                        proof_ctx,
                     )
                     .await;
                     return;
@@ -885,32 +1185,41 @@ async fn handle_mcp_post(
             send_rpc_request(&session, &id_key, &serialized_line, INIT_RESPONSE_TIMEOUT).await;
         match resp_res {
             Ok(resp_json) => {
-                let mut headers = vec![
+                let headers = vec![
                     ("Content-Type".to_string(), "application/json".to_string()),
                     ("Mcp-Session-Id".to_string(), session_id),
                     ("Connection".to_string(), "close".to_string()),
                 ];
-                append_cors_headers(&mut headers, validated_origin);
-                let _ =
-                    write_http_response_owned(stream, 200, "OK", &headers, resp_json.as_bytes())
-                        .await;
+                send_mcp_json_response(
+                    stream,
+                    200,
+                    "OK",
+                    headers,
+                    resp_json.as_bytes(),
+                    state,
+                    validated_origin,
+                    proof_ctx,
+                )
+                .await;
             }
             Err(err_msg) => {
                 if let Some(removed) = state.sessions.write().await.remove(&session_id) {
                     removed.abort_background_tasks();
                 }
                 let body = serde_json::to_vec(&json!({ "error": err_msg })).unwrap_or_default();
-                let mut headers = vec![
+                let headers = vec![
                     ("Content-Type".to_string(), "application/json".to_string()),
                     ("Connection".to_string(), "close".to_string()),
                 ];
-                append_cors_headers(&mut headers, validated_origin);
-                let _ = write_http_response_owned(
+                send_mcp_json_response(
                     stream,
                     500,
                     "Internal Server Error",
-                    &headers,
+                    headers,
                     &body,
+                    state,
+                    validated_origin,
+                    proof_ctx,
                 )
                 .await;
             }
@@ -924,17 +1233,19 @@ async fn handle_mcp_post(
         guard.get(&session_id).cloned()
     };
     let Some(session) = session else {
-        let mut headers = vec![
+        let headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Connection".to_string(), "close".to_string()),
         ];
-        append_cors_headers(&mut headers, validated_origin);
-        let _ = write_http_response_owned(
+        send_mcp_json_response(
             stream,
             404,
             "Not Found",
-            &headers,
+            headers,
             br#"{"error":"Unknown or expired Mcp-Session-Id"}"#,
+            state,
+            validated_origin,
+            proof_ctx,
         )
         .await;
         return;
@@ -948,27 +1259,38 @@ async fn handle_mcp_post(
             .await
             .is_err()
         {
-            let mut headers = vec![
+            let headers = vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
                 ("Connection".to_string(), "close".to_string()),
             ];
-            append_cors_headers(&mut headers, validated_origin);
-            let _ = write_http_response_owned(
+            send_mcp_json_response(
                 stream,
                 502,
                 "Bad Gateway",
-                &headers,
+                headers,
                 br#"{"error":"MCP session transport closed"}"#,
+                state,
+                validated_origin,
+                proof_ctx,
             )
             .await;
             return;
         }
-        let mut headers = vec![
+        let headers = vec![
             ("Mcp-Session-Id".to_string(), session_id),
             ("Connection".to_string(), "close".to_string()),
         ];
-        append_cors_headers(&mut headers, validated_origin);
-        let _ = write_http_response_owned(stream, 202, "Accepted", &headers, b"").await;
+        send_mcp_json_response(
+            stream,
+            202,
+            "Accepted",
+            headers,
+            b"",
+            state,
+            validated_origin,
+            proof_ctx,
+        )
+        .await;
         return;
     };
 
@@ -982,33 +1304,50 @@ async fn handle_mcp_post(
     .await
     {
         Ok(resp_json) => {
-            let mut headers = vec![
+            let headers = vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
                 ("Mcp-Session-Id".to_string(), session_id),
                 ("Connection".to_string(), "close".to_string()),
             ];
-            append_cors_headers(&mut headers, validated_origin);
-            let _ =
-                write_http_response_owned(stream, 200, "OK", &headers, resp_json.as_bytes()).await;
+            send_mcp_json_response(
+                stream,
+                200,
+                "OK",
+                headers,
+                resp_json.as_bytes(),
+                state,
+                validated_origin,
+                proof_ctx,
+            )
+            .await;
         }
         Err(err_msg) => {
             let body = serde_json::to_vec(&json!({ "error": err_msg })).unwrap_or_default();
-            let mut headers = vec![
+            let headers = vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
                 ("Connection".to_string(), "close".to_string()),
             ];
-            append_cors_headers(&mut headers, validated_origin);
-            let _ =
-                write_http_response_owned(stream, 504, "Gateway Timeout", &headers, &body).await;
+            send_mcp_json_response(
+                stream,
+                504,
+                "Gateway Timeout",
+                headers,
+                &body,
+                state,
+                validated_origin,
+                proof_ctx,
+            )
+            .await;
         }
     }
 }
 
-async fn handle_mcp_sse(
-    stream: &mut TcpStream,
+async fn handle_mcp_sse<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     req: ParsedHttpRequest,
     state: &Arc<HttpAppState>,
     validated_origin: Option<&str>,
+    proof_ctx: &ProofContext,
 ) {
     let accept = req
         .headers
@@ -1016,17 +1355,19 @@ async fn handle_mcp_sse(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     if !accept.is_empty() && !accept.contains("text/event-stream") && !accept.contains("*/*") {
-        let mut headers = vec![
+        let headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Connection".to_string(), "close".to_string()),
         ];
-        append_cors_headers(&mut headers, validated_origin);
-        let _ = write_http_response_owned(
+        send_mcp_json_response(
             stream,
             406,
             "Not Acceptable",
-            &headers,
+            headers,
             br#"{"error":"Accept header must allow text/event-stream"}"#,
+            state,
+            validated_origin,
+            proof_ctx,
         )
         .await;
         return;
@@ -1042,34 +1383,38 @@ async fn handle_mcp_sse(
         guard.get(&session_id).cloned()
     };
     let Some(session) = session else {
-        let mut headers = vec![
+        let headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Connection".to_string(), "close".to_string()),
         ];
-        append_cors_headers(&mut headers, validated_origin);
-        let _ = write_http_response_owned(
+        send_mcp_json_response(
             stream,
             404,
             "Not Found",
-            &headers,
+            headers,
             br#"{"error":"Missing or unknown Mcp-Session-Id"}"#,
+            state,
+            validated_origin,
+            proof_ctx,
         )
         .await;
         return;
     };
 
     let Ok(_sse_permit) = state.sse_sem.clone().try_acquire_owned() else {
-        let mut headers = vec![
+        let headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Connection".to_string(), "close".to_string()),
         ];
-        append_cors_headers(&mut headers, validated_origin);
-        let _ = write_http_response_owned(
+        send_mcp_json_response(
             stream,
             503,
             "Service Unavailable",
-            &headers,
+            headers,
             br#"{"error":"Too many active SSE streams"}"#,
+            state,
+            validated_origin,
+            proof_ctx,
         )
         .await;
         return;
@@ -1085,6 +1430,7 @@ async fn handle_mcp_sse(
         ("Mcp-Session-Id".to_string(), session_id),
     ];
     append_cors_headers(&mut headers, validated_origin);
+    append_proof_headers(&mut headers, &state.identity, proof_ctx, None);
 
     if write_sse_headers(stream, &headers).await.is_err() {
         return;
@@ -1133,11 +1479,12 @@ async fn handle_mcp_sse(
     }
 }
 
-async fn handle_mcp_delete(
-    stream: &mut TcpStream,
+async fn handle_mcp_delete<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     req: ParsedHttpRequest,
     state: &Arc<HttpAppState>,
     validated_origin: Option<&str>,
+    proof_ctx: &ProofContext,
 ) {
     let session_id = req
         .headers
@@ -1152,21 +1499,32 @@ async fn handle_mcp_delete(
 
     if let Some(session) = removed {
         session.abort_background_tasks();
-        let mut headers = vec![("Connection".to_string(), "close".to_string())];
-        append_cors_headers(&mut headers, validated_origin);
-        let _ = write_http_response_owned(stream, 204, "No Content", &headers, b"").await;
+        let headers = vec![("Connection".to_string(), "close".to_string())];
+        send_mcp_json_response(
+            stream,
+            204,
+            "No Content",
+            headers,
+            b"",
+            state,
+            validated_origin,
+            proof_ctx,
+        )
+        .await;
     } else {
-        let mut headers = vec![
+        let headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Connection".to_string(), "close".to_string()),
         ];
-        append_cors_headers(&mut headers, validated_origin);
-        let _ = write_http_response_owned(
+        send_mcp_json_response(
             stream,
             404,
             "Not Found",
-            &headers,
+            headers,
             br#"{"error":"Unknown or expired Mcp-Session-Id"}"#,
+            state,
+            validated_origin,
+            proof_ctx,
         )
         .await;
     }
@@ -1293,16 +1651,18 @@ fn append_cors_headers(headers: &mut Vec<(String, String)>, validated_origin: Op
         ));
         headers.push((
             "Access-Control-Allow-Headers".to_string(),
-            "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version".to_string(),
+            "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-Obsidian-Client-Nonce, X-Obsidian-Client-Timestamp".to_string(),
         ));
         headers.push((
             "Access-Control-Expose-Headers".to_string(),
-            "Mcp-Session-Id".to_string(),
+            "Mcp-Session-Id, X-Obsidian-Server-Pubkey, X-Obsidian-Server-Key-Id, X-Obsidian-Server-Timestamp, X-Obsidian-Server-Proof".to_string(),
         ));
     }
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, HttpParseError> {
+async fn read_http_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<ParsedHttpRequest, HttpParseError> {
     let mut header_buf = Vec::<u8>::with_capacity(1024);
     let mut byte = [0u8; 4096];
     let mut leftover_body = Vec::<u8>::new();
@@ -1466,8 +1826,8 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-async fn read_exact_body(
-    stream: &mut TcpStream,
+async fn read_exact_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
     mut body: Vec<u8>,
     len: usize,
 ) -> Result<Vec<u8>, HttpParseError> {
@@ -1486,8 +1846,8 @@ async fn read_exact_body(
     Ok(body)
 }
 
-async fn read_chunked_body(
-    stream: &mut TcpStream,
+async fn read_chunked_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
     buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>, HttpParseError> {
     let mut out = Vec::new();
@@ -1563,8 +1923,8 @@ async fn read_chunked_body(
     Ok(out)
 }
 
-async fn write_http_response(
-    stream: &mut TcpStream,
+async fn write_http_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     reason: &str,
     headers: &[(&str, &str)],
@@ -1600,8 +1960,8 @@ fn merge_security_headers(
     out
 }
 
-async fn write_http_response_owned(
-    stream: &mut TcpStream,
+async fn write_http_response_owned<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     reason: &str,
     headers: &[(String, String)],
@@ -1624,8 +1984,8 @@ async fn write_http_response_owned(
     stream.flush().await
 }
 
-async fn write_sse_headers(
-    stream: &mut TcpStream,
+async fn write_sse_headers<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     headers: &[(String, String)],
 ) -> std::io::Result<()> {
     use std::fmt::Write as _;
@@ -1639,7 +1999,10 @@ async fn write_sse_headers(
     stream.flush().await
 }
 
-async fn write_sse_event(stream: &mut TcpStream, json_line: &str) -> std::io::Result<()> {
+async fn write_sse_event<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    json_line: &str,
+) -> std::io::Result<()> {
     let payload = format!("event: message\ndata: {json_line}\n\n");
     stream.write_all(payload.as_bytes()).await?;
     stream.flush().await
@@ -1659,6 +2022,9 @@ mod tests {
             allowed_origins: vec![],
             watch_interval_ms: 2000,
             max_sessions: 32,
+            identity: None,
+            tls: None,
+            require_client_nonce: false,
         };
         assert!(valid.validate().is_ok());
 
@@ -1740,6 +2106,9 @@ mod tests {
             allowed_origins: vec![],
             watch_interval_ms: 2000,
             max_sessions: 32,
+            identity: None,
+            tls: None,
+            require_client_nonce: false,
         };
         let dbg = format!("{cfg:?}");
         assert!(dbg.contains("[REDACTED]"), "Debug output: {dbg}");

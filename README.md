@@ -84,7 +84,7 @@ flowchart LR
 | `crates/obsidian-core/src/store/` | Binary workspace, tasks & reminders | `OBSPv1` footer-indexed binary engine, Spaces/Projects/bi-temporal Scratchpads, event-sourced `TaskRecord` timer intervals, min-indexed `ReminderRecord`, CRDT LWW merge, compaction, & Markdown board generator |
 | `src/mcp/` | MCP 2025-11-25 server surface | Split read (`9`) / write (`12`) `ToolRouter`s, resources, `resources/subscribe`, `ui://obsidian-mcp/*` MCP Apps HTML views, `completion/complete`, `logging/setLevel`, Tokio push reminder & staleness watchers, prompts |
 | `src/cli/` | Local tooling & setup automation | `init` (11 harnesses), `model` (`potion-base-8m` / `potion-retrieval-32m` downloader), `tasks`, `reminders`, `store`, and `plugin` subcommands |
-| `crates/obsidian-hub/` | Optional remote hub add-on (`obsidian-mcp-hub`) | Streamable HTTP (`2025-11-25`) server, bearer auth, `daemon` (`token`/`launchd`/`systemd`), remote `init --url`, and remote `plugin install` |
+| `crates/obsidian-hub/` | Optional remote hub add-on (`obsidian-mcp-hub`) | Streamable HTTP (`2025-11-25`) server, bearer auth, Ed25519 server identity proofs + anti-replay, native `rustls` TLS 1.3-only / mTLS, `daemon` (`token`/`identity`/`tls-init`/`launchd`/`systemd`), remote `init --url`, and remote `plugin install` |
 | `crates/obsidian-core/src/config/` | Vault discovery & Obsidian settings | Parses global `obsidian.json`, `.obsidian/app.json`, `.obsidian/daily-notes.json`, and `.mcpignore` |
 
 ### The `.obsp` Binary Workspace Store & CQRS Projections
@@ -122,8 +122,8 @@ Choose the deployment mode that fits your environment. The core `obsidian-mcp` b
 | Aspect | Option A — Fully Local & Safe (`obsidian-mcp` core) | Option B — Remote Multi-Device Hub (`obsidian-mcp-hub` optional add-on) |
 | :--- | :--- | :--- |
 | **Best for** | Single PC, laptop, & corporate/workstation installs | Mac mini, Linux server, or Docker sharing across devices & mobile |
-| **Transport & sockets** | Pure `stdio`; **zero listening sockets** (`tokio/net`, `getrandom`, `subtle` not compiled in) | Streamable HTTP (`2025-11-25`) loopback-only (`127.0.0.1:8787`) behind Tailscale Serve / Caddy HTTPS |
-| **Runtime network & auth** | Zero runtime network calls; optional `--read-only` mode | 256-bit constant-time bearer auth (`0600` token), `Host`/`Origin` validation, per-IP `429` rate limit, strict HTTP security headers |
+| **Transport & sockets** | Pure `stdio`; **zero listening sockets** (`tokio/net`, `getrandom`, `subtle` not compiled in) | Streamable HTTP (`2025-11-25`) loopback-only (`127.0.0.1:8787`) behind Tailscale Serve / Caddy or native `rustls` TLS 1.3-only + mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) |
+| **Runtime network & auth** | Zero runtime network calls; optional `--read-only` mode | 256-bit constant-time bearer auth (`0600` token), pinned Ed25519 server identity (`X-Obsidian-Server-Proof`), `X-Obsidian-Client-Nonce` anti-replay (`--require-client-nonce`), `Host`/`Origin` validation, per-IP `429` rate limit, strict HTTP security headers |
 | **Obsidian Companion Plugin** | Runs locally over `stdio` (`MCP ● Local` badge) | Runs in Remote HTTP mode on desktop & iOS/Android (`MCP ● Remote (<host>)` badge) |
 
 ### Option A: Fully Local & Safe (Step-by-Step)
@@ -196,11 +196,16 @@ Choose the deployment mode that fits your environment. The core `obsidian-mcp` b
    cargo build --release --locked -p obsidian-hub
    ```
 
-2. **Generate a `0600` 256-bit HTTP bearer token**:
+2. **Generate a `0600` 256-bit HTTP bearer token (and optional Ed25519 identity / mTLS bundle)**:
 
    ```bash
    ./target/release/obsidian-mcp-hub daemon token
+   # Optional Zero-Trust identity & pure-Rust rcgen Ed25519 TLS 1.3 / mTLS bundle:
+   ./target/release/obsidian-mcp-hub daemon identity
+   ./target/release/obsidian-mcp-hub daemon tls-init --host mac-mini.tail1234.ts.net
    ```
+
+   Pass `--identity-key-file`, `--require-client-nonce`, and `--tls-cert` / `--tls-key` / `--tls-client-ca` to `serve` when enabling direct TLS 1.3-only mTLS or strict anti-replay (`X-Obsidian-Client-Nonce` / `X-Obsidian-Server-Proof`). For Tailscale nodes, run `tailscale lock init` to cryptographically sign your hub's WireGuard key without trusting Tailscale's control plane.
 
 3. **Start the hub daemon safely** (pick one host path):
 
@@ -251,6 +256,7 @@ Choose the deployment mode that fits your environment. The core `obsidian-mcp` b
    ```
 
    - **Exclude `.obsidian-mcp/` from note sync** (Obsidian Sync or LiveSync) so `store.obsp` has one canonical writer on the hub.
+   - **Verify & Pin Server Key**: Tap **"Verify & Pin Server Key"** in plugin settings (works on desktop AND iOS/iPadOS WKWebView!) to pin the hub's Ed25519 public key via `X-Obsidian-Client-Nonce` / `X-Obsidian-Server-Proof`.
    - **Pull-Only Offline Mirror**: For zero-infrastructure offline/flight reading on client devices, enable **Offline Mirror (Pull-Only from Hub)** in plugin settings to Merkle-sync notes and media one-way from the hub.
    - Verify the live status bar badge reads `MCP ● Remote (<host>)` on desktop and iOS/Android.
 

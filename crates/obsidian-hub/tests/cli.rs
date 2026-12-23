@@ -168,4 +168,46 @@ fn e2e_cli_daemon_remote_init_and_remote_plugin_install() {
         data_json["remoteUrl"].as_str(),
         Some("https://mac-mini.tail.ts.net/mcp")
     );
+
+    // 5. `daemon identity` and `daemon tls-init` generate 0600 key material without leaking private keys
+    let id_path = tmp.path().join("identity.ed25519");
+    let id_out = run_cli(&[
+        "daemon",
+        "identity",
+        "--out",
+        id_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        id_out.status.success(),
+        "daemon identity failed: {}",
+        String::from_utf8_lossy(&id_out.stderr)
+    );
+    let id_json: Value = serde_json::from_slice(&id_out.stdout).unwrap();
+    assert_eq!(id_json["permissions"].as_str(), Some("0600"));
+    assert_eq!(id_json["server_public_key"].as_str().unwrap().len(), 64);
+    assert_eq!(id_json["server_key_id"].as_str().unwrap().len(), 16);
+    assert!(
+        !String::from_utf8_lossy(&id_out.stdout).contains("BEGIN PRIVATE KEY"),
+        "private key leaked to stdout"
+    );
+
+    let tls_dir = tmp.path().join("tls");
+    let tls_out = run_cli(&[
+        "daemon",
+        "tls-init",
+        "--host",
+        "mac-mini.tail.ts.net",
+        "--out-dir",
+        tls_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        tls_out.status.success(),
+        "daemon tls-init failed: {}",
+        String::from_utf8_lossy(&tls_out.stderr)
+    );
+    let tls_json: Value = serde_json::from_slice(&tls_out.stdout).unwrap();
+    assert!(std::path::Path::new(tls_json["server_cert"].as_str().unwrap()).exists());
+    assert!(std::path::Path::new(tls_json["client_cert"].as_str().unwrap()).exists());
 }
