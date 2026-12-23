@@ -30,10 +30,17 @@
 - **Constant-time 256-bit Bearer authentication**: Tokens are generated via OS CSPRNG (`getrandom`) into `0600` non-symlink files (checked to be `<= 8 KiB` and `>= 32` characters) and verified via SHA-256 + `subtle::ConstantTimeEq`. Configuration `Debug` output redacts secrets (`[REDACTED]`).
 - **DNS-rebinding & Origin guards**: Every request validates the `Host` header against loopback names and explicit `--allowed-host` entries (`403 Forbidden` otherwise). Browser/WebView `Origin` headers are restricted to `app://obsidian.md`, `capacitor://localhost`, loopback origins, and explicit `--allowed-origin` entries.
 - **HTTP security headers**: All responses emit `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `Cache-Control: no-store`.
-- **Bounded per-IP auth rate limiting**: Repeated authentication failures per client IP trigger `429 Too Many Requests` via a bounded-memory `AuthRateLimiter`.
+- **Fail-closed peer-IP auth rate limiting**: Repeated authentication failures per socket peer IP trigger `429 Too Many Requests` via a bounded-memory `AuthRateLimiter` (`10` failures / `60s` window, max `1024` tracked IPs), deliberately ignoring untrusted `X-Forwarded-For` headers so attackers cannot spoof client IPs.
+- **Dedicated SSE concurrency isolation**: Caps active `GET /mcp` SSE streams at `MAX_SSE_CONNECTIONS = 32` inside `MAX_CONCURRENT_CONNECTIONS = 64` (returning `503 Service Unavailable` when exhausted), preventing long-lived SSE streams from starving `POST /mcp`, `DELETE /mcp`, or `GET /health`.
 - **Bounded HTTP/1.1 parser & session lifecycle**: Enforces 64 max concurrent connections, 16 KiB header limit, 64 headers max, 8 MiB body limit, strict header/chunked validation, read/response timeouts, and 1-hour idle session expiry (`SESSION_IDLE_TTL`).
 
-### 4. OS, Container, Cloud & Backup Hardening
+### 4. Companion Plugin Offline Mirror Hardening
+
+- **Redirect & credential isolation**: Plugin `fetch` calls enforce `redirect: "error"` so Bearer tokens cannot leak across HTTP redirects, and URLs are stripped of embedded credentials before persisting `mirror-manifest.json`.
+- **Path & size caps**: Rejects mirror paths exceeding 512 characters, targeting dot-prefixed internal directories, or using Windows-reserved filenames, and bounds downloads at 25 MiB per file and 10,000 files total.
+- **Prototype-safe state & non-destructive conflict recovery**: Manifest lookups are prototype-safe, and conflicting local edits are preserved as non-destructive `.local-edit-*` backup files rather than overwritten.
+
+### 5. OS, Container, Cloud & Backup Hardening
 
 - **Linux `systemd --user` (`obsidian-mcp-hub daemon systemd`)**: CIS-aligned isolation with `NoNewPrivileges=true`, `PrivateTmp=true`, `PrivateDevices=true`, `ProtectSystem=strict`, `ProtectControlGroups=true`, `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectKernelLogs=true`, `ProtectClock=true`, `ProtectHostname=true`, `ProtectProc=invisible`, `ProcSubset=pid`, `RestrictNamespaces=true`, `RestrictSUIDSGID=true`, `LockPersonality=true`, `MemoryDenyWriteExecute=true`, `SystemCallArchitectures=native`, `SystemCallFilter`, `CapabilityBoundingSet=`, `AmbientCapabilities=`, `UMask=0077`, `LimitNOFILE=4096`, `TasksMax=128`, and `MemoryMax=1G`.
 - **macOS `launchd` (`obsidian-mcp-hub daemon launchd`)**: Sets `Umask` (`63` / `0077`), `ProcessType` (`Background`), and `SoftResourceLimits` (`NumberOfFiles=4096`).
@@ -41,7 +48,7 @@
 - **Hardened AWS AMI (`deploy/cloud/packer-obsidian-hub.pkr.hcl`, `deploy/cloud/harden-linux.sh`)**: Enforces IMDSv2 (`http_tokens = "required"`), encrypted GP3 EBS volumes (`encrypt_boot = true`), Tailscale-only UFW ingress (`tailscale0`), hardened SSH/sysctl defaults, and a strict `systemd` unit.
 - **Ransomware-resistant backups (`deploy/cloud/cloud-init.yaml`)**: Runs `restic rest-server --append-only` in a `0700` locked-down repository over Tailscale Serve so compromised client hosts can append encrypted snapshots without deleting or overwriting history.
 
-### 5. Software Supply-Chain Security
+### 6. Software Supply-Chain Security
 
 - **Dependency & license gates**: Enforced on every PR via `cargo audit` and `cargo deny check advisories licenses bans sources` (`deny.toml`), plus automated weekly Dependabot updates across `cargo`, `github-actions`, `docker`, and `npm` (`/obsidian-plugin`).
 - **Container vulnerability gating**: CI and release pipelines scan built images with Trivy (`CRITICAL,HIGH`, `ignore-unfixed: true`, `exit-code: "1"`) before publishing.

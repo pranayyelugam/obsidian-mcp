@@ -1,5 +1,13 @@
 import type { DataAdapter } from "obsidian";
+import { sanitizeRemoteUrl } from "./helpers";
 import type { BaseMcpClient, TreeEntryDto } from "./protocol";
+
+export const MAX_MIRROR_FILES = 10_000;
+export const MAX_MIRROR_FILE_BYTES = 25 * 1024 * 1024;
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
 
 // ---------------------------------------------------------------------------
 // Pure-TypeScript Synchronous SHA-256 (FIPS 180-4)
@@ -103,10 +111,11 @@ export function sha256Hex(bytes: Uint8Array): string {
 const TEXT_EXTENSIONS = [".md", ".canvas", ".base", ".excalidraw"];
 const MEDIA_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf"];
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WINDOWS_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 
 /** Validates that a remote vault-relative path is safe and allowed to mirror locally. */
 export function isMirrorableRemotePath(relPath: string, includeMedia: boolean): boolean {
-  if (!relPath || typeof relPath !== "string") {
+  if (!relPath || typeof relPath !== "string" || relPath.length > 512) {
     return false;
   }
   if (relPath.startsWith("/") || relPath.endsWith("/") || relPath.includes("\\")) {
@@ -124,7 +133,7 @@ export function isMirrorableRemotePath(relPath: string, includeMedia: boolean): 
 
   const segments = relPath.split("/");
   for (const seg of segments) {
-    if (seg.length === 0 || seg.startsWith(".")) {
+    if (seg.length === 0 || seg.startsWith(".") || WINDOWS_RESERVED_SEGMENT_RE.test(seg)) {
       return false;
     }
   }
@@ -343,6 +352,9 @@ export async function fetchFullRemoteTree(
             queue.push(entry.rel_path);
           }
         } else if (isMirrorableRemotePath(entry.rel_path, includeMedia)) {
+          if (!files.has(entry.rel_path) && files.size >= MAX_MIRROR_FILES) {
+            throw new Error(`Remote vault exceeds max mirror file limit (${MAX_MIRROR_FILES})`);
+          }
           files.set(entry.rel_path, entry);
         }
       }
@@ -444,6 +456,7 @@ export async function pullVaultMirror(
 ): Promise<MirrorSyncReport> {
   const startMs = Date.now();
   const nowMs = options.nowMs ?? Date.now();
+  const sanitizedRemoteUrl = sanitizeRemoteUrl(options.remoteUrl) || options.remoteUrl.trim();
   const manifest = await fs.readManifest();
 
   const stats = await client.vaultStats();
@@ -451,7 +464,11 @@ export async function pullVaultMirror(
   const vaultName = stats.vault_name ?? stats.stats?.vault_name ?? "";
   const imageCount = stats.stats?.image_count ?? 0;
 
-  const sameRemote = Boolean(manifest && manifest.remoteUrl === options.remoteUrl);
+  const sameRemote = Boolean(
+    manifest &&
+      (manifest.remoteUrl === sanitizedRemoteUrl ||
+        sanitizeRemoteUrl(manifest.remoteUrl) === sanitizedRemoteUrl),
+  );
 
   // 3. No-op fast path
   if (
@@ -552,7 +569,7 @@ export async function pullVaultMirror(
     }
 
     for (const [relPath, entry] of remoteTree.entries()) {
-      const prev = nextFiles[relPath];
+      const prev = hasOwn(nextFiles, relPath) ? nextFiles[relPath] : undefined;
       if (
         !options.forceFull &&
         prev &&
@@ -596,8 +613,11 @@ export async function pullVaultMirror(
       const item = toPull[idx];
       try {
         const res = await client.readVaultFileResource(item.relPath);
+        if (res.bytes.byteLength > MAX_MIRROR_FILE_BYTES) {
+          throw new Error(`File exceeds max mirror size (${MAX_MIRROR_FILE_BYTES} bytes)`);
+        }
         const remoteSha = sha256Hex(res.bytes);
-        const prev = nextFiles[item.relPath];
+        const prev = hasOwn(nextFiles, item.relPath) ? nextFiles[item.relPath] : undefined;
 
         if (await fs.exists(item.relPath)) {
           const localBytes = await fs.readBinary(item.relPath);
@@ -659,7 +679,7 @@ export async function pullVaultMirror(
   if (options.deleteRemovedFiles) {
     for (const relPath of toDelete) {
       try {
-        const prev = nextFiles[relPath];
+        const prev = hasOwn(nextFiles, relPath) ? nextFiles[relPath] : undefined;
         if (!prev) {
           continue;
         }
@@ -690,7 +710,7 @@ export async function pullVaultMirror(
   const canAdvanceHashes = errors.length === 0;
   const updatedManifest: MirrorManifest = {
     version: 1,
-    remoteUrl: options.remoteUrl,
+    remoteUrl: sanitizedRemoteUrl,
     vaultName,
     lastVaultHash: canAdvanceHashes
       ? remoteVaultHash

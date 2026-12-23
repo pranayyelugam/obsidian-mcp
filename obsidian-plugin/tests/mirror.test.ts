@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  MAX_MIRROR_FILE_BYTES,
   buildConflictCopyPath,
   isMirrorableRemotePath,
   pullVaultMirror,
@@ -12,7 +13,7 @@ import {
   type MirrorManifest,
   type MirrorVaultFs,
 } from "../src/mirror";
-import { McpHttpClient } from "../src/protocol";
+import { McpHttpClient, type BaseMcpClient } from "../src/protocol";
 
 function findHubBinary(): string {
   const repoRoot = path.resolve(import.meta.dir, "../..");
@@ -128,6 +129,161 @@ describe("mirror unit helpers", () => {
     expect(isMirrorableRemotePath("Docs/spec.pdf", false)).toBe(false);
     expect(isMirrorableRemotePath("Assets/image.PNG", true)).toBe(true);
     expect(isMirrorableRemotePath("Docs/spec.pdf", true)).toBe(true);
+
+    // Windows reserved device names (bare or before first '.') on any segment
+    expect(isMirrorableRemotePath("CON.md", true)).toBe(false);
+    expect(isMirrorableRemotePath("Notes/NUL.md", true)).toBe(false);
+    expect(isMirrorableRemotePath("aux.excalidraw.md", true)).toBe(false);
+    expect(isMirrorableRemotePath("COM1.pdf", true)).toBe(false);
+    expect(isMirrorableRemotePath("lpt9.png", true)).toBe(false);
+    expect(isMirrorableRemotePath("PRN/note.md", true)).toBe(false);
+    expect(isMirrorableRemotePath("Console.md", false)).toBe(true);
+
+    // Reject paths exceeding 512 characters
+    const ok512 = `${"a".repeat(509)}.md`;
+    expect(ok512.length).toBe(512);
+    expect(isMirrorableRemotePath(ok512, false)).toBe(true);
+    expect(isMirrorableRemotePath(`${"a".repeat(510)}.md`, false)).toBe(false);
+  });
+
+  function createMemoryMirrorFs(): {
+    fs: MirrorVaultFs;
+    files: Map<string, Uint8Array>;
+    getManifest: () => MirrorManifest | null;
+  } {
+    const files = new Map<string, Uint8Array>();
+    let manifest: MirrorManifest | null = null;
+    return {
+      files,
+      getManifest: () => manifest,
+      fs: {
+        async exists(relPath: string): Promise<boolean> {
+          return files.has(relPath);
+        },
+        async readBinary(relPath: string): Promise<Uint8Array> {
+          const data = files.get(relPath);
+          if (!data) throw new Error(`Missing file: ${relPath}`);
+          return data;
+        },
+        async writeBinary(relPath: string, data: Uint8Array): Promise<void> {
+          files.set(relPath, new Uint8Array(data));
+        },
+        async mkdir(): Promise<void> {},
+        async remove(relPath: string): Promise<void> {
+          files.delete(relPath);
+        },
+        async readManifest(): Promise<MirrorManifest | null> {
+          return manifest;
+        },
+        async writeManifest(next: MirrorManifest): Promise<void> {
+          manifest = next;
+        },
+      },
+    };
+  }
+
+  test("pullVaultMirror strips URL credentials before saving manifest.remoteUrl", async () => {
+    const mem = createMemoryMirrorFs();
+    const noteBytes = new TextEncoder().encode("# Hello\n");
+    const mockClient = {
+      async vaultStats() {
+        return {
+          vault_hash: "vh-1",
+          vault_name: "TestVault",
+          stats: { vault_hash: "vh-1", vault_name: "TestVault", image_count: 0 },
+        };
+      },
+      async vaultTree() {
+        return {
+          tree: [
+            {
+              rel_path: "Hello.md",
+              is_dir: false,
+              depth: 1,
+              size: noteBytes.byteLength,
+              mtime_ms: 1000,
+            },
+          ],
+          next_cursor: undefined,
+        };
+      },
+      async vaultChanges() {
+        return { changes: { current_hash: "fm-1" } };
+      },
+      async readVaultFileResource() {
+        return { bytes: noteBytes, isBinary: false, mimeType: "text/markdown" };
+      },
+    } as unknown as BaseMcpClient;
+
+    const report = await pullVaultMirror(mockClient, mem.fs, {
+      remoteUrl: "https://user:secret@example.com/mcp",
+      includeMedia: false,
+      deleteRemovedFiles: true,
+    });
+
+    expect(report.errors).toEqual([]);
+    expect(report.pulled).toBe(1);
+    expect(mem.getManifest()?.remoteUrl).toBe("https://example.com/mcp");
+  });
+
+  test("pullVaultMirror skips oversized files and records error without advancing lastVaultHash", async () => {
+    const mem = createMemoryMirrorFs();
+    const smallBytes = new TextEncoder().encode("# Small\n");
+    const oversizedBytes = new Uint8Array(MAX_MIRROR_FILE_BYTES + 1);
+
+    const mockClient = {
+      async vaultStats() {
+        return {
+          vault_hash: "vh-2",
+          vault_name: "TestVault",
+          stats: { vault_hash: "vh-2", vault_name: "TestVault", image_count: 0 },
+        };
+      },
+      async vaultTree() {
+        return {
+          tree: [
+            {
+              rel_path: "Small.md",
+              is_dir: false,
+              depth: 1,
+              size: smallBytes.byteLength,
+              mtime_ms: 1000,
+            },
+            {
+              rel_path: "TooBig.md",
+              is_dir: false,
+              depth: 1,
+              size: oversizedBytes.byteLength,
+              mtime_ms: 1000,
+            },
+          ],
+          next_cursor: undefined,
+        };
+      },
+      async vaultChanges() {
+        return { changes: { current_hash: "fm-2" } };
+      },
+      async readVaultFileResource(relPath: string) {
+        if (relPath === "TooBig.md") {
+          return { bytes: oversizedBytes, isBinary: false, mimeType: "text/markdown" };
+        }
+        return { bytes: smallBytes, isBinary: false, mimeType: "text/markdown" };
+      },
+    } as unknown as BaseMcpClient;
+
+    const report = await pullVaultMirror(mockClient, mem.fs, {
+      remoteUrl: "https://example.com/mcp",
+      includeMedia: false,
+      deleteRemovedFiles: true,
+    });
+
+    expect(report.pulled).toBe(1);
+    expect(mem.files.has("Small.md")).toBe(true);
+    expect(mem.files.has("TooBig.md")).toBe(false);
+    expect(report.errors.length).toBe(1);
+    expect(report.errors[0].path).toBe("TooBig.md");
+    expect(report.errors[0].message).toContain(`${MAX_MIRROR_FILE_BYTES}`);
+    expect(mem.getManifest()?.lastVaultHash).toBe("");
   });
 
   test("buildConflictCopyPath preserves .excalidraw.md, .md, dirs, and suffixIndex", () => {

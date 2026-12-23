@@ -16,6 +16,7 @@ use tokio::sync::{RwLock, Semaphore, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_SSE_CONNECTIONS: usize = 32;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const INIT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -372,6 +373,7 @@ struct HttpAppState {
     sessions: RwLock<HashMap<String, Arc<SessionInner>>>,
     global_notif_tx: broadcast::Sender<String>,
     auth_limiter: AuthRateLimiter,
+    sse_sem: Arc<Semaphore>,
 }
 
 /// Start the hardened Streamable HTTP MCP 2025-11-25 server and block until Ctrl-C or `shutdown`.
@@ -402,6 +404,7 @@ pub async fn serve_http(
         sessions: RwLock::new(HashMap::new()),
         global_notif_tx: global_notif_tx.clone(),
         auth_limiter: AuthRateLimiter::default(),
+        sse_sem: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
     });
 
     let watcher_handle = if cfg.watch_interval_ms > 0 {
@@ -1054,6 +1057,24 @@ async fn handle_mcp_sse(
         .await;
         return;
     };
+
+    let Ok(_sse_permit) = state.sse_sem.clone().try_acquire_owned() else {
+        let mut headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Connection".to_string(), "close".to_string()),
+        ];
+        append_cors_headers(&mut headers, validated_origin);
+        let _ = write_http_response_owned(
+            stream,
+            503,
+            "Service Unavailable",
+            &headers,
+            br#"{"error":"Too many active SSE streams"}"#,
+        )
+        .await;
+        return;
+    };
+
     session.touch();
 
     let mut headers = vec![
@@ -1818,5 +1839,20 @@ mod tests {
             map_len <= AUTH_RATE_LIMIT_MAX_TRACKED_IPS,
             "map size {map_len} exceeded bound"
         );
+    }
+
+    #[test]
+    fn sse_semaphore_caps_streams_below_connection_limit() {
+        const { assert!(MAX_SSE_CONNECTIONS < MAX_CONCURRENT_CONNECTIONS) };
+        let sem = Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS));
+        let mut permits = Vec::with_capacity(MAX_SSE_CONNECTIONS);
+        for _ in 0..MAX_SSE_CONNECTIONS {
+            permits.push(sem.clone().try_acquire_owned().expect("permit available"));
+        }
+        assert!(
+            sem.clone().try_acquire_owned().is_err(),
+            "expected (MAX_SSE_CONNECTIONS + 1)th permit acquisition to fail"
+        );
+        drop(permits);
     }
 }

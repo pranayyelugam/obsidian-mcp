@@ -405,7 +405,7 @@ function connectionStateGlyph(state?: string): string {
   }
 }
 
-function sanitizeRemoteUrl(remoteUrl?: string): string {
+export function sanitizeRemoteUrl(remoteUrl?: string): string {
   const cleanUrl = (remoteUrl ?? "").trim();
   if (!cleanUrl) return "";
   try {

@@ -1385,6 +1385,7 @@ export class McpHttpClient extends BaseMcpClient {
               Authorization: `Bearer ${this.authToken}`,
               "Mcp-Session-Id": sid,
             },
+            redirect: "error",
             signal: ac.signal,
           });
           if (!resp.ok || !resp.body) {
@@ -1473,6 +1474,7 @@ export class McpHttpClient extends BaseMcpClient {
         method: req.method,
         headers: req.headers,
         body: req.body,
+        redirect: "error",
         signal: controller.signal,
       });
       const hdrs: Record<string, string> = {};

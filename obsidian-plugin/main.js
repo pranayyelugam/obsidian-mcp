@@ -925,6 +925,11 @@ class CreateReminderModal extends import_obsidian.Modal {
 }
 
 // src/mirror.ts
+var MAX_MIRROR_FILES = 1e4;
+var MAX_MIRROR_FILE_BYTES = 25 * 1024 * 1024;
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
 var SHA256_K = new Uint32Array([
   1116352408,
   1899447441,
@@ -1060,8 +1065,9 @@ function sha256Hex(bytes) {
 var TEXT_EXTENSIONS = [".md", ".canvas", ".base", ".excalidraw"];
 var MEDIA_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf"];
 var CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+var WINDOWS_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 function isMirrorableRemotePath(relPath, includeMedia) {
-  if (!relPath || typeof relPath !== "string") {
+  if (!relPath || typeof relPath !== "string" || relPath.length > 512) {
     return false;
   }
   if (relPath.startsWith("/") || relPath.endsWith("/") || relPath.includes("\\")) {
@@ -1078,7 +1084,7 @@ function isMirrorableRemotePath(relPath, includeMedia) {
   }
   const segments = relPath.split("/");
   for (const seg of segments) {
-    if (seg.length === 0 || seg.startsWith(".")) {
+    if (seg.length === 0 || seg.startsWith(".") || WINDOWS_RESERVED_SEGMENT_RE.test(seg)) {
       return false;
     }
   }
@@ -1202,6 +1208,9 @@ async function fetchFullRemoteTree(client, includeMedia) {
             queue.push(entry.rel_path);
           }
         } else if (isMirrorableRemotePath(entry.rel_path, includeMedia)) {
+          if (!files.has(entry.rel_path) && files.size >= MAX_MIRROR_FILES) {
+            throw new Error(`Remote vault exceeds max mirror file limit (${MAX_MIRROR_FILES})`);
+          }
           files.set(entry.rel_path, entry);
         }
       }
@@ -1245,12 +1254,13 @@ async function ensureParentDirs(fs, relPath, createdDirs, inFlightDirs) {
 async function pullVaultMirror(client, fs, options) {
   const startMs = Date.now();
   const nowMs = options.nowMs ?? Date.now();
+  const sanitizedRemoteUrl = sanitizeRemoteUrl(options.remoteUrl) || options.remoteUrl.trim();
   const manifest = await fs.readManifest();
   const stats = await client.vaultStats();
   const remoteVaultHash = stats.vault_hash ?? stats.stats?.vault_hash ?? "";
   const vaultName = stats.vault_name ?? stats.stats?.vault_name ?? "";
   const imageCount = stats.stats?.image_count ?? 0;
-  const sameRemote = Boolean(manifest && manifest.remoteUrl === options.remoteUrl);
+  const sameRemote = Boolean(manifest && (manifest.remoteUrl === sanitizedRemoteUrl || sanitizeRemoteUrl(manifest.remoteUrl) === sanitizedRemoteUrl));
   if (!options.forceFull && manifest && sameRemote && manifest.lastVaultHash === remoteVaultHash && manifest.lastImageCount === imageCount && manifest.lastIncludeMedia === options.includeMedia) {
     const trackedCount = Object.keys(manifest.files).length;
     return {
@@ -1317,7 +1327,7 @@ async function pullVaultMirror(client, fs, options) {
       newFileMerkleHash = "";
     }
     for (const [relPath, entry] of remoteTree.entries()) {
-      const prev = nextFiles[relPath];
+      const prev = hasOwn(nextFiles, relPath) ? nextFiles[relPath] : undefined;
       if (!options.forceFull && prev && prev.remoteMtimeMs >= 0 && prev.remoteSize === entry.size && prev.remoteMtimeMs === entry.mtime_ms && await fs.exists(relPath)) {
         unchanged += 1;
       } else {
@@ -1349,8 +1359,11 @@ async function pullVaultMirror(client, fs, options) {
       const item = toPull[idx];
       try {
         const res = await client.readVaultFileResource(item.relPath);
+        if (res.bytes.byteLength > MAX_MIRROR_FILE_BYTES) {
+          throw new Error(`File exceeds max mirror size (${MAX_MIRROR_FILE_BYTES} bytes)`);
+        }
         const remoteSha = sha256Hex(res.bytes);
-        const prev = nextFiles[item.relPath];
+        const prev = hasOwn(nextFiles, item.relPath) ? nextFiles[item.relPath] : undefined;
         if (await fs.exists(item.relPath)) {
           const localBytes = await fs.readBinary(item.relPath);
           const localSha = sha256Hex(localBytes);
@@ -1406,7 +1419,7 @@ async function pullVaultMirror(client, fs, options) {
   if (options.deleteRemovedFiles) {
     for (const relPath of toDelete) {
       try {
-        const prev = nextFiles[relPath];
+        const prev = hasOwn(nextFiles, relPath) ? nextFiles[relPath] : undefined;
         if (!prev) {
           continue;
         }
@@ -1435,7 +1448,7 @@ async function pullVaultMirror(client, fs, options) {
   const canAdvanceHashes = errors.length === 0;
   const updatedManifest = {
     version: 1,
-    remoteUrl: options.remoteUrl,
+    remoteUrl: sanitizedRemoteUrl,
     vaultName,
     lastVaultHash: canAdvanceHashes ? remoteVaultHash : sameRemote && manifest ? manifest.lastVaultHash : "",
     lastFileMerkleHash: canAdvanceHashes ? newFileMerkleHash : sameRemote && manifest ? manifest.lastFileMerkleHash : "",
@@ -2227,6 +2240,7 @@ class McpHttpClient extends BaseMcpClient {
               Authorization: `Bearer ${this.authToken}`,
               "Mcp-Session-Id": sid
             },
+            redirect: "error",
             signal: ac.signal
           });
           if (!resp.ok || !resp.body) {
@@ -2312,6 +2326,7 @@ class McpHttpClient extends BaseMcpClient {
         method: req.method,
         headers: req.headers,
         body: req.body,
+        redirect: "error",
         signal: controller.signal
       });
       const hdrs = {};
