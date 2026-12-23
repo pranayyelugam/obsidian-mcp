@@ -582,14 +582,21 @@ export default class ObsidianMcpPlugin extends Plugin {
     document.body.classList.toggle("omcp-mode-offline", info.variant === "remote-offline");
 
     if (info.showBanner) {
-      const vaultProfile = document.querySelector(".workspace-sidedock-vault-profile");
-      if (vaultProfile?.parentElement) {
+      const fileExplorer = document.querySelector(
+        '.workspace-leaf-content[data-type="file-explorer"]',
+      );
+      if (fileExplorer) {
         if (!this.sidebarCardEl) {
-          this.sidebarCardEl = document.createElement("div");
+          this.sidebarCardEl = document.createElement("section");
           this.sidebarCardEl.className = "omcp-sidebar-card";
         }
-        if (this.sidebarCardEl.nextElementSibling !== vaultProfile) {
-          vaultProfile.before(this.sidebarCardEl);
+        const navFiles = fileExplorer.querySelector(".nav-files-container");
+        if (navFiles?.parentElement === fileExplorer) {
+          if (navFiles.nextElementSibling !== this.sidebarCardEl) {
+            navFiles.after(this.sidebarCardEl);
+          }
+        } else if (this.sidebarCardEl.parentElement !== fileExplorer) {
+          fileExplorer.append(this.sidebarCardEl);
         }
         this.sidebarCardEl.classList.remove(
           "omcp-card-remote-verified",
@@ -599,12 +606,19 @@ export default class ObsidianMcpPlugin extends Plugin {
         );
         this.sidebarCardEl.classList.add(`omcp-card-${info.variant}`);
 
-        const mainBtn = document.createElement("button");
-        mainBtn.type = "button";
-        mainBtn.className = "omcp-sidebar-card-main";
-        mainBtn.title = info.tooltip;
-        mainBtn.addEventListener("click", () => {
+        const mainEl = document.createElement("div");
+        mainEl.setAttribute("role", "button");
+        mainEl.tabIndex = 0;
+        mainEl.className = "omcp-sidebar-card-main";
+        mainEl.title = info.tooltip;
+        mainEl.addEventListener("click", () => {
           void this.activateDashboard();
+        });
+        mainEl.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            void this.activateDashboard();
+          }
         });
 
         const row1 = document.createElement("div");
@@ -627,7 +641,7 @@ export default class ObsidianMcpPlugin extends Plugin {
         subEl.className = "omcp-sidebar-card-sub";
         subEl.textContent = info.cardSubtitle;
 
-        mainBtn.append(row1, subEl);
+        mainEl.append(row1, subEl);
 
         const syncBtn = document.createElement("button");
         syncBtn.type = "button";
@@ -641,7 +655,7 @@ export default class ObsidianMcpPlugin extends Plugin {
           void this.pullOfflineMirror({ quiet: false });
         });
 
-        this.sidebarCardEl.replaceChildren(mainBtn, syncBtn);
+        this.sidebarCardEl.replaceChildren(mainEl, syncBtn);
       } else if (this.sidebarCardEl) {
         this.sidebarCardEl.remove();
         this.sidebarCardEl = null;
