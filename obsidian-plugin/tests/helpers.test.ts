@@ -5,6 +5,7 @@ import {
   effectiveActiveSecs,
   formatDurationSecs,
   formatDueLabel,
+  formatWorkspaceBanner,
   resolveBinaryCandidates,
   slugifyFilename,
   type ProjectDto,
@@ -160,5 +161,96 @@ describe("helpers", () => {
   test("slugifyFilename sanitizes special characters", () => {
     expect(slugifyFilename("API v2: Retry Budget!")).toBe("api-v2-retry-budget");
     expect(slugifyFilename("   ")).toBe("scratchpad-note");
+  });
+
+  test("formatWorkspaceBanner covers local, remote variants, and strips URL credentials", () => {
+    const localNoVault = formatWorkspaceBanner({ mode: "local" });
+    expect(localNoVault).toEqual({
+      showBanner: false,
+      variant: "local",
+      bannerText: "",
+      leafPillText: "💻 Local",
+      tooltip: "Local obsidian-mcp (stdio)",
+    });
+
+    const localWithVault = formatWorkspaceBanner({
+      mode: "local",
+      vaultName: "PersonalNotes",
+    });
+    expect(localWithVault.showBanner).toBe(false);
+    expect(localWithVault.variant).toBe("local");
+    expect(localWithVault.leafPillText).toBe("💻 Local");
+    expect(localWithVault.tooltip).toBe("Local obsidian-mcp (stdio) · Vault: PersonalNotes");
+
+    const mirroredNoCount = formatWorkspaceBanner({
+      mode: "remote",
+      remoteUrl: "https://hub.tailnet.ts.net/mcp",
+      state: "connected",
+      vaultName: "MainVault",
+      offlineMirrorEnabled: true,
+      mirroredFileCount: null,
+    });
+    expect(mirroredNoCount.showBanner).toBe(true);
+    expect(mirroredNoCount.variant).toBe("remote-mirrored");
+    expect(mirroredNoCount.bannerText).toBe(
+      "🌐 REMOTE · hub (MainVault) · Offline Mirror ON",
+    );
+    expect(mirroredNoCount.leafPillText).toBe("🌐 Remote · hub");
+    expect(mirroredNoCount.tooltip).toContain("Remote Streamable HTTP hub");
+    expect(mirroredNoCount.tooltip).toContain("https://hub.tailnet.ts.net/mcp");
+    expect(mirroredNoCount.tooltip).toContain("Vault: MainVault");
+
+    const mirroredWithCount = formatWorkspaceBanner({
+      mode: "remote",
+      remoteUrl: "https://user:supersecret@my-mac.ts.net:8443/mcp",
+      state: "connected",
+      vaultName: "MainVault",
+      offlineMirrorEnabled: true,
+      mirroredFileCount: 142,
+    });
+    expect(mirroredWithCount.variant).toBe("remote-mirrored");
+    expect(mirroredWithCount.bannerText).toBe(
+      "🌐 REMOTE · my-mac (MainVault) · Offline Mirror ON (142 files)",
+    );
+    expect(mirroredWithCount.tooltip).not.toContain("user");
+    expect(mirroredWithCount.tooltip).not.toContain("supersecret");
+    expect(mirroredWithCount.tooltip).toContain("https://my-mac.ts.net:8443/mcp");
+
+    const metadataOnly = formatWorkspaceBanner({
+      mode: "remote",
+      remoteUrl: "https://notes.example.com/mcp",
+      state: "connected",
+      offlineMirrorEnabled: false,
+    });
+    expect(metadataOnly.showBanner).toBe(true);
+    expect(metadataOnly.variant).toBe("remote-metadata-only");
+    expect(metadataOnly.bannerText).toBe(
+      "🌐 REMOTE HUB · notes.example.com · Metadata only (local notes not mirrored)",
+    );
+    expect(metadataOnly.leafPillText).toBe("🌐 Remote · notes.example.com");
+
+    const offlineWithMirror = formatWorkspaceBanner({
+      mode: "remote",
+      remoteUrl: "https://hub.tailnet.ts.net/mcp",
+      state: "disconnected",
+      offlineMirrorEnabled: true,
+    });
+    expect(offlineWithMirror.showBanner).toBe(true);
+    expect(offlineWithMirror.variant).toBe("remote-offline");
+    expect(offlineWithMirror.bannerText).toBe(
+      "🌐 REMOTE (OFFLINE) · hub · Viewing cached local mirror",
+    );
+    expect(offlineWithMirror.leafPillText).toBe("🌐 Remote (Offline)");
+
+    const offlineWithoutMirror = formatWorkspaceBanner({
+      mode: "remote",
+      remoteUrl: "https://hub.tailnet.ts.net/mcp",
+      state: "error",
+      offlineMirrorEnabled: false,
+    });
+    expect(offlineWithoutMirror.showBanner).toBe(true);
+    expect(offlineWithoutMirror.variant).toBe("remote-offline");
+    expect(offlineWithoutMirror.bannerText).toBe("🌐 REMOTE (OFFLINE) · hub");
+    expect(offlineWithoutMirror.leafPillText).toBe("🌐 Remote (Offline)");
   });
 });

@@ -405,6 +405,20 @@ function connectionStateGlyph(state?: string): string {
   }
 }
 
+function sanitizeRemoteUrl(remoteUrl?: string): string {
+  const cleanUrl = (remoteUrl ?? "").trim();
+  if (!cleanUrl) return "";
+  try {
+    const parsed = new URL(cleanUrl);
+    // Strip any accidental userinfo while preserving protocol/host/port/path
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString();
+  } catch {
+    return cleanUrl;
+  }
+}
+
 /** Format Live Local vs. Remote connection badge text, status bar text, and tooltip (never includes tokens). */
 export function formatConnectionBadge(opts: {
   mode: "local" | "remote";
@@ -417,19 +431,7 @@ export function formatConnectionBadge(opts: {
 
   if (opts.mode === "remote") {
     const shortHost = extractShortHost(opts.remoteUrl);
-    const cleanUrl = (opts.remoteUrl ?? "").trim();
-    let safeUrl = "";
-    if (cleanUrl) {
-      try {
-        const parsed = new URL(cleanUrl);
-        // Strip any accidental userinfo while preserving protocol/host/port/path
-        parsed.username = "";
-        parsed.password = "";
-        safeUrl = parsed.toString();
-      } catch {
-        safeUrl = cleanUrl;
-      }
-    }
+    const safeUrl = sanitizeRemoteUrl(opts.remoteUrl);
     const tooltipParts = ["Remote Streamable HTTP hub"];
     if (safeUrl) tooltipParts.push(safeUrl);
     if (vaultName) tooltipParts.push(`Vault: ${vaultName}`);
@@ -450,5 +452,89 @@ export function formatConnectionBadge(opts: {
     tooltip: vaultName
       ? `Local obsidian-mcp (stdio) · Vault: ${vaultName}`
       : "Local obsidian-mcp (stdio)",
+  };
+}
+
+export type WorkspaceBannerVariant =
+  | "remote-mirrored"
+  | "remote-metadata-only"
+  | "remote-offline"
+  | "local";
+
+export interface WorkspaceBannerInfo {
+  showBanner: boolean;
+  variant: WorkspaceBannerVariant;
+  bannerText: string;
+  leafPillText: string;
+  tooltip: string;
+}
+
+/** Format workspace-wide Local vs. Remote banner and leaf header pill metadata (never includes tokens). */
+export function formatWorkspaceBanner(opts: {
+  mode: "local" | "remote";
+  remoteUrl?: string;
+  state?: string;
+  vaultName?: string;
+  offlineMirrorEnabled?: boolean;
+  mirroredFileCount?: number | null;
+}): WorkspaceBannerInfo {
+  const vaultName = opts.vaultName?.trim() || undefined;
+
+  if (opts.mode === "local") {
+    return {
+      showBanner: false,
+      variant: "local",
+      bannerText: "",
+      leafPillText: "💻 Local",
+      tooltip: vaultName
+        ? `Local obsidian-mcp (stdio) · Vault: ${vaultName}`
+        : "Local obsidian-mcp (stdio)",
+    };
+  }
+
+  const shortHost = extractShortHost(opts.remoteUrl);
+  const safeUrl = sanitizeRemoteUrl(opts.remoteUrl);
+  const isOffline = opts.state === "disconnected" || opts.state === "error";
+
+  let variant: WorkspaceBannerVariant;
+  let bannerText: string;
+  let leafPillText: string;
+  let mirrorStatus: string;
+
+  if (isOffline) {
+    variant = "remote-offline";
+    bannerText = opts.offlineMirrorEnabled
+      ? `🌐 REMOTE (OFFLINE) · ${shortHost} · Viewing cached local mirror`
+      : `🌐 REMOTE (OFFLINE) · ${shortHost}`;
+    leafPillText = "🌐 Remote (Offline)";
+    mirrorStatus = opts.offlineMirrorEnabled
+      ? "Offline (viewing cached local mirror)"
+      : "Offline (disconnected)";
+  } else if (opts.offlineMirrorEnabled) {
+    variant = "remote-mirrored";
+    const vaultPart = vaultName ? ` (${vaultName})` : "";
+    const countPart =
+      typeof opts.mirroredFileCount === "number" ? ` (${opts.mirroredFileCount} files)` : "";
+    bannerText = `🌐 REMOTE · ${shortHost}${vaultPart} · Offline Mirror ON${countPart}`;
+    leafPillText = `🌐 Remote · ${shortHost}`;
+    mirrorStatus = `Offline Mirror ON${countPart}`;
+  } else {
+    variant = "remote-metadata-only";
+    bannerText = `🌐 REMOTE HUB · ${shortHost} · Metadata only (local notes not mirrored)`;
+    leafPillText = `🌐 Remote · ${shortHost}`;
+    mirrorStatus = "Metadata only (local notes not mirrored)";
+  }
+
+  const tooltipParts = ["Remote Streamable HTTP hub"];
+  if (safeUrl) tooltipParts.push(safeUrl);
+  if (vaultName) tooltipParts.push(`Vault: ${vaultName}`);
+  tooltipParts.push(mirrorStatus);
+
+  return {
+    showBanner: true,
+    variant,
+    bannerText,
+    leafPillText,
+    tooltip: tooltipParts.join(" · "),
   };
 }
