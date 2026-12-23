@@ -25,6 +25,10 @@ Desktop **and mobile** companion plugin in [`obsidian-plugin/`](./) that brings 
   - `obsidian://obsidian-mcp?view=dashboard`
   - `obsidian://obsidian-mcp?view=graph&path=...`
   - Real-time Obsidian `Notice` toasts for due `obsidian-mcp.reminders` push notifications and automatic view refreshes when AI agents mutate `.obsidian-mcp/store.obsp`
+- **Pull-Only Offline Mirror (Remote Hub Mode)**:
+  - One-way Merkle delta sync from `obsidian-mcp-hub` into the device's local vault so notes, Excalidraw drawings, canvases, images, and PDFs work offline (e.g., on flights)
+  - Enable **only on client devices** (laptop, iPhone, iPad) — never on the hub host running the canonical vault
+  - Conflict-safe: preserves unexpected local edits as `.local-edit-*` backup copies and never syncs `.obsidian-mcp/`
 
 ## Build & Test
 

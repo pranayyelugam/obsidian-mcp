@@ -129,12 +129,50 @@ export interface VaultStatsDto {
   vector_count: number;
 }
 
+export interface TreeEntryDto {
+  name: string;
+  rel_path: string;
+  is_dir: boolean;
+  depth: number;
+  size: number;
+  mtime_ms: number;
+}
+
+export interface FileChunkDiffDto {
+  rel_path: string;
+  changed_chunks: number;
+  total_chunks: number;
+}
+
+export interface MerkleDiffReportDto {
+  since_hash: string;
+  current_hash: string;
+  added_files: string[];
+  modified_files: FileChunkDiffDto[];
+  deleted_files: string[];
+  unchanged_files: number;
+}
+
 export interface VaultOverviewOutput {
   mode: string;
   vault_name?: string;
   vault_hash?: string;
+  tree?: TreeEntryDto[];
   total_entries?: number;
+  next_cursor?: string;
   stats?: VaultStatsDto;
+  changes?: MerkleDiffReportDto;
+}
+
+export interface ResourceContentDto {
+  uri: string;
+  mimeType?: string;
+  text?: string;
+  blob?: string;
+}
+
+export interface ReadResourceResultDto {
+  contents: ResourceContentDto[];
 }
 
 export interface SearchHitDto {
@@ -270,6 +308,7 @@ export interface McpNotificationEvent {
 
 const SUBSCRIBED_URIS = [
   "obsidian://reminders/due",
+  "obsidian://stats",
   "ui://obsidian-mcp/board",
   "ui://obsidian-mcp/dashboard",
 ];
@@ -365,11 +404,55 @@ export abstract class BaseMcpClient {
   abstract start(): Promise<void>;
   abstract stop(): Promise<void>;
   abstract callTool<T>(name: string, args?: Record<string, unknown>): Promise<T>;
+  abstract readResource(uri: string): Promise<ReadResourceResultDto>;
 
   // ---- Typed Convenience Methods ----
 
   vaultStats(): Promise<VaultOverviewOutput> {
     return this.callTool<VaultOverviewOutput>("vault_overview", { mode: "stats" });
+  }
+
+  vaultTree(params?: {
+    folder?: string;
+    depth?: number;
+    limit?: number;
+    cursor?: string;
+  }): Promise<VaultOverviewOutput> {
+    return this.callTool<VaultOverviewOutput>("vault_overview", {
+      mode: "tree",
+      folder: params?.folder || undefined,
+      depth: params?.depth,
+      limit: params?.limit,
+      cursor: params?.cursor || undefined,
+    });
+  }
+
+  vaultChanges(sinceHash?: string): Promise<VaultOverviewOutput> {
+    return this.callTool<VaultOverviewOutput>("vault_overview", {
+      mode: "changes",
+      since_hash: sinceHash || undefined,
+    });
+  }
+
+  async readVaultFileResource(
+    relPath: string,
+  ): Promise<{ bytes: Uint8Array; isBinary: boolean; mimeType?: string }> {
+    const uri = "obsidian://note/" + relPath.split("/").map(encodeURIComponent).join("/");
+    const res = await this.readResource(uri);
+    const item = res?.contents?.[0];
+    if (item && typeof item.blob === "string") {
+      const decoded = atob(item.blob);
+      const bytes = new Uint8Array(decoded.length);
+      for (let i = 0; i < decoded.length; i++) {
+        bytes[i] = decoded.charCodeAt(i);
+      }
+      return { bytes, isBinary: true, mimeType: item.mimeType };
+    }
+    if (item && typeof item.text === "string") {
+      const bytes = new TextEncoder().encode(item.text);
+      return { bytes, isBinary: false, mimeType: item.mimeType };
+    }
+    throw new Error(`Resource '${uri}' returned no text or blob content`);
   }
 
   searchVault(params: {
@@ -1019,6 +1102,13 @@ export class McpStdioClient extends BaseMcpClient {
     return extractToolResult<T>(name, res);
   }
 
+  async readResource(uri: string): Promise<ReadResourceResultDto> {
+    if (this.state !== "connected") {
+      await this.start();
+    }
+    return this.request<ReadResourceResultDto>("resources/read", { uri });
+  }
+
   async stop(): Promise<void> {
     const child = this.proc;
     this.proc = null;
@@ -1457,6 +1547,10 @@ export class McpHttpClient extends BaseMcpClient {
       arguments: stripUndefined(args),
     });
     return extractToolResult<T>(name, res);
+  }
+
+  async readResource(uri: string): Promise<ReadResourceResultDto> {
+    return this.rpcRequest<ReadResourceResultDto>("resources/read", { uri });
   }
 
   async stop(): Promise<void> {

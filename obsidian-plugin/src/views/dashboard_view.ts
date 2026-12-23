@@ -184,6 +184,19 @@ export class WorkspaceDashboardView extends ItemView {
     }
 
     const headerActions = header.createDiv({ cls: "omcp-toolbar-controls" });
+    if (this.plugin.isRemoteMode()) {
+      const mirrorBtn = headerActions.createEl("button", {
+        cls: "omcp-btn",
+        text: "Pull Mirror",
+        attr: { title: "Pull latest offline vault copy from remote hub" },
+      });
+      mirrorBtn.addEventListener("click", () => {
+        mirrorBtn.disabled = true;
+        void this.plugin.pullOfflineMirror({ quiet: false }).finally(() => {
+          mirrorBtn.disabled = false;
+        });
+      });
+    }
     const syncBtn = headerActions.createEl("button", { cls: "omcp-btn", text: "Sync Boards" });
     syncBtn.addEventListener("click", () => {
       void this.plugin

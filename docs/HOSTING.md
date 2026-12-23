@@ -125,9 +125,10 @@ obsidian-mcp-hub init codex       --url https://mac-mini.tail1234.ts.net/mcp --a
 ## 5. Note Sync & Companion Plugin (Desktop + iOS / Android)
 
 ### Note Sync (Exclude `.obsidian-mcp/`)
-Markdown/Excalidraw files still sync to each device via either **Obsidian Sync** or **Self-Hosted LiveSync** (CouchDB on your Mac mini over Tailscale).
+- **Pull-Only Offline Mirror (Recommended for Read-Heavy & Flight Use)**: Built directly into the companion plugin in Remote Hub mode—enable **Offline Mirror (Pull-Only from Hub)** on client devices only (MacBook, iPhone, iPad; never on the hub host) for zero-infrastructure one-way Merkle delta sync of notes and media with conflict-safe `.local-edit-*` backups.
+- **Two-Way Sync (Obsidian Sync or Self-Hosted LiveSync)**: If you edit notes heavily across devices, Markdown/Excalidraw files can sync via **Obsidian Sync** or **Self-Hosted LiveSync** (CouchDB on your Mac mini over Tailscale).
 
-**Critical rule**: Never sync `.obsidian-mcp/` between devices. Exclude `.obsidian-mcp` in your sync plugin / ignore filters so `store.obsp` has a single canonical writer on the hub.
+**Critical rule**: Never sync `.obsidian-mcp/` between devices. Exclude `.obsidian-mcp` in your sync plugin / ignore filters so `store.obsp` has a single canonical writer on the hub (Offline Mirror never syncs `.obsidian-mcp/`).
 
 ### Companion Plugin in Remote Mode (Works on Mobile Too)
 1. Build and install the plugin on your desktop vault:

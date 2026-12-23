@@ -7,6 +7,7 @@ import {
   type TaskDto,
 } from "./helpers";
 import { CreateOrEditTaskModal, CreateReminderModal, CreateScratchpadModal } from "./modals";
+import { createObsidianMirrorFs, pullVaultMirror, type MirrorSyncReport } from "./mirror";
 import {
   BaseMcpClient,
   McpHttpClient,
@@ -25,6 +26,8 @@ export default class ObsidianMcpPlugin extends Plugin {
   private activeTask: TaskDto | null = null;
   private connectedVaultName: string | null = null;
   private refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private mirrorDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private mirrorInProgress = false;
   private reconnectAttempts = 0;
   private unloading = false;
 
@@ -110,6 +113,15 @@ export default class ObsidianMcpPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "pull-offline-mirror",
+      name: "Pull Offline Vault Copy from Hub",
+      icon: "download-cloud",
+      callback: () => {
+        void this.pullOfflineMirror({ forceFull: false, quiet: false });
+      },
+    });
+
+    this.addCommand({
       id: "graph-neighborhood-active-note",
       name: "Open Graph Neighborhood for Active Note",
       icon: "git-fork",
@@ -145,6 +157,11 @@ export default class ObsidianMcpPlugin extends Plugin {
     // Connect lazily in background without blocking Obsidian startup.
     void this.ensureClient()
       .then(() => this.syncActiveTimerStatus())
+      .then(() => {
+        if (this.shouldAutoPullMirror()) {
+          void this.pullOfflineMirror({ quiet: true });
+        }
+      })
       .catch(() => {
         this.updateStatusBar();
       });
@@ -155,6 +172,10 @@ export default class ObsidianMcpPlugin extends Plugin {
     if (this.refreshDebounceTimer) {
       clearTimeout(this.refreshDebounceTimer);
       this.refreshDebounceTimer = null;
+    }
+    if (this.mirrorDebounceTimer) {
+      clearTimeout(this.mirrorDebounceTimer);
+      this.mirrorDebounceTimer = null;
     }
     if (this.client) {
       const c = this.client;
@@ -195,6 +216,125 @@ export default class ObsidianMcpPlugin extends Plugin {
       this.reconnectAttempts = 0;
     }
     return this.client;
+  }
+
+  isRemoteMode(): boolean {
+    return !Platform.isDesktopApp || this.settings.connectionMode === "remote";
+  }
+
+  private shouldAutoPullMirror(): boolean {
+    return (
+      !this.unloading &&
+      this.isRemoteMode() &&
+      this.settings.offlineMirrorEnabled &&
+      this.settings.offlineMirrorAutoPull
+    );
+  }
+
+  private getMirrorManifestPath(): string {
+    const dir = this.manifest.dir?.trim() || `${this.app.vault.configDir}/plugins/obsidian-mcp`;
+    return `${dir}/mirror-manifest.json`;
+  }
+
+  async getMirrorSummary(): Promise<{
+    fileCount: number;
+    lastSyncedAtMs: number;
+    vaultName: string;
+  } | null> {
+    try {
+      const m = await createObsidianMirrorFs(
+        this.app.vault.adapter,
+        this.getMirrorManifestPath(),
+      ).readManifest();
+      if (!m) {
+        return null;
+      }
+      return {
+        fileCount: Object.keys(m.files).length,
+        lastSyncedAtMs: m.lastSyncedAtMs,
+        vaultName: m.vaultName,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async pullOfflineMirror(
+    opts: { forceFull?: boolean; quiet?: boolean } = {},
+  ): Promise<MirrorSyncReport | null> {
+    if (!this.isRemoteMode()) {
+      if (!opts.quiet) {
+        new Notice("Offline Mirror is only available in Remote Hub mode.");
+      }
+      return null;
+    }
+    if (!this.settings.remoteUrl.trim()) {
+      if (!opts.quiet) {
+        new Notice("Configure your Remote MCP server URL first.");
+      }
+      return null;
+    }
+    if (this.mirrorInProgress) {
+      if (!opts.quiet) {
+        new Notice("Offline mirror sync is already running.");
+      }
+      return null;
+    }
+
+    this.mirrorInProgress = true;
+    this.updateStatusBar();
+
+    try {
+      const client = await this.ensureClient();
+      const fs = createObsidianMirrorFs(this.app.vault.adapter, this.getMirrorManifestPath());
+      const report = await pullVaultMirror(client, fs, {
+        remoteUrl: this.settings.remoteUrl.trim(),
+        includeMedia: this.settings.offlineMirrorIncludeMedia,
+        deleteRemovedFiles: this.settings.offlineMirrorDeleteRemoved,
+        forceFull: opts.forceFull ?? false,
+      });
+
+      if (!opts.quiet) {
+        if (report.mode === "noop") {
+          new Notice(`Offline mirror up to date (${report.totalTrackedFiles} files).`, 4000);
+        } else {
+          new Notice(
+            `Offline mirror (${report.mode}): pulled ${report.pulled}, adopted ${report.adopted}, deleted ${report.deleted} (${(report.durationMs / 1000).toFixed(1)}s).`,
+            5000,
+          );
+        }
+        if (report.conflicts.length > 0) {
+          new Notice(
+            `Offline mirror preserved ${report.conflicts.length} local edit(s) as backup copy / kept on disk.`,
+            8000,
+          );
+        }
+        if (report.errors.length > 0) {
+          new Notice(
+            `Offline mirror had ${report.errors.length} error(s): ${report.errors[0].path} — ${report.errors[0].message}`,
+            8000,
+          );
+        }
+      } else if (report.pulled > 0 || report.deleted > 0 || report.conflicts.length > 0) {
+        new Notice(
+          `Offline mirror synced: +${report.pulled} / -${report.deleted}${report.conflicts.length ? ` (${report.conflicts.length} conflict(s) preserved)` : ""}.`,
+          5000,
+        );
+      }
+
+      return report;
+    } catch (err) {
+      if (!opts.quiet) {
+        new Notice(
+          `Offline mirror sync failed: ${err instanceof Error ? err.message : String(err)}`,
+          7000,
+        );
+      }
+      return null;
+    } finally {
+      this.mirrorInProgress = false;
+      this.updateStatusBar();
+    }
   }
 
   getConnectionSummary(): ConnectionBadgeInfo {
@@ -281,9 +421,26 @@ export default class ObsidianMcpPlugin extends Plugin {
       return;
     }
 
-    if (ev.method === "notifications/resources/updated" && this.settings.refreshOnExternalChange) {
-      this.scheduleRefreshAllViews();
+    if (ev.method === "notifications/resources/updated") {
+      if (this.settings.refreshOnExternalChange) {
+        this.scheduleRefreshAllViews();
+      }
+      if (this.shouldAutoPullMirror()) {
+        this.scheduleAutoMirrorPull();
+      }
     }
+  }
+
+  private scheduleAutoMirrorPull(): void {
+    if (this.mirrorDebounceTimer) {
+      clearTimeout(this.mirrorDebounceTimer);
+    }
+    this.mirrorDebounceTimer = setTimeout(() => {
+      this.mirrorDebounceTimer = null;
+      if (this.shouldAutoPullMirror()) {
+        void this.pullOfflineMirror({ quiet: true });
+      }
+    }, 1500);
   }
 
   private scheduleRefreshAllViews(): void {
@@ -347,7 +504,9 @@ export default class ObsidianMcpPlugin extends Plugin {
     if (!this.statusBarEl) return;
     const state = this.client?.getState() ?? "disconnected";
     const summary = this.getConnectionSummary();
-    if (state === "connected" && this.activeTask) {
+    if (this.mirrorInProgress) {
+      this.statusBarEl.setText("⬇ Syncing offline mirror...");
+    } else if (state === "connected" && this.activeTask) {
       const secs = effectiveActiveSecs(this.activeTask, Date.now());
       const suffix = summary.mode === "remote" ? `Remote (${summary.shortHost})` : "Local";
       this.statusBarEl.setText(`⏱ ${this.activeTask.title} (${formatDurationSecs(secs)}) · ${suffix}`);

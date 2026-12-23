@@ -251,6 +251,7 @@ Choose the deployment mode that fits your environment. The core `obsidian-mcp` b
    ```
 
    - **Exclude `.obsidian-mcp/` from note sync** (Obsidian Sync or LiveSync) so `store.obsp` has one canonical writer on the hub.
+   - **Pull-Only Offline Mirror**: For zero-infrastructure offline/flight reading on client devices, enable **Offline Mirror (Pull-Only from Hub)** in plugin settings to Merkle-sync notes and media one-way from the hub.
    - Verify the live status bar badge reads `MCP ● Remote (<host>)` on desktop and iOS/Android.
 
 6. **Further Reading**:

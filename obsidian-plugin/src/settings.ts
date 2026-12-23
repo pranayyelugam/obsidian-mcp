@@ -12,6 +12,10 @@ export interface ObsidianMcpSettings {
   showReminderToasts: boolean;
   refreshOnExternalChange: boolean;
   modelDir: string;
+  offlineMirrorEnabled: boolean;
+  offlineMirrorAutoPull: boolean;
+  offlineMirrorIncludeMedia: boolean;
+  offlineMirrorDeleteRemoved: boolean;
 }
 
 export const DEFAULT_SETTINGS: ObsidianMcpSettings = {
@@ -23,6 +27,10 @@ export const DEFAULT_SETTINGS: ObsidianMcpSettings = {
   showReminderToasts: true,
   refreshOnExternalChange: true,
   modelDir: "",
+  offlineMirrorEnabled: false,
+  offlineMirrorAutoPull: true,
+  offlineMirrorIncludeMedia: true,
+  offlineMirrorDeleteRemoved: true,
 };
 
 export class ObsidianMcpSettingTab extends PluginSettingTab {
@@ -207,5 +215,121 @@ export class ObsidianMcpSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           });
       });
+
+    new Setting(parentEl).setName("Offline Mirror (Pull-Only from Hub)").setHeading();
+
+    parentEl.createDiv({
+      cls: "omcp-muted-note omcp-mirror-warning",
+      text: "One-way pull from your remote hub into this device's local vault so notes, images, and Excalidraw drawings work offline (e.g., on flights). Enable ONLY on client devices (MacBook, iPhone, iPad) — never on the Mac mini hosting the canonical vault.",
+    });
+
+    new Setting(parentEl)
+      .setName("Enable Offline Mirror (Pull-Only)")
+      .setDesc("Mirror remote vault files onto this device for offline reading.")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.offlineMirrorEnabled)
+          .onChange(async (value) => {
+            this.plugin.settings.offlineMirrorEnabled = value;
+            await this.plugin.saveSettings();
+            this.display();
+          }),
+      );
+
+    if (this.plugin.settings.offlineMirrorEnabled) {
+      new Setting(parentEl)
+        .setName("Auto-pull on connect & live hub updates (SSE)")
+        .setDesc(
+          "Automatically pull Merkle deltas on startup and when the hub emits resource updates.",
+        )
+        .addToggle((toggle) =>
+          toggle
+            .setValue(this.plugin.settings.offlineMirrorAutoPull)
+            .onChange(async (value) => {
+              this.plugin.settings.offlineMirrorAutoPull = value;
+              await this.plugin.saveSettings();
+            }),
+        );
+
+      new Setting(parentEl)
+        .setName("Include images & PDFs")
+        .setDesc("Also mirror PNG, JPEG, WebP, GIF, and PDF attachments alongside notes.")
+        .addToggle((toggle) =>
+          toggle
+            .setValue(this.plugin.settings.offlineMirrorIncludeMedia)
+            .onChange(async (value) => {
+              this.plugin.settings.offlineMirrorIncludeMedia = value;
+              await this.plugin.saveSettings();
+            }),
+        );
+
+      new Setting(parentEl)
+        .setName("Delete locally unchanged files removed on hub")
+        .setDesc(
+          "Remove local mirrored files deleted on the hub only if their local SHA-256 matches the last synced copy.",
+        )
+        .addToggle((toggle) =>
+          toggle
+            .setValue(this.plugin.settings.offlineMirrorDeleteRemoved)
+            .onChange(async (value) => {
+              this.plugin.settings.offlineMirrorDeleteRemoved = value;
+              await this.plugin.saveSettings();
+            }),
+        );
+
+      const syncSetting = new Setting(parentEl)
+        .setName("Sync offline copy")
+        .setDesc("Checking local mirror status...");
+
+      void this.plugin.getMirrorSummary().then((summary) => {
+        if (!summary) {
+          syncSetting.setDesc("Not synced yet on this device.");
+          return;
+        }
+        const rel = formatRelativeSyncTime(summary.lastSyncedAtMs);
+        const local = new Date(summary.lastSyncedAtMs).toLocaleString();
+        syncSetting.setDesc(
+          `Last synced ${rel} (${local}) · ${summary.fileCount} mirrored file(s)`,
+        );
+      });
+
+      syncSetting
+        .addButton((btn) =>
+          btn
+            .setButtonText("Pull Now")
+            .setCta()
+            .onClick(async () => {
+              btn.setDisabled(true);
+              btn.setButtonText("Pulling...");
+              try {
+                await this.plugin.pullOfflineMirror({ forceFull: false, quiet: false });
+              } finally {
+                this.display();
+              }
+            }),
+        )
+        .addButton((btn) =>
+          btn.setButtonText("Full Resync").onClick(async () => {
+            btn.setDisabled(true);
+            btn.setButtonText("Resyncing...");
+            try {
+              await this.plugin.pullOfflineMirror({ forceFull: true, quiet: false });
+            } finally {
+              this.display();
+            }
+          }),
+        );
+    }
   }
+}
+
+function formatRelativeSyncTime(tsMs: number): string {
+  const diffSecs = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSecs < 60) return "just now";
+  const mins = Math.floor(diffSecs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
 }

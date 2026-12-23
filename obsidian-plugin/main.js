@@ -872,9 +872,546 @@ class CreateReminderModal extends import_obsidian.Modal {
   }
 }
 
+// src/mirror.ts
+var SHA256_K = new Uint32Array([
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+]);
+function rotr(x, n) {
+  return x >>> n | x << 32 - n;
+}
+function sha256Hex(bytes) {
+  const len = bytes.length;
+  const totalLen = Math.ceil((len + 9) / 64) * 64;
+  const padded = new Uint8Array(totalLen);
+  padded.set(bytes);
+  padded[len] = 128;
+  const view = new DataView(padded.buffer);
+  const bitLen = len * 8;
+  view.setUint32(totalLen - 8, Math.floor(bitLen / 4294967296), false);
+  view.setUint32(totalLen - 4, bitLen >>> 0, false);
+  let h0 = 1779033703;
+  let h1 = 3144134277;
+  let h2 = 1013904242;
+  let h3 = 2773480762;
+  let h4 = 1359893119;
+  let h5 = 2600822924;
+  let h6 = 528734635;
+  let h7 = 1541459225;
+  const w = new Int32Array(64);
+  for (let offset = 0;offset < totalLen; offset += 64) {
+    for (let i = 0;i < 16; i++) {
+      w[i] = view.getInt32(offset + i * 4, false);
+    }
+    for (let i = 16;i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ w[i - 15] >>> 3;
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ w[i - 2] >>> 10;
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1 | 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0;i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = e & f ^ ~e & g;
+      const temp1 = h + S1 + ch + SHA256_K[i] + w[i] | 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = a & b ^ a & c ^ b & c;
+      const temp2 = S0 + maj | 0;
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1 | 0;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2 | 0;
+    }
+    h0 = h0 + a | 0;
+    h1 = h1 + b | 0;
+    h2 = h2 + c | 0;
+    h3 = h3 + d | 0;
+    h4 = h4 + e | 0;
+    h5 = h5 + f | 0;
+    h6 = h6 + g | 0;
+    h7 = h7 + h | 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((word) => (word >>> 0).toString(16).padStart(8, "0")).join("");
+}
+var TEXT_EXTENSIONS = [".md", ".canvas", ".base", ".excalidraw"];
+var MEDIA_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf"];
+var CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+function isMirrorableRemotePath(relPath, includeMedia) {
+  if (!relPath || typeof relPath !== "string") {
+    return false;
+  }
+  if (relPath.startsWith("/") || relPath.endsWith("/") || relPath.includes("\\")) {
+    return false;
+  }
+  if (CONTROL_CHAR_RE.test(relPath)) {
+    return false;
+  }
+  if (relPath.includes("..")) {
+    const segments2 = relPath.split("/");
+    if (segments2.some((seg) => seg === "..")) {
+      return false;
+    }
+  }
+  const segments = relPath.split("/");
+  for (const seg of segments) {
+    if (seg.length === 0 || seg.startsWith(".")) {
+      return false;
+    }
+  }
+  const lower = relPath.toLowerCase();
+  if (TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+    return true;
+  }
+  if (includeMedia && MEDIA_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+    return true;
+  }
+  return false;
+}
+function buildConflictCopyPath(relPath, nowMs, suffixIndex = 0) {
+  const d = new Date(nowMs);
+  const yyyy = String(d.getUTCFullYear()).padStart(4, "0");
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const min = String(d.getUTCMinutes()).padStart(2, "0");
+  const stamp = `${yyyy}${mm}${dd}-${hh}${min}`;
+  const suffix = suffixIndex > 0 ? `-${suffixIndex + 1}` : "";
+  const lastSlash = relPath.lastIndexOf("/");
+  const dir = lastSlash >= 0 ? relPath.slice(0, lastSlash + 1) : "";
+  const base = lastSlash >= 0 ? relPath.slice(lastSlash + 1) : relPath;
+  const lowerBase = base.toLowerCase();
+  if (lowerBase.endsWith(".excalidraw.md")) {
+    const extLen = ".excalidraw.md".length;
+    const stem = base.slice(0, base.length - extLen);
+    const ext = base.slice(base.length - extLen);
+    return `${dir}${stem}.local-edit-${stamp}${suffix}${ext}`;
+  }
+  const lastDot = base.lastIndexOf(".");
+  if (lastDot > 0) {
+    const stem = base.slice(0, lastDot);
+    const ext = base.slice(lastDot);
+    return `${dir}${stem}.local-edit-${stamp}${suffix}${ext}`;
+  }
+  return `${dir}${base}.local-edit-${stamp}${suffix}`;
+}
+function createObsidianMirrorFs(adapter, manifestPath) {
+  const rawAdapter = adapter;
+  const ensureDirHierarchy = async (relDir) => {
+    const parts = relDir.split("/").filter((p) => p.length > 0);
+    let current = "";
+    for (const part of parts) {
+      current = current ? `${current}/${part}` : part;
+      try {
+        if (!await rawAdapter.exists(current)) {
+          await rawAdapter.mkdir(current);
+        }
+      } catch {}
+    }
+  };
+  return {
+    exists(relPath) {
+      return rawAdapter.exists(relPath);
+    },
+    async readBinary(relPath) {
+      return new Uint8Array(await rawAdapter.readBinary(relPath));
+    },
+    async writeBinary(relPath, data) {
+      const copy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+      await rawAdapter.writeBinary(relPath, copy);
+    },
+    async mkdir(relDir) {
+      try {
+        await rawAdapter.mkdir(relDir);
+      } catch {}
+    },
+    async remove(relPath) {
+      await rawAdapter.remove(relPath);
+    },
+    async readManifest() {
+      if (!await rawAdapter.exists(manifestPath)) {
+        return null;
+      }
+      try {
+        const raw = await rawAdapter.read(manifestPath);
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || parsed.version !== 1 || !parsed.files || typeof parsed.files !== "object") {
+          return null;
+        }
+        return parsed;
+      } catch {
+        return null;
+      }
+    },
+    async writeManifest(manifest) {
+      const lastSlash = manifestPath.lastIndexOf("/");
+      if (lastSlash > 0) {
+        await ensureDirHierarchy(manifestPath.slice(0, lastSlash));
+      }
+      await rawAdapter.write(manifestPath, JSON.stringify(manifest, null, 2));
+    }
+  };
+}
+var MAX_TREE_DEPTH = 6;
+var TREE_PAGE_LIMIT = 500;
+var MAX_WALKED_DIRS = 2000;
+function hasHiddenSegment(relPath) {
+  return relPath.split("/").some((seg) => seg.length === 0 || seg.startsWith("."));
+}
+async function fetchFullRemoteTree(client, includeMedia) {
+  const files = new Map;
+  const queue = [""];
+  const visitedDirs = new Set([""]);
+  while (queue.length > 0 && visitedDirs.size <= MAX_WALKED_DIRS) {
+    const folder = queue.shift();
+    let cursor = undefined;
+    while (true) {
+      const res = await client.vaultTree({
+        folder: folder || undefined,
+        depth: MAX_TREE_DEPTH,
+        limit: TREE_PAGE_LIMIT,
+        cursor
+      });
+      for (const entry of res.tree ?? []) {
+        if (entry.is_dir) {
+          if (entry.depth === MAX_TREE_DEPTH && !hasHiddenSegment(entry.rel_path) && !visitedDirs.has(entry.rel_path) && visitedDirs.size < MAX_WALKED_DIRS) {
+            visitedDirs.add(entry.rel_path);
+            queue.push(entry.rel_path);
+          }
+        } else if (isMirrorableRemotePath(entry.rel_path, includeMedia)) {
+          files.set(entry.rel_path, entry);
+        }
+      }
+      if (!res.next_cursor) {
+        break;
+      }
+      cursor = res.next_cursor;
+    }
+  }
+  return files;
+}
+async function ensureParentDirs(fs, relPath, createdDirs, inFlightDirs) {
+  const lastSlash = relPath.lastIndexOf("/");
+  if (lastSlash <= 0) {
+    return;
+  }
+  const dirPath = relPath.slice(0, lastSlash);
+  if (createdDirs.has(dirPath)) {
+    return;
+  }
+  const parts = dirPath.split("/");
+  let current = "";
+  for (const part of parts) {
+    current = current ? `${current}/${part}` : part;
+    if (createdDirs.has(current)) {
+      continue;
+    }
+    let pending = inFlightDirs.get(current);
+    if (!pending) {
+      const target = current;
+      pending = fs.mkdir(target).then(() => {
+        createdDirs.add(target);
+      }).finally(() => {
+        inFlightDirs.delete(target);
+      });
+      inFlightDirs.set(target, pending);
+    }
+    await pending;
+  }
+}
+async function pullVaultMirror(client, fs, options) {
+  const startMs = Date.now();
+  const nowMs = options.nowMs ?? Date.now();
+  const manifest = await fs.readManifest();
+  const stats = await client.vaultStats();
+  const remoteVaultHash = stats.vault_hash ?? stats.stats?.vault_hash ?? "";
+  const vaultName = stats.vault_name ?? stats.stats?.vault_name ?? "";
+  const imageCount = stats.stats?.image_count ?? 0;
+  const sameRemote = Boolean(manifest && manifest.remoteUrl === options.remoteUrl);
+  if (!options.forceFull && manifest && sameRemote && manifest.lastVaultHash === remoteVaultHash && manifest.lastImageCount === imageCount && manifest.lastIncludeMedia === options.includeMedia) {
+    const trackedCount = Object.keys(manifest.files).length;
+    return {
+      mode: "noop",
+      pulled: 0,
+      adopted: 0,
+      unchanged: trackedCount,
+      deleted: 0,
+      conflicts: [],
+      errors: [],
+      totalTrackedFiles: trackedCount,
+      vaultHash: remoteVaultHash,
+      fileMerkleHash: manifest.lastFileMerkleHash,
+      durationMs: Date.now() - startMs
+    };
+  }
+  const nextFiles = sameRemote && manifest ? { ...manifest.files } : {};
+  let mode = "tree";
+  const toPull = [];
+  let toDelete = [];
+  let unchanged = 0;
+  let newFileMerkleHash = "";
+  let usedDelta = false;
+  if (!options.forceFull && sameRemote && manifest && manifest.lastFileMerkleHash && manifest.lastImageCount === imageCount && manifest.lastIncludeMedia === options.includeMedia) {
+    try {
+      const changesRes = await client.vaultChanges(manifest.lastFileMerkleHash);
+      const changes = changesRes.changes;
+      if (changes && changes.added_files.length + changes.modified_files.length + changes.deleted_files.length > 0) {
+        usedDelta = true;
+        mode = "delta";
+        newFileMerkleHash = changes.current_hash;
+        const pullPaths = new Set;
+        for (const p of changes.added_files) {
+          if (isMirrorableRemotePath(p, options.includeMedia)) {
+            pullPaths.add(p);
+          }
+        }
+        for (const mod of changes.modified_files) {
+          if (isMirrorableRemotePath(mod.rel_path, options.includeMedia)) {
+            pullPaths.add(mod.rel_path);
+          }
+        }
+        for (const relPath of pullPaths) {
+          toPull.push({ relPath, size: -1, mtimeMs: -1 });
+        }
+        const deletePaths = new Set;
+        for (const p of changes.deleted_files) {
+          if (isMirrorableRemotePath(p, options.includeMedia) && !pullPaths.has(p)) {
+            deletePaths.add(p);
+          }
+        }
+        toDelete = Array.from(deletePaths);
+        unchanged = changes.unchanged_files;
+      }
+    } catch {}
+  }
+  if (!usedDelta) {
+    mode = "tree";
+    const remoteTree = await fetchFullRemoteTree(client, options.includeMedia);
+    try {
+      const c = await client.vaultChanges();
+      newFileMerkleHash = c.changes?.current_hash ?? "";
+    } catch {
+      newFileMerkleHash = "";
+    }
+    for (const [relPath, entry] of remoteTree.entries()) {
+      const prev = nextFiles[relPath];
+      if (!options.forceFull && prev && prev.remoteMtimeMs >= 0 && prev.remoteSize === entry.size && prev.remoteMtimeMs === entry.mtime_ms && await fs.exists(relPath)) {
+        unchanged += 1;
+      } else {
+        toPull.push({ relPath, size: entry.size, mtimeMs: entry.mtime_ms });
+      }
+    }
+    for (const relPath of Object.keys(nextFiles)) {
+      if (!remoteTree.has(relPath)) {
+        toDelete.push(relPath);
+      }
+    }
+  }
+  const concurrency = Math.max(1, Math.min(options.concurrency ?? 6, 16));
+  const createdDirs = new Set;
+  const inFlightDirs = new Map;
+  const conflicts = [];
+  const errors = [];
+  let pulled = 0;
+  let adopted = 0;
+  let nextIdx = 0;
+  let done = 0;
+  const total = toPull.length;
+  const runWorker = async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= toPull.length) {
+        break;
+      }
+      const item = toPull[idx];
+      try {
+        const res = await client.readVaultFileResource(item.relPath);
+        const remoteSha = sha256Hex(res.bytes);
+        const prev = nextFiles[item.relPath];
+        if (await fs.exists(item.relPath)) {
+          const localBytes = await fs.readBinary(item.relPath);
+          const localSha = sha256Hex(localBytes);
+          if (localSha === remoteSha) {
+            adopted += 1;
+          } else if (prev && localSha === prev.sha256) {
+            await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
+            await fs.writeBinary(item.relPath, res.bytes);
+            pulled += 1;
+          } else {
+            let suffixIdx = 0;
+            let backupPath = buildConflictCopyPath(item.relPath, nowMs, suffixIdx);
+            while (await fs.exists(backupPath)) {
+              suffixIdx += 1;
+              backupPath = buildConflictCopyPath(item.relPath, nowMs, suffixIdx);
+            }
+            await ensureParentDirs(fs, backupPath, createdDirs, inFlightDirs);
+            await fs.writeBinary(backupPath, localBytes);
+            await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
+            await fs.writeBinary(item.relPath, res.bytes);
+            pulled += 1;
+            conflicts.push({
+              path: item.relPath,
+              backupPath,
+              reason: "preserved-local-edit"
+            });
+          }
+        } else {
+          await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
+          await fs.writeBinary(item.relPath, res.bytes);
+          pulled += 1;
+        }
+        nextFiles[item.relPath] = {
+          sha256: remoteSha,
+          remoteSize: item.size >= 0 ? item.size : res.bytes.byteLength,
+          remoteMtimeMs: item.mtimeMs,
+          syncedAtMs: nowMs
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        errors.push({ path: item.relPath, message });
+      } finally {
+        done += 1;
+        options.onProgress?.(done, total);
+      }
+    }
+  };
+  if (toPull.length > 0) {
+    const workerCount = Math.min(concurrency, toPull.length);
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  }
+  let deleted = 0;
+  if (options.deleteRemovedFiles) {
+    for (const relPath of toDelete) {
+      try {
+        const prev = nextFiles[relPath];
+        if (!prev) {
+          continue;
+        }
+        if (await fs.exists(relPath)) {
+          const localSha = sha256Hex(await fs.readBinary(relPath));
+          if (localSha === prev.sha256) {
+            await fs.remove(relPath);
+            deleted += 1;
+            delete nextFiles[relPath];
+          } else {
+            delete nextFiles[relPath];
+            conflicts.push({
+              path: relPath,
+              reason: "kept-local-edit-of-deleted-file"
+            });
+          }
+        } else {
+          delete nextFiles[relPath];
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        errors.push({ path: relPath, message });
+      }
+    }
+  }
+  const canAdvanceHashes = errors.length === 0;
+  const updatedManifest = {
+    version: 1,
+    remoteUrl: options.remoteUrl,
+    vaultName,
+    lastVaultHash: canAdvanceHashes ? remoteVaultHash : sameRemote && manifest ? manifest.lastVaultHash : "",
+    lastFileMerkleHash: canAdvanceHashes ? newFileMerkleHash : sameRemote && manifest ? manifest.lastFileMerkleHash : "",
+    lastImageCount: canAdvanceHashes ? imageCount : sameRemote && manifest ? manifest.lastImageCount : 0,
+    lastIncludeMedia: canAdvanceHashes ? options.includeMedia : sameRemote && manifest ? manifest.lastIncludeMedia : options.includeMedia,
+    lastSyncedAtMs: nowMs,
+    files: nextFiles
+  };
+  await fs.writeManifest(updatedManifest);
+  return {
+    mode,
+    pulled,
+    adopted,
+    unchanged,
+    deleted,
+    conflicts,
+    errors,
+    totalTrackedFiles: Object.keys(nextFiles).length,
+    vaultHash: remoteVaultHash,
+    fileMerkleHash: newFileMerkleHash,
+    durationMs: Date.now() - startMs
+  };
+}
+
 // src/protocol.ts
 var SUBSCRIBED_URIS = [
   "obsidian://reminders/due",
+  "obsidian://stats",
   "ui://obsidian-mcp/board",
   "ui://obsidian-mcp/dashboard"
 ];
@@ -946,6 +1483,39 @@ class BaseMcpClient {
   }
   vaultStats() {
     return this.callTool("vault_overview", { mode: "stats" });
+  }
+  vaultTree(params) {
+    return this.callTool("vault_overview", {
+      mode: "tree",
+      folder: params?.folder || undefined,
+      depth: params?.depth,
+      limit: params?.limit,
+      cursor: params?.cursor || undefined
+    });
+  }
+  vaultChanges(sinceHash) {
+    return this.callTool("vault_overview", {
+      mode: "changes",
+      since_hash: sinceHash || undefined
+    });
+  }
+  async readVaultFileResource(relPath) {
+    const uri = "obsidian://note/" + relPath.split("/").map(encodeURIComponent).join("/");
+    const res = await this.readResource(uri);
+    const item = res?.contents?.[0];
+    if (item && typeof item.blob === "string") {
+      const decoded = atob(item.blob);
+      const bytes = new Uint8Array(decoded.length);
+      for (let i = 0;i < decoded.length; i++) {
+        bytes[i] = decoded.charCodeAt(i);
+      }
+      return { bytes, isBinary: true, mimeType: item.mimeType };
+    }
+    if (item && typeof item.text === "string") {
+      const bytes = new TextEncoder().encode(item.text);
+      return { bytes, isBinary: false, mimeType: item.mimeType };
+    }
+    throw new Error(`Resource '${uri}' returned no text or blob content`);
   }
   searchVault(params) {
     return this.callTool("search_vault", {
@@ -1396,6 +1966,12 @@ class McpStdioClient extends BaseMcpClient {
     });
     return extractToolResult(name, res);
   }
+  async readResource(uri) {
+    if (this.state !== "connected") {
+      await this.start();
+    }
+    return this.request("resources/read", { uri });
+  }
   async stop() {
     const child = this.proc;
     this.proc = null;
@@ -1745,6 +2321,9 @@ class McpHttpClient extends BaseMcpClient {
     });
     return extractToolResult(name, res);
   }
+  async readResource(uri) {
+    return this.rpcRequest("resources/read", { uri });
+  }
   async stop() {
     this.stopped = true;
     const sid = this.sessionId;
@@ -1776,7 +2355,11 @@ var DEFAULT_SETTINGS = {
   autoSyncProjections: true,
   showReminderToasts: true,
   refreshOnExternalChange: true,
-  modelDir: ""
+  modelDir: "",
+  offlineMirrorEnabled: false,
+  offlineMirrorAutoPull: true,
+  offlineMirrorIncludeMedia: true,
+  offlineMirrorDeleteRemoved: true
 };
 
 class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
@@ -1862,7 +2445,71 @@ class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
         await this.plugin.saveSettings();
       });
     });
+    new import_obsidian2.Setting(parentEl).setName("Offline Mirror (Pull-Only from Hub)").setHeading();
+    parentEl.createDiv({
+      cls: "omcp-muted-note omcp-mirror-warning",
+      text: "One-way pull from your remote hub into this device's local vault so notes, images, and Excalidraw drawings work offline (e.g., on flights). Enable ONLY on client devices (MacBook, iPhone, iPad) — never on the Mac mini hosting the canonical vault."
+    });
+    new import_obsidian2.Setting(parentEl).setName("Enable Offline Mirror (Pull-Only)").setDesc("Mirror remote vault files onto this device for offline reading.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorEnabled).onChange(async (value) => {
+      this.plugin.settings.offlineMirrorEnabled = value;
+      await this.plugin.saveSettings();
+      this.display();
+    }));
+    if (this.plugin.settings.offlineMirrorEnabled) {
+      new import_obsidian2.Setting(parentEl).setName("Auto-pull on connect & live hub updates (SSE)").setDesc("Automatically pull Merkle deltas on startup and when the hub emits resource updates.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorAutoPull).onChange(async (value) => {
+        this.plugin.settings.offlineMirrorAutoPull = value;
+        await this.plugin.saveSettings();
+      }));
+      new import_obsidian2.Setting(parentEl).setName("Include images & PDFs").setDesc("Also mirror PNG, JPEG, WebP, GIF, and PDF attachments alongside notes.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorIncludeMedia).onChange(async (value) => {
+        this.plugin.settings.offlineMirrorIncludeMedia = value;
+        await this.plugin.saveSettings();
+      }));
+      new import_obsidian2.Setting(parentEl).setName("Delete locally unchanged files removed on hub").setDesc("Remove local mirrored files deleted on the hub only if their local SHA-256 matches the last synced copy.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorDeleteRemoved).onChange(async (value) => {
+        this.plugin.settings.offlineMirrorDeleteRemoved = value;
+        await this.plugin.saveSettings();
+      }));
+      const syncSetting = new import_obsidian2.Setting(parentEl).setName("Sync offline copy").setDesc("Checking local mirror status...");
+      this.plugin.getMirrorSummary().then((summary) => {
+        if (!summary) {
+          syncSetting.setDesc("Not synced yet on this device.");
+          return;
+        }
+        const rel = formatRelativeSyncTime(summary.lastSyncedAtMs);
+        const local = new Date(summary.lastSyncedAtMs).toLocaleString();
+        syncSetting.setDesc(`Last synced ${rel} (${local}) · ${summary.fileCount} mirrored file(s)`);
+      });
+      syncSetting.addButton((btn) => btn.setButtonText("Pull Now").setCta().onClick(async () => {
+        btn.setDisabled(true);
+        btn.setButtonText("Pulling...");
+        try {
+          await this.plugin.pullOfflineMirror({ forceFull: false, quiet: false });
+        } finally {
+          this.display();
+        }
+      })).addButton((btn) => btn.setButtonText("Full Resync").onClick(async () => {
+        btn.setDisabled(true);
+        btn.setButtonText("Resyncing...");
+        try {
+          await this.plugin.pullOfflineMirror({ forceFull: true, quiet: false });
+        } finally {
+          this.display();
+        }
+      }));
+    }
   }
+}
+function formatRelativeSyncTime(tsMs) {
+  const diffSecs = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSecs < 60)
+    return "just now";
+  const mins = Math.floor(diffSecs / 60);
+  if (mins < 60)
+    return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24)
+    return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
 }
 
 // src/views/dashboard_view.ts
@@ -2003,6 +2650,19 @@ class WorkspaceDashboardView extends import_obsidian3.ItemView {
       });
     }
     const headerActions = header.createDiv({ cls: "omcp-toolbar-controls" });
+    if (this.plugin.isRemoteMode()) {
+      const mirrorBtn = headerActions.createEl("button", {
+        cls: "omcp-btn",
+        text: "Pull Mirror",
+        attr: { title: "Pull latest offline vault copy from remote hub" }
+      });
+      mirrorBtn.addEventListener("click", () => {
+        mirrorBtn.disabled = true;
+        this.plugin.pullOfflineMirror({ quiet: false }).finally(() => {
+          mirrorBtn.disabled = false;
+        });
+      });
+    }
     const syncBtn = headerActions.createEl("button", { cls: "omcp-btn", text: "Sync Boards" });
     syncBtn.addEventListener("click", () => {
       this.plugin.ensureClient().then((c) => c.syncProjections()).then((res) => {
@@ -3570,6 +4230,8 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
   activeTask = null;
   connectedVaultName = null;
   refreshDebounceTimer = null;
+  mirrorDebounceTimer = null;
+  mirrorInProgress = false;
   reconnectAttempts = 0;
   unloading = false;
   async onload() {
@@ -3644,6 +4306,14 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
       }
     });
     this.addCommand({
+      id: "pull-offline-mirror",
+      name: "Pull Offline Vault Copy from Hub",
+      icon: "download-cloud",
+      callback: () => {
+        this.pullOfflineMirror({ forceFull: false, quiet: false });
+      }
+    });
+    this.addCommand({
       id: "graph-neighborhood-active-note",
       name: "Open Graph Neighborhood for Active Note",
       icon: "git-fork",
@@ -3670,7 +4340,11 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     this.registerInterval(window.setInterval(() => {
       this.updateStatusBar();
     }, 1000));
-    this.ensureClient().then(() => this.syncActiveTimerStatus()).catch(() => {
+    this.ensureClient().then(() => this.syncActiveTimerStatus()).then(() => {
+      if (this.shouldAutoPullMirror()) {
+        this.pullOfflineMirror({ quiet: true });
+      }
+    }).catch(() => {
       this.updateStatusBar();
     });
   }
@@ -3679,6 +4353,10 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     if (this.refreshDebounceTimer) {
       clearTimeout(this.refreshDebounceTimer);
       this.refreshDebounceTimer = null;
+    }
+    if (this.mirrorDebounceTimer) {
+      clearTimeout(this.mirrorDebounceTimer);
+      this.mirrorDebounceTimer = null;
     }
     if (this.client) {
       const c = this.client;
@@ -3712,6 +4390,87 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
       this.reconnectAttempts = 0;
     }
     return this.client;
+  }
+  isRemoteMode() {
+    return !import_obsidian6.Platform.isDesktopApp || this.settings.connectionMode === "remote";
+  }
+  shouldAutoPullMirror() {
+    return !this.unloading && this.isRemoteMode() && this.settings.offlineMirrorEnabled && this.settings.offlineMirrorAutoPull;
+  }
+  getMirrorManifestPath() {
+    const dir = this.manifest.dir?.trim() || `${this.app.vault.configDir}/plugins/obsidian-mcp`;
+    return `${dir}/mirror-manifest.json`;
+  }
+  async getMirrorSummary() {
+    try {
+      const m = await createObsidianMirrorFs(this.app.vault.adapter, this.getMirrorManifestPath()).readManifest();
+      if (!m) {
+        return null;
+      }
+      return {
+        fileCount: Object.keys(m.files).length,
+        lastSyncedAtMs: m.lastSyncedAtMs,
+        vaultName: m.vaultName
+      };
+    } catch {
+      return null;
+    }
+  }
+  async pullOfflineMirror(opts = {}) {
+    if (!this.isRemoteMode()) {
+      if (!opts.quiet) {
+        new import_obsidian6.Notice("Offline Mirror is only available in Remote Hub mode.");
+      }
+      return null;
+    }
+    if (!this.settings.remoteUrl.trim()) {
+      if (!opts.quiet) {
+        new import_obsidian6.Notice("Configure your Remote MCP server URL first.");
+      }
+      return null;
+    }
+    if (this.mirrorInProgress) {
+      if (!opts.quiet) {
+        new import_obsidian6.Notice("Offline mirror sync is already running.");
+      }
+      return null;
+    }
+    this.mirrorInProgress = true;
+    this.updateStatusBar();
+    try {
+      const client = await this.ensureClient();
+      const fs = createObsidianMirrorFs(this.app.vault.adapter, this.getMirrorManifestPath());
+      const report = await pullVaultMirror(client, fs, {
+        remoteUrl: this.settings.remoteUrl.trim(),
+        includeMedia: this.settings.offlineMirrorIncludeMedia,
+        deleteRemovedFiles: this.settings.offlineMirrorDeleteRemoved,
+        forceFull: opts.forceFull ?? false
+      });
+      if (!opts.quiet) {
+        if (report.mode === "noop") {
+          new import_obsidian6.Notice(`Offline mirror up to date (${report.totalTrackedFiles} files).`, 4000);
+        } else {
+          new import_obsidian6.Notice(`Offline mirror (${report.mode}): pulled ${report.pulled}, adopted ${report.adopted}, deleted ${report.deleted} (${(report.durationMs / 1000).toFixed(1)}s).`, 5000);
+        }
+        if (report.conflicts.length > 0) {
+          new import_obsidian6.Notice(`Offline mirror preserved ${report.conflicts.length} local edit(s) as backup copy / kept on disk.`, 8000);
+        }
+        if (report.errors.length > 0) {
+          new import_obsidian6.Notice(`Offline mirror had ${report.errors.length} error(s): ${report.errors[0].path} — ${report.errors[0].message}`, 8000);
+        }
+      } else if (report.pulled > 0 || report.deleted > 0 || report.conflicts.length > 0) {
+        new import_obsidian6.Notice(`Offline mirror synced: +${report.pulled} / -${report.deleted}${report.conflicts.length ? ` (${report.conflicts.length} conflict(s) preserved)` : ""}.`, 5000);
+      }
+      return report;
+    } catch (err) {
+      if (!opts.quiet) {
+        new import_obsidian6.Notice(`Offline mirror sync failed: ${err instanceof Error ? err.message : String(err)}`, 7000);
+      }
+      return null;
+    } finally {
+      this.mirrorInProgress = false;
+      this.updateStatusBar();
+    }
   }
   getConnectionSummary() {
     const mode = !import_obsidian6.Platform.isDesktopApp || this.settings.connectionMode === "remote" ? "remote" : "local";
@@ -3784,9 +4543,25 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
       }
       return;
     }
-    if (ev.method === "notifications/resources/updated" && this.settings.refreshOnExternalChange) {
-      this.scheduleRefreshAllViews();
+    if (ev.method === "notifications/resources/updated") {
+      if (this.settings.refreshOnExternalChange) {
+        this.scheduleRefreshAllViews();
+      }
+      if (this.shouldAutoPullMirror()) {
+        this.scheduleAutoMirrorPull();
+      }
     }
+  }
+  scheduleAutoMirrorPull() {
+    if (this.mirrorDebounceTimer) {
+      clearTimeout(this.mirrorDebounceTimer);
+    }
+    this.mirrorDebounceTimer = setTimeout(() => {
+      this.mirrorDebounceTimer = null;
+      if (this.shouldAutoPullMirror()) {
+        this.pullOfflineMirror({ quiet: true });
+      }
+    }, 1500);
   }
   scheduleRefreshAllViews() {
     if (this.refreshDebounceTimer) {
@@ -3838,7 +4613,9 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
       return;
     const state = this.client?.getState() ?? "disconnected";
     const summary = this.getConnectionSummary();
-    if (state === "connected" && this.activeTask) {
+    if (this.mirrorInProgress) {
+      this.statusBarEl.setText("⬇ Syncing offline mirror...");
+    } else if (state === "connected" && this.activeTask) {
       const secs = effectiveActiveSecs(this.activeTask, Date.now());
       const suffix = summary.mode === "remote" ? `Remote (${summary.shortHost})` : "Local";
       this.statusBarEl.setText(`⏱ ${this.activeTask.title} (${formatDurationSecs(secs)}) · ${suffix}`);
