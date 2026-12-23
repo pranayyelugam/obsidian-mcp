@@ -486,6 +486,7 @@ export function formatConnectionBadge(opts: {
 }
 
 export type WorkspaceBannerVariant =
+  | "remote-verified"
   | "remote-mirrored"
   | "remote-metadata-only"
   | "remote-offline"
@@ -497,9 +498,12 @@ export interface WorkspaceBannerInfo {
   bannerText: string;
   leafPillText: string;
   tooltip: string;
+  cardHost: string;
+  cardTag: string;
+  cardSubtitle: string;
 }
 
-/** Format workspace-wide Local vs. Remote banner and leaf header pill metadata (never includes tokens). */
+/** Format workspace-wide Local vs. Remote sidebar card and leaf header pill metadata (never includes tokens). */
 export function formatWorkspaceBanner(opts: {
   mode: "local" | "remote";
   remoteUrl?: string;
@@ -517,10 +521,13 @@ export function formatWorkspaceBanner(opts: {
       showBanner: false,
       variant: "local",
       bannerText: "",
-      leafPillText: "💻 Local",
+      leafPillText: "Local",
       tooltip: vaultName
         ? `Local obsidian-mcp (stdio) · Vault: ${vaultName}`
         : "Local obsidian-mcp (stdio)",
+      cardHost: vaultName || "local",
+      cardTag: "LOCAL",
+      cardSubtitle: vaultName || "Local vault",
     };
   }
 
@@ -529,38 +536,68 @@ export function formatWorkspaceBanner(opts: {
   const isOffline = opts.state === "disconnected" || opts.state === "error";
   const isVerified = opts.serverIdentityPinned === true && !isOffline;
   const shortKey = opts.serverKeyId ? ` · key:${opts.serverKeyId.slice(0, 8)}` : "";
+  const countPart =
+    typeof opts.mirroredFileCount === "number" ? ` (${opts.mirroredFileCount} files)` : "";
 
   let variant: WorkspaceBannerVariant;
-  let bannerText: string;
+  let cardTag: string;
+  let cardSubtitle: string;
   let leafPillText: string;
+  let bannerText: string;
   let mirrorStatus: string;
 
   if (isOffline) {
     variant = "remote-offline";
-    bannerText = opts.offlineMirrorEnabled
-      ? `🌐 REMOTE (OFFLINE) · ${shortHost} · Viewing cached local mirror`
-      : `🌐 REMOTE (OFFLINE) · ${shortHost}`;
-    leafPillText = "🌐 Remote (Offline)";
+    cardTag = "OFFLINE";
+    cardSubtitle = opts.offlineMirrorEnabled
+      ? typeof opts.mirroredFileCount === "number"
+        ? `Cached mirror · ${opts.mirroredFileCount} files`
+        : "Cached local mirror"
+      : "Hub unreachable";
+    leafPillText = `Offline · ${shortHost}`;
+    bannerText = `Offline · ${shortHost} · ${cardSubtitle}`;
     mirrorStatus = opts.offlineMirrorEnabled
       ? "Offline (viewing cached local mirror)"
       : "Offline (disconnected)";
+  } else if (isVerified) {
+    variant = "remote-verified";
+    cardTag = "VERIFIED";
+    cardSubtitle = [
+      vaultName ?? "",
+      opts.serverKeyId ? `key:${opts.serverKeyId.slice(0, 8)}` : "",
+      opts.offlineMirrorEnabled
+        ? typeof opts.mirroredFileCount === "number"
+          ? `${opts.mirroredFileCount} files`
+          : "Mirror ON"
+        : "Metadata only",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    leafPillText = `Verified · ${shortHost}`;
+    mirrorStatus = opts.offlineMirrorEnabled
+      ? `Offline Mirror ON${countPart}`
+      : "Metadata only (local notes not mirrored)";
+    bannerText = `Verified · ${shortHost}${cardSubtitle ? ` · ${cardSubtitle}` : ""}`;
   } else if (opts.offlineMirrorEnabled) {
     variant = "remote-mirrored";
-    const vaultPart = vaultName ? ` (${vaultName})` : "";
-    const countPart =
-      typeof opts.mirroredFileCount === "number" ? ` (${opts.mirroredFileCount} files)` : "";
-    bannerText = isVerified
-      ? `🔒 VERIFIED · ${shortHost}${vaultPart}${shortKey} · Offline Mirror ON${countPart}`
-      : `🌐 REMOTE · ${shortHost}${vaultPart} · Offline Mirror ON${countPart}`;
-    leafPillText = isVerified ? `🔒 Verified · ${shortHost}` : `🌐 Remote · ${shortHost}`;
+    cardTag = "REMOTE";
+    cardSubtitle = [
+      vaultName ?? "",
+      "Mirror",
+      typeof opts.mirroredFileCount === "number" ? `${opts.mirroredFileCount} files` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    leafPillText = `Remote · ${shortHost}`;
     mirrorStatus = `Offline Mirror ON${countPart}`;
+    bannerText = `Remote · ${shortHost} · ${cardSubtitle}`;
   } else {
     variant = "remote-metadata-only";
-    bannerText = isVerified
-      ? `🔒 VERIFIED · ${shortHost}${shortKey} · Metadata only (local notes not mirrored)`
-      : `🌐 REMOTE HUB · ${shortHost} · Metadata only (local notes not mirrored)`;
-    leafPillText = isVerified ? `🔒 Verified · ${shortHost}` : `🌐 Remote · ${shortHost}`;
+    cardTag = "REMOTE";
+    cardSubtitle = "Metadata only · local notes";
+    leafPillText = `Remote · ${shortHost}`;
     mirrorStatus = "Metadata only (local notes not mirrored)";
+    bannerText = `Remote · ${shortHost} · ${cardSubtitle}`;
   }
 
   const tooltipParts = ["Remote Streamable HTTP hub"];
@@ -582,5 +619,8 @@ export function formatWorkspaceBanner(opts: {
     bannerText,
     leafPillText,
     tooltip: tooltipParts.join(" · "),
+    cardHost: shortHost,
+    cardTag,
+    cardSubtitle,
   };
 }

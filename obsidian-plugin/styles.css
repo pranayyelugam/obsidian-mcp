@@ -984,84 +984,227 @@
 }
 
 /* Workspace-wide Local vs. Remote indicators */
-.omcp-workspace-banner {
-  width: 100%;
-  box-sizing: border-box;
-  min-height: 28px;
-  padding: 3px 12px;
-  line-height: 1.2;
-  font-size: var(--font-ui-smaller);
+@keyframes omcp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.omcp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  display: inline-block;
+  background: var(--text-faint);
+}
+
+.omcp-sidebar-card {
+  margin: 6px 8px 4px;
+  padding: 7px 8px 7px 10px;
+  border-radius: 8px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  border-top: 2px solid var(--color-blue);
-  border-bottom: 1px solid var(--background-modifier-border);
+  gap: 6px;
   flex: 0 0 auto;
+  min-width: 0;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary-alt);
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
 
-.omcp-banner-remote-mirrored {
-  border-top-color: var(--color-blue);
-  background: color-mix(in srgb, var(--color-blue) 12%, var(--background-secondary));
-  border-bottom-color: color-mix(in srgb, var(--color-blue) 35%, var(--background-modifier-border));
+.omcp-sidebar-card:hover {
+  border-color: var(--background-modifier-border-hover);
 }
 
-.omcp-banner-remote-metadata-only,
-.omcp-banner-remote-offline {
-  border-top-color: var(--color-orange);
-  background: color-mix(in srgb, var(--color-orange) 14%, var(--background-secondary));
-  border-bottom-color: color-mix(in srgb, var(--color-orange) 40%, var(--background-modifier-border));
-}
-
-.omcp-banner-label {
+.omcp-sidebar-card-main {
   background: transparent;
   border: none;
+  flex: 1 1 auto;
+  min-width: 0;
   text-align: left;
-  font-weight: 600;
-  cursor: pointer;
-  box-shadow: none;
-  height: auto;
   padding: 0;
+  height: auto;
+  box-shadow: none;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.omcp-sidebar-card-row1 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.omcp-sidebar-card-host {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-normal);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.omcp-sidebar-card-tag {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex: 0 0 auto;
+  line-height: 1.4;
+}
+
+.omcp-sidebar-card-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 13px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.omcp-sidebar-card-sync {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.omcp-sidebar-card-sync:hover {
+  background: var(--background-modifier-hover);
   color: var(--text-normal);
 }
 
-.omcp-banner-actions {
-  display: flex;
-  gap: 6px;
-  align-items: center;
+.omcp-sidebar-card-sync:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
-.omcp-banner-btn {
-  padding: 2px 8px;
-  font-size: 11px;
-  border-radius: var(--radius-s);
-  height: auto;
-  box-shadow: none;
+.omcp-sidebar-card-sync.is-syncing svg {
+  animation: omcp-spin 0.9s linear infinite;
+}
+
+.omcp-card-remote-verified {
+  border-color: color-mix(in srgb, var(--color-green) 36%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--color-green) 7%, var(--background-primary-alt));
+}
+
+.omcp-card-remote-verified .omcp-dot {
+  background: var(--color-green);
+}
+
+.omcp-card-remote-verified .omcp-sidebar-card-tag {
+  color: var(--color-green);
+  background: color-mix(in srgb, var(--color-green) 14%, transparent);
+}
+
+.omcp-card-remote-mirrored {
+  border-color: color-mix(in srgb, var(--color-blue) 36%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--color-blue) 7%, var(--background-primary-alt));
+}
+
+.omcp-card-remote-mirrored .omcp-dot {
+  background: var(--color-blue);
+}
+
+.omcp-card-remote-mirrored .omcp-sidebar-card-tag {
+  color: var(--color-blue);
+  background: color-mix(in srgb, var(--color-blue) 14%, transparent);
+}
+
+.omcp-card-remote-metadata-only,
+.omcp-card-remote-offline {
+  border-color: color-mix(in srgb, var(--color-orange) 38%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--color-orange) 8%, var(--background-primary-alt));
+}
+
+.omcp-card-remote-metadata-only .omcp-dot,
+.omcp-card-remote-offline .omcp-dot {
+  background: var(--color-orange);
+}
+
+.omcp-card-remote-metadata-only .omcp-sidebar-card-tag,
+.omcp-card-remote-offline .omcp-sidebar-card-tag {
+  color: var(--color-orange);
+  background: color-mix(in srgb, var(--color-orange) 14%, transparent);
 }
 
 .omcp-leaf-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border-radius: 999px;
-  padding: 2px 8px;
+  padding: 2px 9px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
+  line-height: 1.3;
+  height: 22px;
+  box-shadow: none;
   cursor: pointer;
   white-space: nowrap;
-  height: auto;
-  box-shadow: none;
   margin-right: 4px;
+  transition: background-color 120ms ease;
+}
+
+.omcp-leaf-badge-verified {
+  color: var(--color-green);
+  border: 1px solid color-mix(in srgb, var(--color-green) 38%, transparent);
+  background: color-mix(in srgb, var(--color-green) 12%, transparent);
+}
+
+.omcp-leaf-badge-verified .omcp-dot {
+  background: var(--color-green);
+}
+
+.omcp-leaf-badge-verified:hover {
+  background: color-mix(in srgb, var(--color-green) 18%, transparent);
 }
 
 .omcp-leaf-badge-remote {
   color: var(--color-blue);
-  border: 1px solid color-mix(in srgb, var(--color-blue) 45%, transparent);
-  background: color-mix(in srgb, var(--color-blue) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-blue) 38%, transparent);
+  background: color-mix(in srgb, var(--color-blue) 12%, transparent);
+}
+
+.omcp-leaf-badge-remote .omcp-dot {
+  background: var(--color-blue);
+}
+
+.omcp-leaf-badge-remote:hover {
+  background: color-mix(in srgb, var(--color-blue) 18%, transparent);
 }
 
 .omcp-leaf-badge-offline {
   color: var(--color-orange);
-  border: 1px solid color-mix(in srgb, var(--color-orange) 45%, transparent);
-  background: color-mix(in srgb, var(--color-orange) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-orange) 38%, transparent);
+  background: color-mix(in srgb, var(--color-orange) 12%, transparent);
+}
+
+.omcp-leaf-badge-offline .omcp-dot {
+  background: var(--color-orange);
+}
+
+.omcp-leaf-badge-offline:hover {
+  background: color-mix(in srgb, var(--color-orange) 18%, transparent);
 }
 
 .omcp-leaf-badge-local {
@@ -1070,20 +1213,34 @@
   background: var(--background-secondary);
 }
 
+.omcp-leaf-badge-local .omcp-dot {
+  background: var(--text-faint);
+}
+
+.omcp-leaf-badge-local:hover {
+  background: var(--background-modifier-hover);
+}
+
 .omcp-statusbar-remote {
+  display: inline-flex;
+  align-items: center;
   border-radius: 999px;
   padding: 1px 8px;
+  line-height: 1.3;
   color: var(--color-blue);
-  font-weight: 600;
-  border: 1px solid color-mix(in srgb, var(--color-blue) 45%, transparent);
-  background: color-mix(in srgb, var(--color-blue) 14%, transparent);
+  font-weight: 500;
+  border: 1px solid color-mix(in srgb, var(--color-blue) 38%, transparent);
+  background: color-mix(in srgb, var(--color-blue) 12%, transparent);
 }
 
 .omcp-statusbar-local {
+  display: inline-flex;
+  align-items: center;
   border-radius: 999px;
   padding: 1px 8px;
-  color: var(--text-normal);
-  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-muted);
+  font-weight: 500;
   border: 1px solid var(--background-modifier-border);
   background: var(--background-secondary);
 }

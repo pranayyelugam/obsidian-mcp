@@ -370,8 +370,11 @@ function formatWorkspaceBanner(opts) {
       showBanner: false,
       variant: "local",
       bannerText: "",
-      leafPillText: "\uD83D\uDCBB Local",
-      tooltip: vaultName ? `Local obsidian-mcp (stdio) · Vault: ${vaultName}` : "Local obsidian-mcp (stdio)"
+      leafPillText: "Local",
+      tooltip: vaultName ? `Local obsidian-mcp (stdio) · Vault: ${vaultName}` : "Local obsidian-mcp (stdio)",
+      cardHost: vaultName || "local",
+      cardTag: "LOCAL",
+      cardSubtitle: vaultName || "Local vault"
     };
   }
   const shortHost = extractShortHost(opts.remoteUrl);
@@ -379,27 +382,49 @@ function formatWorkspaceBanner(opts) {
   const isOffline = opts.state === "disconnected" || opts.state === "error";
   const isVerified = opts.serverIdentityPinned === true && !isOffline;
   const shortKey = opts.serverKeyId ? ` · key:${opts.serverKeyId.slice(0, 8)}` : "";
+  const countPart = typeof opts.mirroredFileCount === "number" ? ` (${opts.mirroredFileCount} files)` : "";
   let variant;
-  let bannerText;
+  let cardTag;
+  let cardSubtitle;
   let leafPillText;
+  let bannerText;
   let mirrorStatus;
   if (isOffline) {
     variant = "remote-offline";
-    bannerText = opts.offlineMirrorEnabled ? `\uD83C\uDF10 REMOTE (OFFLINE) · ${shortHost} · Viewing cached local mirror` : `\uD83C\uDF10 REMOTE (OFFLINE) · ${shortHost}`;
-    leafPillText = "\uD83C\uDF10 Remote (Offline)";
+    cardTag = "OFFLINE";
+    cardSubtitle = opts.offlineMirrorEnabled ? typeof opts.mirroredFileCount === "number" ? `Cached mirror · ${opts.mirroredFileCount} files` : "Cached local mirror" : "Hub unreachable";
+    leafPillText = `Offline · ${shortHost}`;
+    bannerText = `Offline · ${shortHost} · ${cardSubtitle}`;
     mirrorStatus = opts.offlineMirrorEnabled ? "Offline (viewing cached local mirror)" : "Offline (disconnected)";
+  } else if (isVerified) {
+    variant = "remote-verified";
+    cardTag = "VERIFIED";
+    cardSubtitle = [
+      vaultName ?? "",
+      opts.serverKeyId ? `key:${opts.serverKeyId.slice(0, 8)}` : "",
+      opts.offlineMirrorEnabled ? typeof opts.mirroredFileCount === "number" ? `${opts.mirroredFileCount} files` : "Mirror ON" : "Metadata only"
+    ].filter(Boolean).join(" · ");
+    leafPillText = `Verified · ${shortHost}`;
+    mirrorStatus = opts.offlineMirrorEnabled ? `Offline Mirror ON${countPart}` : "Metadata only (local notes not mirrored)";
+    bannerText = `Verified · ${shortHost}${cardSubtitle ? ` · ${cardSubtitle}` : ""}`;
   } else if (opts.offlineMirrorEnabled) {
     variant = "remote-mirrored";
-    const vaultPart = vaultName ? ` (${vaultName})` : "";
-    const countPart = typeof opts.mirroredFileCount === "number" ? ` (${opts.mirroredFileCount} files)` : "";
-    bannerText = isVerified ? `\uD83D\uDD12 VERIFIED · ${shortHost}${vaultPart}${shortKey} · Offline Mirror ON${countPart}` : `\uD83C\uDF10 REMOTE · ${shortHost}${vaultPart} · Offline Mirror ON${countPart}`;
-    leafPillText = isVerified ? `\uD83D\uDD12 Verified · ${shortHost}` : `\uD83C\uDF10 Remote · ${shortHost}`;
+    cardTag = "REMOTE";
+    cardSubtitle = [
+      vaultName ?? "",
+      "Mirror",
+      typeof opts.mirroredFileCount === "number" ? `${opts.mirroredFileCount} files` : ""
+    ].filter(Boolean).join(" · ");
+    leafPillText = `Remote · ${shortHost}`;
     mirrorStatus = `Offline Mirror ON${countPart}`;
+    bannerText = `Remote · ${shortHost} · ${cardSubtitle}`;
   } else {
     variant = "remote-metadata-only";
-    bannerText = isVerified ? `\uD83D\uDD12 VERIFIED · ${shortHost}${shortKey} · Metadata only (local notes not mirrored)` : `\uD83C\uDF10 REMOTE HUB · ${shortHost} · Metadata only (local notes not mirrored)`;
-    leafPillText = isVerified ? `\uD83D\uDD12 Verified · ${shortHost}` : `\uD83C\uDF10 Remote · ${shortHost}`;
+    cardTag = "REMOTE";
+    cardSubtitle = "Metadata only · local notes";
+    leafPillText = `Remote · ${shortHost}`;
     mirrorStatus = "Metadata only (local notes not mirrored)";
+    bannerText = `Remote · ${shortHost} · ${cardSubtitle}`;
   }
   const tooltipParts = ["Remote Streamable HTTP hub"];
   if (isVerified) {
@@ -418,7 +443,10 @@ function formatWorkspaceBanner(opts) {
     variant,
     bannerText,
     leafPillText,
-    tooltip: tooltipParts.join(" · ")
+    tooltip: tooltipParts.join(" · "),
+    cardHost: shortHost,
+    cardTag,
+    cardSubtitle
   };
 }
 
@@ -4914,7 +4942,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
   settings = { ...DEFAULT_SETTINGS };
   client = null;
   statusBarEl = null;
-  workspaceBannerEl = null;
+  sidebarCardEl = null;
   cachedMirrorFileCount = null;
   activeTask = null;
   connectedVaultName = null;
@@ -5046,11 +5074,11 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
   onunload() {
     this.unloading = true;
     document.body.classList.remove("omcp-mode-remote", "omcp-mode-local", "omcp-mode-offline");
-    if (this.workspaceBannerEl) {
-      this.workspaceBannerEl.remove();
-      this.workspaceBannerEl = null;
+    if (this.sidebarCardEl) {
+      this.sidebarCardEl.remove();
+      this.sidebarCardEl = null;
     }
-    document.querySelectorAll(".omcp-leaf-badge").forEach((el) => el.remove());
+    document.querySelectorAll(".omcp-sidebar-card, .omcp-workspace-banner, .omcp-leaf-badge").forEach((el) => el.remove());
     if (this.refreshDebounceTimer) {
       clearTimeout(this.refreshDebounceTimer);
       this.refreshDebounceTimer = null;
@@ -5365,52 +5393,58 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     document.body.classList.toggle("omcp-mode-local", mode === "local");
     document.body.classList.toggle("omcp-mode-offline", info.variant === "remote-offline");
     if (info.showBanner) {
-      const mainContainer = document.querySelector(".horizontal-main-container");
-      if (mainContainer?.parentElement) {
-        if (!this.workspaceBannerEl) {
-          this.workspaceBannerEl = document.createElement("div");
-          this.workspaceBannerEl.className = "omcp-workspace-banner";
+      const vaultProfile = document.querySelector(".workspace-sidedock-vault-profile");
+      if (vaultProfile?.parentElement) {
+        if (!this.sidebarCardEl) {
+          this.sidebarCardEl = document.createElement("div");
+          this.sidebarCardEl.className = "omcp-sidebar-card";
         }
-        if (this.workspaceBannerEl.nextElementSibling !== mainContainer) {
-          mainContainer.before(this.workspaceBannerEl);
+        if (this.sidebarCardEl.nextElementSibling !== vaultProfile) {
+          vaultProfile.before(this.sidebarCardEl);
         }
-        this.workspaceBannerEl.classList.remove("omcp-banner-remote-mirrored", "omcp-banner-remote-metadata-only", "omcp-banner-remote-offline");
-        this.workspaceBannerEl.classList.add(`omcp-banner-${info.variant}`);
-        this.workspaceBannerEl.replaceChildren();
-        const labelBtn = document.createElement("button");
-        labelBtn.type = "button";
-        labelBtn.className = "omcp-banner-label";
-        labelBtn.textContent = info.bannerText;
-        labelBtn.title = info.tooltip;
-        labelBtn.addEventListener("click", () => {
+        this.sidebarCardEl.classList.remove("omcp-card-remote-verified", "omcp-card-remote-mirrored", "omcp-card-remote-metadata-only", "omcp-card-remote-offline");
+        this.sidebarCardEl.classList.add(`omcp-card-${info.variant}`);
+        const mainBtn = document.createElement("button");
+        mainBtn.type = "button";
+        mainBtn.className = "omcp-sidebar-card-main";
+        mainBtn.title = info.tooltip;
+        mainBtn.addEventListener("click", () => {
           this.activateDashboard();
         });
-        const actionsEl = document.createElement("div");
-        actionsEl.className = "omcp-banner-actions";
-        const pullBtn = document.createElement("button");
-        pullBtn.type = "button";
-        pullBtn.className = "omcp-banner-btn";
-        pullBtn.textContent = "Pull Mirror";
-        pullBtn.disabled = this.mirrorInProgress;
-        pullBtn.addEventListener("click", () => {
+        const row1 = document.createElement("div");
+        row1.className = "omcp-sidebar-card-row1";
+        const dotEl = document.createElement("span");
+        dotEl.className = "omcp-dot";
+        const hostEl = document.createElement("span");
+        hostEl.className = "omcp-sidebar-card-host";
+        hostEl.textContent = info.cardHost;
+        const tagEl = document.createElement("span");
+        tagEl.className = "omcp-sidebar-card-tag";
+        tagEl.textContent = info.cardTag;
+        row1.append(dotEl, hostEl, tagEl);
+        const subEl = document.createElement("div");
+        subEl.className = "omcp-sidebar-card-sub";
+        subEl.textContent = info.cardSubtitle;
+        mainBtn.append(row1, subEl);
+        const syncBtn = document.createElement("button");
+        syncBtn.type = "button";
+        syncBtn.className = "omcp-sidebar-card-sync clickable-icon";
+        syncBtn.setAttribute("aria-label", "Pull offline mirror");
+        syncBtn.title = "Pull offline mirror";
+        syncBtn.disabled = this.mirrorInProgress;
+        syncBtn.classList.toggle("is-syncing", this.mirrorInProgress);
+        import_obsidian6.setIcon(syncBtn, "refresh-cw");
+        syncBtn.addEventListener("click", () => {
           this.pullOfflineMirror({ quiet: false });
         });
-        const dashBtn = document.createElement("button");
-        dashBtn.type = "button";
-        dashBtn.className = "omcp-banner-btn";
-        dashBtn.textContent = "Dashboard";
-        dashBtn.addEventListener("click", () => {
-          this.activateDashboard();
-        });
-        actionsEl.append(pullBtn, dashBtn);
-        this.workspaceBannerEl.append(labelBtn, actionsEl);
-      } else if (this.workspaceBannerEl) {
-        this.workspaceBannerEl.remove();
-        this.workspaceBannerEl = null;
+        this.sidebarCardEl.replaceChildren(mainBtn, syncBtn);
+      } else if (this.sidebarCardEl) {
+        this.sidebarCardEl.remove();
+        this.sidebarCardEl = null;
       }
-    } else if (this.workspaceBannerEl) {
-      this.workspaceBannerEl.remove();
-      this.workspaceBannerEl = null;
+    } else if (this.sidebarCardEl) {
+      this.sidebarCardEl.remove();
+      this.sidebarCardEl = null;
     }
     this.app.workspace.iterateAllLeaves((leaf) => {
       const viewType = leaf.view?.getViewType?.() ?? "";
@@ -5436,9 +5470,18 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
           this.activateDashboard();
         });
       }
-      pill.textContent = info.leafPillText;
+      if (pill.dataset.omcpText !== info.leafPillText) {
+        pill.dataset.omcpText = info.leafPillText;
+        const dotEl = document.createElement("span");
+        dotEl.className = "omcp-dot";
+        const textEl = document.createElement("span");
+        textEl.className = "omcp-leaf-badge-text";
+        textEl.textContent = info.leafPillText;
+        pill.replaceChildren(dotEl, textEl);
+      }
       pill.title = info.tooltip;
-      pill.classList.toggle("omcp-leaf-badge-remote", mode === "remote" && info.variant !== "remote-offline");
+      pill.classList.toggle("omcp-leaf-badge-verified", info.variant === "remote-verified");
+      pill.classList.toggle("omcp-leaf-badge-remote", info.variant === "remote-mirrored" || info.variant === "remote-metadata-only");
       pill.classList.toggle("omcp-leaf-badge-offline", info.variant === "remote-offline");
       pill.classList.toggle("omcp-leaf-badge-local", mode === "local");
     });

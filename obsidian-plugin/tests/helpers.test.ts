@@ -163,14 +163,17 @@ describe("helpers", () => {
     expect(slugifyFilename("   ")).toBe("scratchpad-note");
   });
 
-  test("formatWorkspaceBanner covers local, remote variants, and strips URL credentials", () => {
+  test("formatWorkspaceBanner covers all 5 variants, new card fields, emoji-free pills, and strips URL credentials", () => {
     const localNoVault = formatWorkspaceBanner({ mode: "local" });
     expect(localNoVault).toEqual({
       showBanner: false,
       variant: "local",
       bannerText: "",
-      leafPillText: "💻 Local",
+      leafPillText: "Local",
       tooltip: "Local obsidian-mcp (stdio)",
+      cardHost: "local",
+      cardTag: "LOCAL",
+      cardSubtitle: "Local vault",
     });
 
     const localWithVault = formatWorkspaceBanner({
@@ -179,8 +182,48 @@ describe("helpers", () => {
     });
     expect(localWithVault.showBanner).toBe(false);
     expect(localWithVault.variant).toBe("local");
-    expect(localWithVault.leafPillText).toBe("💻 Local");
+    expect(localWithVault.leafPillText).toBe("Local");
+    expect(localWithVault.cardHost).toBe("PersonalNotes");
+    expect(localWithVault.cardTag).toBe("LOCAL");
+    expect(localWithVault.cardSubtitle).toBe("PersonalNotes");
     expect(localWithVault.tooltip).toBe("Local obsidian-mcp (stdio) · Vault: PersonalNotes");
+
+    const verifiedMirrored = formatWorkspaceBanner({
+      mode: "remote",
+      remoteUrl: "https://hub.tailnet.ts.net/mcp",
+      state: "connected",
+      vaultName: "MainVault",
+      offlineMirrorEnabled: true,
+      mirroredFileCount: 84,
+      serverKeyId: "abcdef1234567890",
+      serverIdentityPinned: true,
+    });
+    expect(verifiedMirrored).toMatchObject({
+      showBanner: true,
+      variant: "remote-verified",
+      leafPillText: "Verified · hub",
+      cardHost: "hub",
+      cardTag: "VERIFIED",
+      cardSubtitle: "MainVault · key:abcdef12 · 84 files",
+    });
+    expect(verifiedMirrored.tooltip).toContain("Ed25519 pinned · key:abcdef12");
+
+    const verifiedMetadata = formatWorkspaceBanner({
+      mode: "remote",
+      remoteUrl: "https://hub.tailnet.ts.net/mcp",
+      state: "connecting",
+      offlineMirrorEnabled: false,
+      serverKeyId: "1234567890abcdef",
+      serverIdentityPinned: true,
+    });
+    expect(verifiedMetadata).toMatchObject({
+      showBanner: true,
+      variant: "remote-verified",
+      leafPillText: "Verified · hub",
+      cardHost: "hub",
+      cardTag: "VERIFIED",
+      cardSubtitle: "key:12345678 · Metadata only",
+    });
 
     const mirroredNoCount = formatWorkspaceBanner({
       mode: "remote",
@@ -192,10 +235,10 @@ describe("helpers", () => {
     });
     expect(mirroredNoCount.showBanner).toBe(true);
     expect(mirroredNoCount.variant).toBe("remote-mirrored");
-    expect(mirroredNoCount.bannerText).toBe(
-      "🌐 REMOTE · hub (MainVault) · Offline Mirror ON",
-    );
-    expect(mirroredNoCount.leafPillText).toBe("🌐 Remote · hub");
+    expect(mirroredNoCount.cardHost).toBe("hub");
+    expect(mirroredNoCount.cardTag).toBe("REMOTE");
+    expect(mirroredNoCount.cardSubtitle).toBe("MainVault · Mirror");
+    expect(mirroredNoCount.leafPillText).toBe("Remote · hub");
     expect(mirroredNoCount.tooltip).toContain("Remote Streamable HTTP hub");
     expect(mirroredNoCount.tooltip).toContain("https://hub.tailnet.ts.net/mcp");
     expect(mirroredNoCount.tooltip).toContain("Vault: MainVault");
@@ -209,9 +252,10 @@ describe("helpers", () => {
       mirroredFileCount: 142,
     });
     expect(mirroredWithCount.variant).toBe("remote-mirrored");
-    expect(mirroredWithCount.bannerText).toBe(
-      "🌐 REMOTE · my-mac (MainVault) · Offline Mirror ON (142 files)",
-    );
+    expect(mirroredWithCount.cardHost).toBe("my-mac");
+    expect(mirroredWithCount.cardTag).toBe("REMOTE");
+    expect(mirroredWithCount.cardSubtitle).toBe("MainVault · Mirror · 142 files");
+    expect(mirroredWithCount.leafPillText).toBe("Remote · my-mac");
     expect(mirroredWithCount.tooltip).not.toContain("user");
     expect(mirroredWithCount.tooltip).not.toContain("supersecret");
     expect(mirroredWithCount.tooltip).toContain("https://my-mac.ts.net:8443/mcp");
@@ -224,23 +268,35 @@ describe("helpers", () => {
     });
     expect(metadataOnly.showBanner).toBe(true);
     expect(metadataOnly.variant).toBe("remote-metadata-only");
-    expect(metadataOnly.bannerText).toBe(
-      "🌐 REMOTE HUB · notes.example.com · Metadata only (local notes not mirrored)",
-    );
-    expect(metadataOnly.leafPillText).toBe("🌐 Remote · notes.example.com");
+    expect(metadataOnly.cardHost).toBe("notes.example.com");
+    expect(metadataOnly.cardTag).toBe("REMOTE");
+    expect(metadataOnly.cardSubtitle).toBe("Metadata only · local notes");
+    expect(metadataOnly.leafPillText).toBe("Remote · notes.example.com");
 
-    const offlineWithMirror = formatWorkspaceBanner({
+    const offlineWithMirrorCount = formatWorkspaceBanner({
+      mode: "remote",
+      remoteUrl: "https://hub.tailnet.ts.net/mcp",
+      state: "disconnected",
+      offlineMirrorEnabled: true,
+      mirroredFileCount: 55,
+      serverIdentityPinned: true,
+    });
+    expect(offlineWithMirrorCount.showBanner).toBe(true);
+    expect(offlineWithMirrorCount.variant).toBe("remote-offline");
+    expect(offlineWithMirrorCount.cardHost).toBe("hub");
+    expect(offlineWithMirrorCount.cardTag).toBe("OFFLINE");
+    expect(offlineWithMirrorCount.cardSubtitle).toBe("Cached mirror · 55 files");
+    expect(offlineWithMirrorCount.leafPillText).toBe("Offline · hub");
+
+    const offlineWithMirrorNoCount = formatWorkspaceBanner({
       mode: "remote",
       remoteUrl: "https://hub.tailnet.ts.net/mcp",
       state: "disconnected",
       offlineMirrorEnabled: true,
     });
-    expect(offlineWithMirror.showBanner).toBe(true);
-    expect(offlineWithMirror.variant).toBe("remote-offline");
-    expect(offlineWithMirror.bannerText).toBe(
-      "🌐 REMOTE (OFFLINE) · hub · Viewing cached local mirror",
-    );
-    expect(offlineWithMirror.leafPillText).toBe("🌐 Remote (Offline)");
+    expect(offlineWithMirrorNoCount.variant).toBe("remote-offline");
+    expect(offlineWithMirrorNoCount.cardSubtitle).toBe("Cached local mirror");
+    expect(offlineWithMirrorNoCount.leafPillText).toBe("Offline · hub");
 
     const offlineWithoutMirror = formatWorkspaceBanner({
       mode: "remote",
@@ -250,7 +306,23 @@ describe("helpers", () => {
     });
     expect(offlineWithoutMirror.showBanner).toBe(true);
     expect(offlineWithoutMirror.variant).toBe("remote-offline");
-    expect(offlineWithoutMirror.bannerText).toBe("🌐 REMOTE (OFFLINE) · hub");
-    expect(offlineWithoutMirror.leafPillText).toBe("🌐 Remote (Offline)");
+    expect(offlineWithoutMirror.cardTag).toBe("OFFLINE");
+    expect(offlineWithoutMirror.cardSubtitle).toBe("Hub unreachable");
+    expect(offlineWithoutMirror.leafPillText).toBe("Offline · hub");
+
+    const emojiRegex = /[\u{1F300}-\u{1FAFF}]/u;
+    for (const sample of [
+      localNoVault,
+      verifiedMirrored,
+      mirroredWithCount,
+      metadataOnly,
+      offlineWithMirrorCount,
+      offlineWithoutMirror,
+    ]) {
+      expect(emojiRegex.test(sample.leafPillText)).toBe(false);
+      expect(emojiRegex.test(sample.cardHost)).toBe(false);
+      expect(emojiRegex.test(sample.cardTag)).toBe(false);
+      expect(emojiRegex.test(sample.cardSubtitle)).toBe(false);
+    }
   });
 });
