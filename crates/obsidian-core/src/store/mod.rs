@@ -83,6 +83,26 @@ pub struct MergeReport {
     pub reminders_added: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TagMatchMode {
+    #[default]
+    Any,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskTagCount {
+    pub tag: String,
+    pub total_count: usize,
+    pub open_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskTagInventory {
+    pub tags: Vec<TaskTagCount>,
+    pub untagged_count: usize,
+}
+
 /// Vault-scoped footer-indexed binary store holding `ObspFooter` in memory and loading
 /// `ScratchpadBlob` payloads lazily in O(1) via seek.
 #[derive(Debug, Clone)]
@@ -1982,6 +2002,7 @@ impl VaultStore {
         self.begin_mutation();
         let now = now_epoch_ms();
         let id = new_sortable_id();
+        let normalized_tags = normalize_task_tags(&tags);
         let record = TaskRecord {
             id: id.clone(),
             title: title_trimmed,
@@ -1991,7 +2012,7 @@ impl VaultStore {
             space_id,
             project_id,
             note_ref,
-            tags,
+            tags: normalized_tags,
             due_at_ms,
             estimated_mins,
             active_ms: 0,
@@ -2196,7 +2217,7 @@ impl VaultStore {
                 task.note_ref = nr;
             }
             if let Some(t) = tags {
-                task.tags = t;
+                task.tags = normalize_task_tags(&t);
             }
             if let Some(due) = due_at_ms {
                 task.due_at_ms = due;
@@ -2271,6 +2292,40 @@ impl VaultStore {
         tag: Option<&str>,
         include_deleted: bool,
     ) -> VaultResult<Vec<&TaskRecord>> {
+        let tags: Vec<String> = tag.map(|t| vec![t.to_string()]).unwrap_or_default();
+        self.list_tasks_filtered(
+            space_id_or_slug,
+            project_id_or_slug,
+            note_ref,
+            status,
+            priority,
+            &tags,
+            TagMatchMode::Any,
+            false,
+            include_deleted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_tasks_filtered(
+        &self,
+        space_id_or_slug: Option<&str>,
+        project_id_or_slug: Option<&str>,
+        note_ref: Option<&str>,
+        status: Option<TaskStatus>,
+        priority: Option<TaskPriority>,
+        tags: &[String],
+        tag_match: TagMatchMode,
+        untagged_only: bool,
+        include_deleted: bool,
+    ) -> VaultResult<Vec<&TaskRecord>> {
+        let normalized_filters = normalize_task_tags(tags);
+        if untagged_only && (!tags.is_empty() || !normalized_filters.is_empty()) {
+            return Err(VaultError::validation(
+                "cannot combine 'untagged: true' with 'tag'/'tags' filter",
+            ));
+        }
+
         let space_filter = match space_id_or_slug {
             Some(s) => Some(self.get_space(s)?.id.as_str()),
             None => None,
@@ -2290,7 +2345,24 @@ impl VaultStore {
             .filter(|t| note_ref.is_none_or(|nr| t.note_ref.as_deref() == Some(nr)))
             .filter(|t| status.is_none_or(|st| t.status == st))
             .filter(|t| priority.is_none_or(|pr| t.priority == pr))
-            .filter(|t| tag.is_none_or(|tg| t.tags.iter().any(|tt| tt.eq_ignore_ascii_case(tg))))
+            .filter(|t| {
+                if untagged_only {
+                    t.tags.iter().all(|tt| normalize_tag(tt).is_none())
+                } else if normalized_filters.is_empty() {
+                    true
+                } else {
+                    let has_tag = |req: &str| {
+                        t.tags
+                            .iter()
+                            .filter_map(|tt| normalize_tag(tt))
+                            .any(|nt| nt.eq_ignore_ascii_case(req))
+                    };
+                    match tag_match {
+                        TagMatchMode::Any => normalized_filters.iter().any(|req| has_tag(req)),
+                        TagMatchMode::All => normalized_filters.iter().all(|req| has_tag(req)),
+                    }
+                }
+            })
             .collect();
 
         tasks.sort_by(|a, b| {
@@ -2304,6 +2376,306 @@ impl VaultStore {
                 .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
         });
         Ok(tasks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_task_tags(
+        &self,
+        space_id_or_slug: Option<&str>,
+        project_id_or_slug: Option<&str>,
+        note_ref: Option<&str>,
+        status: Option<TaskStatus>,
+        priority: Option<TaskPriority>,
+        include_deleted: bool,
+    ) -> VaultResult<TaskTagInventory> {
+        let tasks = self.list_tasks_filtered(
+            space_id_or_slug,
+            project_id_or_slug,
+            note_ref,
+            status,
+            priority,
+            &[],
+            TagMatchMode::Any,
+            false,
+            include_deleted,
+        )?;
+
+        let mut counts: FxHashMap<String, TaskTagCount> = FxHashMap::default();
+        let mut untagged_count = 0usize;
+
+        for task in tasks {
+            let norm_tags = normalize_task_tags(&task.tags);
+            if norm_tags.is_empty() {
+                untagged_count += 1;
+                continue;
+            }
+            let is_open = !task.status.is_terminal();
+            for tag in norm_tags {
+                let key = tag.to_lowercase();
+                let entry = counts.entry(key).or_insert_with(|| TaskTagCount {
+                    tag,
+                    total_count: 0,
+                    open_count: 0,
+                });
+                entry.total_count += 1;
+                if is_open {
+                    entry.open_count += 1;
+                }
+            }
+        }
+
+        let mut tags: Vec<TaskTagCount> = counts.into_values().collect();
+        tags.sort_by(|a, b| b.total_count.cmp(&a.total_count).then_with(|| a.tag.cmp(&b.tag)));
+        Ok(TaskTagInventory {
+            tags,
+            untagged_count,
+        })
+    }
+
+    pub fn add_task_tags(
+        &mut self,
+        task_ids: &[String],
+        tags_to_add: &[String],
+    ) -> VaultResult<Vec<TaskRecord>> {
+        let unique_ids = validate_and_dedup_task_ids(task_ids)?;
+        let normalized_to_add = normalize_task_tags(tags_to_add);
+        if normalized_to_add.is_empty() {
+            return Err(VaultError::validation(
+                "at least one non-empty tag is required",
+            ));
+        }
+
+        // Atomic all-or-nothing validation before any mutation.
+        for id in &unique_ids {
+            let _ = self.get_task(id)?;
+        }
+
+        let now = now_epoch_ms();
+        let mut any_changed = false;
+        let mut out = Vec::with_capacity(unique_ids.len());
+
+        for id in &unique_ids {
+            let existing = &self.footer.tasks[id];
+            let mut missing: Vec<String> = Vec::new();
+            for new_tag in &normalized_to_add {
+                let already_present = existing
+                    .tags
+                    .iter()
+                    .filter_map(|t| normalize_tag(t))
+                    .any(|t| t.eq_ignore_ascii_case(new_tag));
+                if !already_present {
+                    missing.push(new_tag.clone());
+                }
+            }
+
+            if !missing.is_empty() {
+                if !any_changed {
+                    self.begin_mutation();
+                    any_changed = true;
+                }
+                let task = self
+                    .footer
+                    .tasks
+                    .get_mut(id)
+                    .filter(|t| !t.deleted)
+                    .ok_or_else(|| VaultError::not_found(format!("task '{id}' not found")))?;
+                task.tags.extend(missing);
+                task.tags = normalize_task_tags(&task.tags);
+                task.updated_at_ms = now;
+                self.footer.task_events.push(TaskEvent {
+                    id: new_sortable_id(),
+                    task_id: id.clone(),
+                    at_ms: now,
+                    kind: TaskEventKind::Updated,
+                });
+            }
+
+            out.push(self.footer.tasks[id].clone());
+        }
+
+        if any_changed {
+            self.mark_dirty();
+        }
+        Ok(out)
+    }
+
+    pub fn remove_task_tags(
+        &mut self,
+        task_ids: &[String],
+        tags_to_remove: &[String],
+    ) -> VaultResult<Vec<TaskRecord>> {
+        let unique_ids = validate_and_dedup_task_ids(task_ids)?;
+        let normalized_to_remove = normalize_task_tags(tags_to_remove);
+        if normalized_to_remove.is_empty() {
+            return Err(VaultError::validation(
+                "at least one non-empty tag is required",
+            ));
+        }
+
+        // Atomic all-or-nothing validation before any mutation.
+        for id in &unique_ids {
+            let _ = self.get_task(id)?;
+        }
+
+        let now = now_epoch_ms();
+        let mut any_changed = false;
+        let mut out = Vec::with_capacity(unique_ids.len());
+
+        for id in &unique_ids {
+            let should_remove = self.footer.tasks[id]
+                .tags
+                .iter()
+                .filter_map(|t| normalize_tag(t))
+                .any(|t| {
+                    normalized_to_remove
+                        .iter()
+                        .any(|rem| t.eq_ignore_ascii_case(rem))
+                });
+
+            if should_remove {
+                if !any_changed {
+                    self.begin_mutation();
+                    any_changed = true;
+                }
+                let task = self
+                    .footer
+                    .tasks
+                    .get_mut(id)
+                    .filter(|t| !t.deleted)
+                    .ok_or_else(|| VaultError::not_found(format!("task '{id}' not found")))?;
+                task.tags.retain(|existing| {
+                    normalize_tag(existing).is_none_or(|nt| {
+                        !normalized_to_remove
+                            .iter()
+                            .any(|rem| nt.eq_ignore_ascii_case(rem))
+                    })
+                });
+                task.updated_at_ms = now;
+                self.footer.task_events.push(TaskEvent {
+                    id: new_sortable_id(),
+                    task_id: id.clone(),
+                    at_ms: now,
+                    kind: TaskEventKind::Updated,
+                });
+            }
+
+            out.push(self.footer.tasks[id].clone());
+        }
+
+        if any_changed {
+            self.mark_dirty();
+        }
+        Ok(out)
+    }
+
+    pub fn rename_task_tag(
+        &mut self,
+        from_tag: &str,
+        to_tag: &str,
+        space_id_or_slug: Option<&str>,
+        project_id_or_slug: Option<&str>,
+    ) -> VaultResult<Vec<TaskRecord>> {
+        let norm_from = normalize_tag(from_tag)
+            .ok_or_else(|| VaultError::validation("'from_tag' cannot be empty"))?;
+        let norm_to = normalize_tag(to_tag)
+            .ok_or_else(|| VaultError::validation("'to_tag' cannot be empty"))?;
+        if norm_from.eq_ignore_ascii_case(&norm_to) {
+            return Err(VaultError::validation(
+                "'from_tag' and 'to_tag' must not be equal (case-insensitive)",
+            ));
+        }
+
+        let space_filter = match space_id_or_slug {
+            Some(s) => Some(self.get_space(s)?.id.clone()),
+            None => None,
+        };
+        let project_filter = match project_id_or_slug {
+            Some(p) => Some(self.get_project(p, space_filter.as_deref())?.id.clone()),
+            None => None,
+        };
+
+        let matching_ids: Vec<String> = self
+            .footer
+            .tasks
+            .values()
+            .filter(|t| !t.deleted)
+            .filter(|t| {
+                space_filter
+                    .as_deref()
+                    .is_none_or(|sid| t.space_id.as_deref() == Some(sid))
+            })
+            .filter(|t| {
+                project_filter
+                    .as_deref()
+                    .is_none_or(|pid| t.project_id.as_deref() == Some(pid))
+            })
+            .filter(|t| {
+                t.tags
+                    .iter()
+                    .filter_map(|tag| normalize_tag(tag))
+                    .any(|nt| nt.eq_ignore_ascii_case(&norm_from))
+            })
+            .map(|t| t.id.clone())
+            .collect();
+
+        if matching_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.begin_mutation();
+        let now = now_epoch_ms();
+        let mut modified = Vec::with_capacity(matching_ids.len());
+
+        for id in matching_ids {
+            let task = self
+                .footer
+                .tasks
+                .get_mut(&id)
+                .filter(|t| !t.deleted)
+                .ok_or_else(|| VaultError::not_found(format!("task '{id}' not found")))?;
+
+            let already_has_to = task
+                .tags
+                .iter()
+                .filter_map(|tag| normalize_tag(tag))
+                .any(|nt| nt.eq_ignore_ascii_case(&norm_to));
+
+            let mut next_tags = Vec::with_capacity(task.tags.len());
+            let mut seen_lower: FxHashSet<String> = FxHashSet::default();
+
+            for raw in &task.tags {
+                let Some(nt) = normalize_tag(raw) else {
+                    continue;
+                };
+                if nt.eq_ignore_ascii_case(&norm_from) {
+                    if already_has_to {
+                        continue;
+                    }
+                    let key = norm_to.to_lowercase();
+                    if seen_lower.insert(key) {
+                        next_tags.push(norm_to.clone());
+                    }
+                } else {
+                    let key = nt.to_lowercase();
+                    if seen_lower.insert(key) {
+                        next_tags.push(nt);
+                    }
+                }
+            }
+
+            task.tags = next_tags;
+            task.updated_at_ms = now;
+            self.footer.task_events.push(TaskEvent {
+                id: new_sortable_id(),
+                task_id: id,
+                at_ms: now,
+                kind: TaskEventKind::Updated,
+            });
+            modified.push(task.clone());
+        }
+
+        self.mark_dirty();
+        Ok(modified)
     }
 
     pub fn get_task(&self, id: &str) -> VaultResult<&TaskRecord> {
@@ -3024,6 +3396,50 @@ impl VaultStore {
         self.mark_dirty();
         Ok(report)
     }
+}
+
+fn normalize_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Normalize a list of task tags: trim, strip leading `#`, drop empty items,
+/// and deduplicate case-insensitively while preserving first-seen order.
+#[must_use]
+pub fn normalize_task_tags(tags: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(tags.len());
+    let mut seen_lower: FxHashSet<String> = FxHashSet::default();
+    for raw in tags {
+        if let Some(norm) = normalize_tag(raw) {
+            let key = norm.to_lowercase();
+            if seen_lower.insert(key) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+fn validate_and_dedup_task_ids(task_ids: &[String]) -> VaultResult<Vec<String>> {
+    if task_ids.is_empty() {
+        return Err(VaultError::validation("'task_ids' must not be empty"));
+    }
+    let mut out = Vec::with_capacity(task_ids.len());
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    for raw in task_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::validation("task_id in 'task_ids' must not be empty"));
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn normalize_single_line_text(raw: &str, field: &str) -> VaultResult<String> {
@@ -4654,5 +5070,262 @@ mod tests {
         let checked_md = esc_md.replacen("- [ ] **Fix", "- [x] **Fix", 1);
         let parsed_checked = parse_projected_task_checkboxes(&checked_md).unwrap();
         assert!(parsed_checked.tasks.contains(&(crafted.id, true)));
+    }
+
+    #[test]
+    fn task_tag_query_inventory_and_bulk_mutations() {
+        let mut store = VaultStore::new_empty();
+        let sp_eng = store.create_space("Engineering", None, None).unwrap();
+        let sp_ops = store.create_space("Ops", None, None).unwrap();
+        let pr_core = store
+            .create_project(&sp_eng.id, "Core", None, None, vec![], vec![], None, false)
+            .unwrap();
+        let pr_infra = store
+            .create_project(
+                &sp_ops.id,
+                "Infra",
+                None,
+                None,
+                vec![],
+                vec![],
+                None,
+                false,
+            )
+            .unwrap();
+
+        // create_task normalizes tags (trim, strip #, case-insensitive dedup)
+        let t1 = store
+            .create_task(
+                "Task 1",
+                None,
+                TaskPriority::High,
+                Some(&sp_eng.id),
+                Some(&pr_core.id),
+                None,
+                vec![
+                    " #rust ".into(),
+                    "RUST".into(),
+                    "mcp".into(),
+                    "".into(),
+                    "#".into(),
+                ],
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(t1.tags, vec!["rust", "mcp"]);
+
+        let t2 = store
+            .create_task(
+                "Task 2",
+                None,
+                TaskPriority::Medium,
+                Some(&sp_eng.id),
+                Some(&pr_core.id),
+                None,
+                vec!["#rust".into(), "docs".into()],
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+        store.transition_task(&t2.id, TaskStatus::Done, None).unwrap();
+
+        let t3 = store
+            .create_task(
+                "Task 3",
+                None,
+                TaskPriority::Low,
+                Some(&sp_ops.id),
+                Some(&pr_infra.id),
+                None,
+                vec!["ops".into(), "rust".into()],
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+        let t4_untagged = store
+            .create_task(
+                "Untagged Task",
+                None,
+                TaskPriority::Low,
+                Some(&sp_eng.id),
+                Some(&pr_core.id),
+                None,
+                vec![],
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+
+        // list_tasks_filtered: Any, All, untagged_only, conflict error
+        let any_hits = store
+            .list_tasks_filtered(
+                None,
+                None,
+                None,
+                None,
+                None,
+                &["#MCP".into(), "DOCS".into()],
+                TagMatchMode::Any,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(any_hits.len(), 2);
+
+        let all_hits = store
+            .list_tasks_filtered(
+                None,
+                None,
+                None,
+                None,
+                None,
+                &["#Rust".into(), "mcp".into()],
+                TagMatchMode::All,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(all_hits.len(), 1);
+        assert_eq!(all_hits[0].id, t1.id);
+
+        let untagged_hits = store
+            .list_tasks_filtered(
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                TagMatchMode::Any,
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(untagged_hits.len(), 1);
+        assert_eq!(untagged_hits[0].id, t4_untagged.id);
+
+        let conflict_err = store
+            .list_tasks_filtered(
+                None,
+                None,
+                None,
+                None,
+                None,
+                &["rust".into()],
+                TagMatchMode::Any,
+                true,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(conflict_err.code, ErrorCode::ValidationError);
+
+        // list_task_tags: total_count desc, then tag asc; open_count excludes Done/Cancelled
+        let inv = store
+            .list_task_tags(None, None, None, None, None, false)
+            .unwrap();
+        assert_eq!(inv.untagged_count, 1);
+        assert_eq!(
+            inv.tags,
+            vec![
+                TaskTagCount {
+                    tag: "rust".into(),
+                    total_count: 3,
+                    open_count: 2,
+                },
+                TaskTagCount {
+                    tag: "docs".into(),
+                    total_count: 1,
+                    open_count: 0,
+                },
+                TaskTagCount {
+                    tag: "mcp".into(),
+                    total_count: 1,
+                    open_count: 1,
+                },
+                TaskTagCount {
+                    tag: "ops".into(),
+                    total_count: 1,
+                    open_count: 1,
+                },
+            ]
+        );
+
+        // add_task_tags: atomic validation (missing ID rejects all without mutating)
+        let prev_t4_updated = store.get_task(&t4_untagged.id).unwrap().updated_at_ms;
+        let atomic_err = store
+            .add_task_tags(
+                &[t4_untagged.id.clone(), "missing_task_id".into()],
+                &["newtag".into()],
+            )
+            .unwrap_err();
+        assert_eq!(atomic_err.code, ErrorCode::NotFound);
+        assert!(store.get_task(&t4_untagged.id).unwrap().tags.is_empty());
+        assert_eq!(
+            store.get_task(&t4_untagged.id).unwrap().updated_at_ms,
+            prev_t4_updated
+        );
+
+        // add_task_tags: deduplicates case-insensitively across tasks
+        let added = store
+            .add_task_tags(
+                &[t1.id.clone(), t4_untagged.id.clone()],
+                &["#RUST".into(), " #urgent ".into(), "URGENT".into()],
+            )
+            .unwrap();
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].tags, vec!["rust", "mcp", "urgent"]);
+        assert_eq!(added[1].tags, vec!["RUST", "urgent"]);
+
+        // No-op add_task_tags does not mark store dirty
+        let backend = MemBackend::new();
+        store
+            .commit_with(|| backend.open_read(), |b| backend.write_atomic(b))
+            .unwrap();
+        assert!(!store.is_dirty());
+        let noop_add = store
+            .add_task_tags(std::slice::from_ref(&t1.id), &["Rust".into()])
+            .unwrap();
+        assert_eq!(noop_add[0].tags, vec!["rust", "mcp", "urgent"]);
+        assert!(!store.is_dirty());
+
+        // remove_task_tags: atomic validation & case-insensitive removal
+        let rem_err = store
+            .remove_task_tags(&[t1.id.clone(), "does_not_exist".into()], &["mcp".into()])
+            .unwrap_err();
+        assert_eq!(rem_err.code, ErrorCode::NotFound);
+        assert_eq!(
+            store.get_task(&t1.id).unwrap().tags,
+            vec!["rust", "mcp", "urgent"]
+        );
+
+        let removed = store
+            .remove_task_tags(&[t1.id.clone(), t4_untagged.id.clone()], &["#URGENT".into()])
+            .unwrap();
+        assert_eq!(removed[0].tags, vec!["rust", "mcp"]);
+        assert_eq!(removed[1].tags, vec!["RUST"]);
+
+        // rename_task_tag: scoped to space/project, deduplicates preserving order
+        let same_err = store
+            .rename_task_tag("#Rust", "rust", None, None)
+            .unwrap_err();
+        assert_eq!(same_err.code, ErrorCode::ValidationError);
+
+        // Add "core" to t1 so renaming "rust" -> "core" in Engineering drops "rust" without duplicating "core"
+        store
+            .add_task_tags(std::slice::from_ref(&t1.id), &["core".into()])
+            .unwrap();
+        let renamed_eng = store
+            .rename_task_tag("#RUST", "core", Some("engineering"), None)
+            .unwrap();
+        assert_eq!(renamed_eng.len(), 3); // t1, t2, t4_untagged in Engineering; t3 in Ops untouched
+        assert_eq!(store.get_task(&t1.id).unwrap().tags, vec!["mcp", "core"]);
+        assert_eq!(store.get_task(&t2.id).unwrap().tags, vec!["core", "docs"]);
+        assert_eq!(store.get_task(&t4_untagged.id).unwrap().tags, vec!["core"]);
+        assert_eq!(store.get_task(&t3.id).unwrap().tags, vec!["ops", "rust"]);
     }
 }

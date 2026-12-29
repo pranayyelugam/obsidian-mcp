@@ -2953,9 +2953,27 @@ class BaseMcpClient {
       action: "list_tasks",
       space: params?.space,
       project: params?.project,
+      note_ref: params?.note_ref,
       status: params?.status,
       priority: params?.priority,
+      tag: params?.tag,
+      tags: params?.tags,
+      tag_match: params?.tag_match,
+      untagged: params?.untagged,
+      include_deleted: params?.include_deleted,
       limit: params?.limit ?? 200
+    });
+  }
+  listTaskTags(params) {
+    return this.callTool("tasks_and_reminders", {
+      action: "list_tags",
+      space: params?.space,
+      project: params?.project,
+      note_ref: params?.note_ref,
+      status: params?.status,
+      priority: params?.priority,
+      include_deleted: params?.include_deleted,
+      limit: params?.limit
     });
   }
   listReminders(limit = 100) {
@@ -3050,7 +3068,34 @@ class BaseMcpClient {
       project: params.project,
       note_ref: params.note_ref,
       due_at: params.due_at,
+      tags: params.tags,
+      add_tags: params.add_tags,
+      remove_tags: params.remove_tags
+    });
+  }
+  addTaskTags(params) {
+    return this.callTool("manage_tasks", {
+      action: "add_tags",
+      task_id: params.task_id,
+      task_ids: params.task_ids,
       tags: params.tags
+    });
+  }
+  removeTaskTags(params) {
+    return this.callTool("manage_tasks", {
+      action: "remove_tags",
+      task_id: params.task_id,
+      task_ids: params.task_ids,
+      tags: params.tags
+    });
+  }
+  renameTaskTag(params) {
+    return this.callTool("manage_tasks", {
+      action: "rename_tag",
+      from_tag: params.from_tag,
+      to_tag: params.to_tag,
+      space: params.space,
+      project: params.project
     });
   }
   transitionTask(taskId, status, transitionNote) {

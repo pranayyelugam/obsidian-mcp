@@ -267,12 +267,22 @@ export interface WorkspaceQueryOutput {
   stats?: StoreStatsDto;
 }
 
+export type TagMatchMode = "any" | "all";
+
+export interface TaskTagSummaryDto {
+  tag: string;
+  total_count: number;
+  open_count: number;
+}
+
 export interface TasksAndRemindersOutput {
   action: string;
   vault_hash: string;
   tasks?: TaskDto[];
   task?: TaskDto;
   active_task?: TaskDto;
+  tags?: TaskTagSummaryDto[];
+  untagged_count?: number;
   reminders?: ReminderDto[];
   daily_briefing?: DailyBriefingDto;
 }
@@ -299,6 +309,8 @@ export interface ManageTasksOutput {
   action: string;
   vault_hash: string;
   task?: TaskDto;
+  tasks?: TaskDto[];
+  affected_count?: number;
   deleted_task_id?: string;
 }
 
@@ -575,17 +587,50 @@ export abstract class BaseMcpClient {
   listTasks(params?: {
     space?: string;
     project?: string;
+    note_ref?: string;
     status?: TaskStatus;
     priority?: TaskPriority;
+    tag?: string;
+    tags?: string[];
+    tag_match?: TagMatchMode;
+    untagged?: boolean;
+    include_deleted?: boolean;
     limit?: number;
   }): Promise<TasksAndRemindersOutput> {
     return this.callTool<TasksAndRemindersOutput>("tasks_and_reminders", {
       action: "list_tasks",
       space: params?.space,
       project: params?.project,
+      note_ref: params?.note_ref,
       status: params?.status,
       priority: params?.priority,
+      tag: params?.tag,
+      tags: params?.tags,
+      tag_match: params?.tag_match,
+      untagged: params?.untagged,
+      include_deleted: params?.include_deleted,
       limit: params?.limit ?? 200,
+    });
+  }
+
+  listTaskTags(params?: {
+    space?: string;
+    project?: string;
+    note_ref?: string;
+    status?: TaskStatus;
+    priority?: TaskPriority;
+    include_deleted?: boolean;
+    limit?: number;
+  }): Promise<TasksAndRemindersOutput> {
+    return this.callTool<TasksAndRemindersOutput>("tasks_and_reminders", {
+      action: "list_tags",
+      space: params?.space,
+      project: params?.project,
+      note_ref: params?.note_ref,
+      status: params?.status,
+      priority: params?.priority,
+      include_deleted: params?.include_deleted,
+      limit: params?.limit,
     });
   }
 
@@ -719,6 +764,8 @@ export abstract class BaseMcpClient {
     note_ref?: string;
     due_at?: string;
     tags?: string[];
+    add_tags?: string[];
+    remove_tags?: string[];
   }): Promise<ManageTasksOutput> {
     return this.callTool<ManageTasksOutput>("manage_tasks", {
       action: "update_task",
@@ -731,6 +778,49 @@ export abstract class BaseMcpClient {
       note_ref: params.note_ref,
       due_at: params.due_at,
       tags: params.tags,
+      add_tags: params.add_tags,
+      remove_tags: params.remove_tags,
+    });
+  }
+
+  addTaskTags(params: {
+    task_id?: string;
+    task_ids?: string[];
+    tags: string[];
+  }): Promise<ManageTasksOutput> {
+    return this.callTool<ManageTasksOutput>("manage_tasks", {
+      action: "add_tags",
+      task_id: params.task_id,
+      task_ids: params.task_ids,
+      tags: params.tags,
+    });
+  }
+
+  removeTaskTags(params: {
+    task_id?: string;
+    task_ids?: string[];
+    tags: string[];
+  }): Promise<ManageTasksOutput> {
+    return this.callTool<ManageTasksOutput>("manage_tasks", {
+      action: "remove_tags",
+      task_id: params.task_id,
+      task_ids: params.task_ids,
+      tags: params.tags,
+    });
+  }
+
+  renameTaskTag(params: {
+    from_tag: string;
+    to_tag: string;
+    space?: string;
+    project?: string;
+  }): Promise<ManageTasksOutput> {
+    return this.callTool<ManageTasksOutput>("manage_tasks", {
+      action: "rename_tag",
+      from_tag: params.from_tag,
+      to_tag: params.to_tag,
+      space: params.space,
+      project: params.project,
     });
   }
 

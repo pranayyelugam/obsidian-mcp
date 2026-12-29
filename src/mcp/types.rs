@@ -29,8 +29,8 @@ use crate::security::{DirEntryInfo, TrashEntryInfo};
 use crate::store::{
     ProjectBrief, ProjectRecord, ProjectStatus, ProjectSubprojectSummary, ReminderRecord,
     ReminderRecurrence, ReminderStatus, ReminderTrigger, ScratchpadBlob, ScratchpadKind,
-    ScratchpadMeta, ScratchpadSearchHit, SpaceRecord, StoreStats, TaskPriority, TaskRecord,
-    TaskStatus, WorkInterval, now_epoch_ms,
+    ScratchpadMeta, ScratchpadSearchHit, SpaceRecord, StoreStats, TagMatchMode, TaskPriority,
+    TaskRecord, TaskStatus, TaskTagCount, WorkInterval, now_epoch_ms,
 };
 
 // ---------------------------------------------------------------------------
@@ -3290,11 +3290,48 @@ pub struct WorkspaceQueryOutput {
 #[serde(rename_all = "snake_case")]
 pub enum TasksRemindersAction {
     ListTasks,
+    ListTags,
     GetTask,
     ActiveTimer,
     ListReminders,
     DueReminders,
     DailyBriefing,
+}
+
+/// Tag matching mode when filtering tasks by multiple tags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TagMatchModeDto {
+    #[default]
+    Any,
+    All,
+}
+
+impl From<TagMatchModeDto> for TagMatchMode {
+    fn from(value: TagMatchModeDto) -> Self {
+        match value {
+            TagMatchModeDto::Any => Self::Any,
+            TagMatchModeDto::All => Self::All,
+        }
+    }
+}
+
+/// Aggregated task tag usage summary entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskTagSummaryDto {
+    pub tag: String,
+    pub total_count: usize,
+    pub open_count: usize,
+}
+
+impl From<TaskTagCount> for TaskTagSummaryDto {
+    fn from(value: TaskTagCount) -> Self {
+        Self {
+            tag: value.tag,
+            total_count: value.total_count,
+            open_count: value.open_count,
+        }
+    }
 }
 
 /// Input parameters for `tasks_and_reminders`.
@@ -3318,8 +3355,14 @@ pub struct TasksAndRemindersParams {
     pub status: Option<TaskStatusDto>,
     /// Task priority filter.
     pub priority: Option<TaskPriorityDto>,
-    /// Tag filter.
+    /// Single tag filter (combined with `tags` when both are provided).
     pub tag: Option<String>,
+    /// Multiple tag filters (`action == "list_tasks"`).
+    pub tags: Option<Vec<String>>,
+    /// Tag matching mode when filtering by `tag`/`tags`: `any` (default) or `all`.
+    pub tag_match: Option<TagMatchModeDto>,
+    /// When true, return only tasks with no tags (`action == "list_tasks"`; cannot combine with `tag`/`tags`).
+    pub untagged: Option<bool>,
     /// Include soft-deleted tasks or reminders (default `false`).
     pub include_deleted: Option<bool>,
     /// Maximum items to return.
@@ -3346,6 +3389,10 @@ pub struct TasksAndRemindersOutput {
     pub task: Option<TaskDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_task: Option<TaskDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<TaskTagSummaryDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untagged_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminders: Option<Vec<ReminderDto>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3487,6 +3534,9 @@ pub enum ManageTasksAction {
     TransitionTask,
     LogTime,
     DeleteTask,
+    AddTags,
+    RemoveTags,
+    RenameTag,
 }
 
 /// Input parameters for `manage_tasks`.
@@ -3497,8 +3547,10 @@ pub struct ManageTasksParams {
     pub vault: Option<String>,
     /// Task mutation action to execute.
     pub action: ManageTasksAction,
-    /// Target task ID (`update_task`, `transition_task`, `log_time`, `delete_task`).
+    /// Target task ID (`update_task`, `transition_task`, `log_time`, `delete_task`, `add_tags`, `remove_tags`).
     pub task_id: Option<String>,
+    /// Bulk target task IDs (`add_tags`, `remove_tags`; `task_id` is also accepted).
+    pub task_ids: Option<Vec<String>>,
     /// Task title.
     pub title: Option<String>,
     /// Task description.
@@ -3513,8 +3565,16 @@ pub struct ManageTasksParams {
     pub project: Option<String>,
     /// Vault-relative linked note path.
     pub note_ref: Option<String>,
-    /// Task tags.
+    /// Task tags (`create_task`, `update_task` full replacement, `add_tags`, `remove_tags`).
     pub tags: Option<Vec<String>>,
+    /// Incrementally add tags without overwriting existing tags (`update_task` or `add_tags`).
+    pub add_tags: Option<Vec<String>>,
+    /// Incrementally remove tags (`update_task` or `remove_tags`).
+    pub remove_tags: Option<Vec<String>>,
+    /// Source tag to rename (`action == "rename_tag"`).
+    pub from_tag: Option<String>,
+    /// Replacement tag name (`action == "rename_tag"`).
+    pub to_tag: Option<String>,
     /// Due timestamp as RFC 3339 or epoch milliseconds string.
     pub due_at: Option<String>,
     /// Estimated effort in minutes (pass `null` on `update_task` to clear).
@@ -3535,6 +3595,10 @@ pub struct ManageTasksOutput {
     pub vault_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<Vec<TaskDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_task_id: Option<String>,
 }

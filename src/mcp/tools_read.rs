@@ -28,9 +28,10 @@ use crate::mcp::types::{
     ReadCanvasOutput, ReadCanvasParams, ReadNoteItemDto, ReadNoteOutput, ReadNoteParams,
     ReadNoteView, RecentFileDto, ReminderDto, ScratchpadFullDto, ScratchpadSummaryDto,
     SearchVaultOutput, SearchVaultParams, SectionTargetType, SpaceDto, StoreStatsDto, TagCountDto,
-    TaskDto, TasksAndRemindersOutput, TasksAndRemindersParams, TasksRemindersAction, TreeEntryDto,
-    UnresolvedLinkDto, VaultOverviewMode, VaultOverviewOutput, VaultOverviewParams, VisualKindDto,
-    WorkspaceQueryAction, WorkspaceQueryOutput, WorkspaceQueryParams, parse_timestamp_ms,
+    TaskDto, TaskTagSummaryDto, TasksAndRemindersOutput, TasksAndRemindersParams,
+    TasksRemindersAction, TreeEntryDto, UnresolvedLinkDto, VaultOverviewMode, VaultOverviewOutput,
+    VaultOverviewParams, VisualKindDto, WorkspaceQueryAction, WorkspaceQueryOutput,
+    WorkspaceQueryParams, parse_timestamp_ms,
 };
 use crate::parsers::base::{evaluate_base_view, parse_base};
 use crate::parsers::canvas::{parse_canvas, to_semantic};
@@ -41,7 +42,10 @@ use crate::parsers::visual::{
     render_excalidraw_with_companions,
 };
 use crate::security::VaultJail;
-use crate::store::{ReminderTrigger, ScratchpadKind, TaskPriority, TaskStatus, now_epoch_ms};
+use crate::store::{
+    ReminderTrigger, ScratchpadKind, TagMatchMode, TaskPriority, TaskStatus, normalize_task_tags,
+    now_epoch_ms,
+};
 
 const MAX_FULL_NOTE_CHARS: usize = 200_000;
 const MAX_BATCH_NOTE_PATHS: usize = 20;
@@ -1359,10 +1363,10 @@ impl ObsidianServer {
         }
     }
 
-    /// Query tasks, active timers, reminders, due reminders, or generate a daily operational briefing.
+    /// Query tasks, task tag inventories, active timers, reminders, due reminders, or generate a daily operational briefing.
     #[tool(
         name = "tasks_and_reminders",
-        description = "Query workspace tasks, active timer task, scheduled/contextual reminders, due reminders, or a daily briefing.",
+        description = "Query workspace tasks (with single/multi-tag any/all or untagged filters), list task tag counts (list_tags), check the active timer task, inspect scheduled/due reminders, or generate a daily briefing.",
         output_schema = rmcp::handler::server::tool::schema_for_output::<TasksAndRemindersOutput>(),
         annotations(
             title = "Tasks and Reminders",
@@ -1400,6 +1404,8 @@ impl ObsidianServer {
                 tasks: None,
                 task: None,
                 active_task: None,
+                tags: None,
+                untagged_count: None,
                 reminders: None,
                 daily_briefing: None,
             };
@@ -1408,17 +1414,36 @@ impl ObsidianServer {
                 TasksRemindersAction::ListTasks => {
                     let status: Option<TaskStatus> = params.status.map(Into::into);
                     let priority: Option<TaskPriority> = params.priority.map(Into::into);
-                    let tag = non_empty_trimmed(params.tag.as_deref());
+                    let untagged = params.untagged.unwrap_or(false);
+                    let mut raw_tags = Vec::new();
+                    if let Some(single) = non_empty_trimmed(params.tag.as_deref()) {
+                        raw_tags.push(single.to_string());
+                    }
+                    if let Some(many) = params.tags {
+                        raw_tags.extend(many);
+                    }
+                    let filter_tags = normalize_task_tags(&raw_tags);
+                    if untagged && (!filter_tags.is_empty() || !raw_tags.is_empty()) {
+                        return Err(VaultError::validation(
+                            "cannot combine 'untagged: true' with 'tag'/'tags' filter",
+                        ));
+                    }
+                    let tag_match: TagMatchMode = params
+                        .tag_match
+                        .map(Into::into)
+                        .unwrap_or(TagMatchMode::Any);
                     let limit = params.limit.unwrap_or(100).clamp(1, MAX_OVERVIEW_LIMIT);
 
                     let tasks = engine.with_store(|s| {
-                        let mut list = s.list_tasks(
+                        let mut list = s.list_tasks_filtered(
                             space,
                             project,
                             note_ref,
                             status,
                             priority,
-                            tag,
+                            &filter_tags,
+                            tag_match,
+                            untagged,
                             include_deleted,
                         )?;
                         list.truncate(limit);
@@ -1431,6 +1456,34 @@ impl ObsidianServer {
                     let count = tasks.len();
                     output.tasks = Some(tasks);
                     format!("Listed {count} task(s).")
+                }
+                TasksRemindersAction::ListTags => {
+                    let status: Option<TaskStatus> = params.status.map(Into::into);
+                    let priority: Option<TaskPriority> = params.priority.map(Into::into);
+                    let limit = params.limit.unwrap_or(100).clamp(1, MAX_OVERVIEW_LIMIT);
+
+                    let (tags, untagged_count) = engine.with_store(|s| {
+                        let mut inv = s.list_task_tags(
+                            space,
+                            project,
+                            note_ref,
+                            status,
+                            priority,
+                            include_deleted,
+                        )?;
+                        inv.tags.truncate(limit);
+                        Ok((
+                            inv.tags
+                                .into_iter()
+                                .map(Into::into)
+                                .collect::<Vec<TaskTagSummaryDto>>(),
+                            inv.untagged_count,
+                        ))
+                    })?;
+                    let count = tags.len();
+                    output.tags = Some(tags);
+                    output.untagged_count = Some(untagged_count);
+                    format!("Listed {count} task tag(s) ({untagged_count} untagged task(s)).")
                 }
                 TasksRemindersAction::GetTask => {
                     let Some(task_id) = non_empty_trimmed(params.task_id.as_deref()) else {

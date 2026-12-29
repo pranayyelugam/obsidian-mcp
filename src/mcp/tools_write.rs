@@ -44,7 +44,9 @@ use crate::parsers::markdown::{
     split_frontmatter,
 };
 use crate::security::PathOp;
-use crate::store::{ReminderTrigger, ScratchpadKind, TaskPriority, TaskStatus, now_epoch_ms};
+use crate::store::{
+    ReminderTrigger, ScratchpadKind, TaskPriority, TaskStatus, normalize_task_tags, now_epoch_ms,
+};
 
 const MAX_BATCH_EDITS: usize = 25;
 
@@ -1726,10 +1728,10 @@ impl ObsidianServer {
         }
     }
 
-    /// Create, update, transition, log time on, or delete workspace tasks.
+    /// Create, update, transition, log time on, manage tags on, or delete workspace tasks.
     #[tool(
         name = "manage_tasks",
-        description = "Create, update, transition status (with automatic active work timer tracking), log time, or soft-delete tasks in the .obsp store.",
+        description = "Create, update (including incremental add_tags/remove_tags), transition status (with automatic active work timer tracking), log time, bulk add/remove/rename task tags (add_tags, remove_tags, rename_tag), or soft-delete tasks in the .obsp store.",
         output_schema = rmcp::handler::server::tool::schema_for_output::<ManageTasksOutput>(),
         annotations(
             title = "Manage Tasks",
@@ -1808,11 +1810,20 @@ impl ObsidianServer {
                         action: ManageTasksAction::CreateTask,
                         vault_hash: engine.vault_hash(),
                         task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
+                        tasks: None,
+                        affected_count: None,
                         deleted_task_id: None,
                     };
                     Ok((output, summary))
                 }
                 ManageTasksAction::UpdateTask => {
+                    if params.tags.is_some()
+                        && (params.add_tags.is_some() || params.remove_tags.is_some())
+                    {
+                        return Err(VaultError::validation(
+                            "cannot combine 'tags' with 'add_tags' or 'remove_tags'",
+                        ));
+                    }
                     let task_id =
                         required_str(params.task_id.as_deref(), "task_id", "update_task")?;
                     let description = optional_clearable_string(params.description);
@@ -1847,6 +1858,8 @@ impl ObsidianServer {
                         .transition_note
                         .map(|n| n.trim().to_string())
                         .filter(|n| !n.is_empty());
+                    let add_tags = params.add_tags.map(|t| normalize_task_tags(&t));
+                    let remove_tags = params.remove_tags.map(|t| normalize_task_tags(&t));
 
                     let task = engine.mutate_store(|s, _| {
                         let _ = s.get_task(task_id)?;
@@ -1864,6 +1877,19 @@ impl ObsidianServer {
                             params.blocked_by,
                             None,
                         )?;
+                        let id_slice = [task_id.to_string()];
+                        if let Some(ref to_add) = add_tags
+                            && !to_add.is_empty()
+                            && let Some(updated) = s.add_task_tags(&id_slice, to_add)?.pop()
+                        {
+                            rec = updated;
+                        }
+                        if let Some(ref to_rem) = remove_tags
+                            && !to_rem.is_empty()
+                            && let Some(updated) = s.remove_task_tags(&id_slice, to_rem)?.pop()
+                        {
+                            rec = updated;
+                        }
                         if let Some(st) = status_opt
                             && st != rec.status
                         {
@@ -1877,6 +1903,8 @@ impl ObsidianServer {
                         action: ManageTasksAction::UpdateTask,
                         vault_hash: engine.vault_hash(),
                         task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
+                        tasks: None,
+                        affected_count: None,
                         deleted_task_id: None,
                     };
                     Ok((output, summary))
@@ -1908,6 +1936,8 @@ impl ObsidianServer {
                         action: ManageTasksAction::TransitionTask,
                         vault_hash: engine.vault_hash(),
                         task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
+                        tasks: None,
+                        affected_count: None,
                         deleted_task_id: None,
                     };
                     Ok((output, summary))
@@ -1931,6 +1961,8 @@ impl ObsidianServer {
                         action: ManageTasksAction::LogTime,
                         vault_hash: engine.vault_hash(),
                         task: Some(TaskDto::from_record_at(task, now_epoch_ms())),
+                        tasks: None,
+                        affected_count: None,
                         deleted_task_id: None,
                     };
                     Ok((output, summary))
@@ -1962,9 +1994,132 @@ impl ObsidianServer {
                         action: ManageTasksAction::DeleteTask,
                         vault_hash: engine.vault_hash(),
                         task: None,
+                        tasks: None,
+                        affected_count: None,
                         deleted_task_id: Some(task_id.to_string()),
                     };
                     Ok((output, format!("Deleted task '{task_id}'.")))
+                }
+                ManageTasksAction::AddTags => {
+                    let target_ids = collect_target_task_ids(
+                        params.task_id.as_deref(),
+                        params.task_ids,
+                        "add_tags",
+                    )?;
+                    let mut raw_tags = params.tags.unwrap_or_default();
+                    if let Some(extra) = params.add_tags {
+                        raw_tags.extend(extra);
+                    }
+                    let tags_to_add = normalize_task_tags(&raw_tags);
+                    if tags_to_add.is_empty() {
+                        return Err(VaultError::validation(
+                            "'tags' or 'add_tags' with at least one non-empty tag is required for action='add_tags'",
+                        ));
+                    }
+
+                    let updated =
+                        engine.mutate_store(|s, _| s.add_task_tags(&target_ids, &tags_to_add))?;
+                    let now_after = now_epoch_ms();
+                    let dtos: Vec<TaskDto> = updated
+                        .into_iter()
+                        .map(|t| TaskDto::from_record_at(t, now_after))
+                        .collect();
+                    let affected_count = dtos.len();
+                    let single_task = if affected_count == 1 {
+                        dtos.first().cloned()
+                    } else {
+                        None
+                    };
+                    let output = ManageTasksOutput {
+                        action: ManageTasksAction::AddTags,
+                        vault_hash: engine.vault_hash(),
+                        task: single_task,
+                        tasks: Some(dtos),
+                        affected_count: Some(affected_count),
+                        deleted_task_id: None,
+                    };
+                    Ok((
+                        output,
+                        format!(
+                            "Added {} tag(s) across {affected_count} task(s).",
+                            tags_to_add.len()
+                        ),
+                    ))
+                }
+                ManageTasksAction::RemoveTags => {
+                    let target_ids = collect_target_task_ids(
+                        params.task_id.as_deref(),
+                        params.task_ids,
+                        "remove_tags",
+                    )?;
+                    let mut raw_tags = params.tags.unwrap_or_default();
+                    if let Some(extra) = params.remove_tags {
+                        raw_tags.extend(extra);
+                    }
+                    let tags_to_remove = normalize_task_tags(&raw_tags);
+                    if tags_to_remove.is_empty() {
+                        return Err(VaultError::validation(
+                            "'tags' or 'remove_tags' with at least one non-empty tag is required for action='remove_tags'",
+                        ));
+                    }
+
+                    let updated = engine
+                        .mutate_store(|s, _| s.remove_task_tags(&target_ids, &tags_to_remove))?;
+                    let now_after = now_epoch_ms();
+                    let dtos: Vec<TaskDto> = updated
+                        .into_iter()
+                        .map(|t| TaskDto::from_record_at(t, now_after))
+                        .collect();
+                    let affected_count = dtos.len();
+                    let single_task = if affected_count == 1 {
+                        dtos.first().cloned()
+                    } else {
+                        None
+                    };
+                    let output = ManageTasksOutput {
+                        action: ManageTasksAction::RemoveTags,
+                        vault_hash: engine.vault_hash(),
+                        task: single_task,
+                        tasks: Some(dtos),
+                        affected_count: Some(affected_count),
+                        deleted_task_id: None,
+                    };
+                    Ok((
+                        output,
+                        format!(
+                            "Removed {} tag(s) across {affected_count} task(s).",
+                            tags_to_remove.len()
+                        ),
+                    ))
+                }
+                ManageTasksAction::RenameTag => {
+                    let from_tag =
+                        required_str(params.from_tag.as_deref(), "from_tag", "rename_tag")?;
+                    let to_tag = required_str(params.to_tag.as_deref(), "to_tag", "rename_tag")?;
+                    let space_ref = trimmed_non_empty(params.space.as_deref());
+                    let project_ref = trimmed_non_empty(params.project.as_deref());
+
+                    let updated = engine.mutate_store(|s, _| {
+                        s.rename_task_tag(from_tag, to_tag, space_ref, project_ref)
+                    })?;
+                    let now_after = now_epoch_ms();
+                    let dtos: Vec<TaskDto> = updated
+                        .into_iter()
+                        .map(|t| TaskDto::from_record_at(t, now_after))
+                        .collect();
+                    let affected_count = dtos.len();
+                    let output = ManageTasksOutput {
+                        action: ManageTasksAction::RenameTag,
+                        vault_hash: engine.vault_hash(),
+                        task: None,
+                        tasks: Some(dtos),
+                        affected_count: Some(affected_count),
+                        deleted_task_id: None,
+                    };
+                    Ok((
+                        output,
+                        format!("Renamed task tag '{from_tag}' -> '{to_tag}' on {affected_count} task(s)."),
+                    ))
                 }
             }
         })
@@ -2410,6 +2565,39 @@ fn required_str<'a>(opt: Option<&'a str>, field: &str, action: &str) -> VaultRes
     trimmed_non_empty(opt).ok_or_else(|| {
         VaultError::validation(format!("'{field}' is required for action='{action}'"))
     })
+}
+
+fn collect_target_task_ids(
+    task_id: Option<&str>,
+    task_ids: Option<Vec<String>>,
+    action: &str,
+) -> VaultResult<Vec<String>> {
+    let mut out = Vec::new();
+    let mut seen = FxHashSet::default();
+    if let Some(id) = trimmed_non_empty(task_id)
+        && seen.insert(id.to_string())
+    {
+        out.push(id.to_string());
+    }
+    if let Some(ids) = task_ids {
+        for raw in ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(VaultError::validation(format!(
+                    "'task_ids' entries must not be empty for action='{action}'"
+                )));
+            }
+            if seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(VaultError::validation(format!(
+            "'task_id' or 'task_ids' is required for action='{action}'"
+        )));
+    }
+    Ok(out)
 }
 
 fn optional_clearable_string(opt: Option<String>) -> Option<Option<String>> {
