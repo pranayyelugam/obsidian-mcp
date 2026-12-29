@@ -226,6 +226,28 @@ export class KanbanBoardView extends ItemView {
       }
     }
     this.filter.tags = normalizeTaskTags(this.filter.tags);
+    this.pruneStaleTagFilters();
+  }
+
+  private pruneStaleTagFilters(): void {
+    const scopedTasks = this.projectScopedTasksForTags();
+    if (this.filter.tags.length > 0) {
+      const validTags = new Set(collectTaskTagsWithCounts(scopedTasks).map((item) => item.tag));
+      this.filter.tags = this.filter.tags.filter((tag) => validTags.has(tag));
+      if (this.filter.tags.length < 2) {
+        this.filter.tagMatch = "any";
+      }
+    }
+    if (this.filter.untaggedOnly) {
+      const hasUntagged = scopedTasks.some(
+        (t) =>
+          (this.taskIndex.get(t.id)?.normalizedTags.length ?? normalizeTaskTags(t.tags).length) ===
+          0,
+      );
+      if (!hasUntagged) {
+        this.filter.untaggedOnly = false;
+      }
+    }
   }
 
   private hasActiveFilters(): boolean {
@@ -253,8 +275,14 @@ export class KanbanBoardView extends ItemView {
     return `${visibleCount} ${visibleCount === 1 ? "task" : "tasks"}`;
   }
 
-  private allBoardTagNames(): string[] {
-    return collectTaskTagsWithCounts(this.tasks).map((item) => item.tag);
+  private scopedTagNames(spaceId?: string, projectId?: string): string[] {
+    const scoped = this.tasks.filter((t) => {
+      if (t.deleted) return false;
+      if (projectId) return t.project_id === projectId;
+      if (spaceId) return t.space_id === spaceId;
+      return true;
+    });
+    return collectTaskTagsWithCounts(scoped).map((item) => item.tag);
   }
 
   private toggleTagFilter(rawTag: string): void {
@@ -279,12 +307,13 @@ export class KanbanBoardView extends ItemView {
     }
   }
 
-  private spaceProjectScopedTasks(): TaskDto[] {
+  private projectScopedTasksForTags(): TaskDto[] {
     return this.tasks.filter((t) => {
       if (t.deleted) return false;
       if (!this.filter.showCancelled && t.status === "cancelled") return false;
       if (this.filter.spaceId && t.space_id !== this.filter.spaceId) return false;
       if (this.filter.projectId && t.project_id !== this.filter.projectId) return false;
+      if (this.filter.priority && t.priority !== this.filter.priority) return false;
       return true;
     });
   }
@@ -531,6 +560,7 @@ export class KanbanBoardView extends ItemView {
       ) {
         this.filter.projectId = "";
       }
+      this.pruneStaleTagFilters();
       this.render();
     });
 
@@ -547,6 +577,7 @@ export class KanbanBoardView extends ItemView {
     projSel.value = this.filter.projectId;
     projSel.addEventListener("change", () => {
       this.filter.projectId = projSel.value;
+      this.pruneStaleTagFilters();
       this.render();
     });
 
@@ -563,6 +594,7 @@ export class KanbanBoardView extends ItemView {
     prioSel.value = this.filter.priority;
     prioSel.addEventListener("change", () => {
       this.filter.priority = prioSel.value as "" | TaskPriority;
+      this.pruneStaleTagFilters();
       this.render();
     });
 
@@ -641,22 +673,28 @@ export class KanbanBoardView extends ItemView {
   }
 
   private renderTagBar(root: HTMLElement): void {
-    const scopedTasks = this.spaceProjectScopedTasks();
+    const hasProjectFilter = Boolean(this.filter.projectId);
+    const hasActiveTagFilter = this.filter.tags.length > 0 || this.filter.untaggedOnly;
+    if (!hasProjectFilter && !hasActiveTagFilter) {
+      return;
+    }
+
+    const scopedTasks = this.projectScopedTasksForTags();
     const tagCounts = collectTaskTagsWithCounts(scopedTasks);
     const untaggedCount = scopedTasks.filter(
-      (t) => (this.taskIndex.get(t.id)?.normalizedTags.length ?? normalizeTaskTags(t.tags).length) === 0,
+      (t) =>
+        (this.taskIndex.get(t.id)?.normalizedTags.length ?? normalizeTaskTags(t.tags).length) === 0,
     ).length;
 
     const countByTag = new Map(tagCounts.map((item) => [item.tag, item.count]));
-    const displayTags: Array<{ tag: string; count: number }> = [...tagCounts];
-    for (const activeTag of this.filter.tags) {
-      if (!countByTag.has(activeTag)) {
-        displayTags.push({ tag: activeTag, count: 0 });
-      }
-    }
+    const displayTags: Array<{ tag: string; count: number }> = hasProjectFilter
+      ? [...tagCounts]
+      : this.filter.tags
+          .filter((tag) => countByTag.has(tag))
+          .map((tag) => ({ tag, count: countByTag.get(tag) ?? 0 }));
 
     const shouldShow =
-      displayTags.length > 0 || this.filter.tags.length > 0 || this.filter.untaggedOnly;
+      displayTags.length > 0 || (hasProjectFilter && untaggedCount > 0) || this.filter.untaggedOnly;
     if (!shouldShow) {
       return;
     }
@@ -712,7 +750,7 @@ export class KanbanBoardView extends ItemView {
       });
     }
 
-    if (untaggedCount > 0 || this.filter.untaggedOnly) {
+    if ((hasProjectFilter && untaggedCount > 0) || this.filter.untaggedOnly) {
       const untaggedPill = tagBar.createEl("button", {
         cls: this.filter.untaggedOnly
           ? "omcp-tag-filter-pill omcp-tag-filter-untagged is-active"
@@ -1441,7 +1479,10 @@ export class KanbanBoardView extends ItemView {
         defaultProjectId: this.filter.projectId || undefined,
         defaultNotePath: existing ? undefined : activeFile,
         defaultTags: !existing && !this.filter.untaggedOnly ? this.filter.tags : undefined,
-        availableTags: this.allBoardTagNames(),
+        availableTags: this.scopedTagNames(
+          existing?.space_id ?? (this.filter.spaceId || undefined),
+          existing?.project_id ?? (this.filter.projectId || undefined),
+        ),
         onSaved: () => this.plugin.refreshAllViews(),
       }).open();
     });
@@ -1452,7 +1493,10 @@ export class KanbanBoardView extends ItemView {
       new QuickTagTaskModal(this.app, {
         client,
         task,
-        availableTags: this.allBoardTagNames(),
+        availableTags: this.scopedTagNames(
+          task.space_id ?? (this.filter.spaceId || undefined),
+          task.project_id ?? (this.filter.projectId || undefined),
+        ),
         onSaved: () => this.plugin.refreshAllViews(),
       }).open();
     });

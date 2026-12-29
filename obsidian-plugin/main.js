@@ -5587,6 +5587,23 @@ class KanbanBoardView extends import_obsidian6.ItemView {
       }
     }
     this.filter.tags = normalizeTaskTags(this.filter.tags);
+    this.pruneStaleTagFilters();
+  }
+  pruneStaleTagFilters() {
+    const scopedTasks = this.projectScopedTasksForTags();
+    if (this.filter.tags.length > 0) {
+      const validTags = new Set(collectTaskTagsWithCounts(scopedTasks).map((item) => item.tag));
+      this.filter.tags = this.filter.tags.filter((tag) => validTags.has(tag));
+      if (this.filter.tags.length < 2) {
+        this.filter.tagMatch = "any";
+      }
+    }
+    if (this.filter.untaggedOnly) {
+      const hasUntagged = scopedTasks.some((t) => (this.taskIndex.get(t.id)?.normalizedTags.length ?? normalizeTaskTags(t.tags).length) === 0);
+      if (!hasUntagged) {
+        this.filter.untaggedOnly = false;
+      }
+    }
   }
   hasActiveFilters() {
     return Boolean(this.filter.spaceId || this.filter.projectId || this.filter.priority || this.filter.search.trim() || this.filter.tags.length > 0 || this.filter.untaggedOnly);
@@ -5601,8 +5618,17 @@ class KanbanBoardView extends import_obsidian6.ItemView {
     }
     return `${visibleCount} ${visibleCount === 1 ? "task" : "tasks"}`;
   }
-  allBoardTagNames() {
-    return collectTaskTagsWithCounts(this.tasks).map((item) => item.tag);
+  scopedTagNames(spaceId, projectId) {
+    const scoped = this.tasks.filter((t) => {
+      if (t.deleted)
+        return false;
+      if (projectId)
+        return t.project_id === projectId;
+      if (spaceId)
+        return t.space_id === spaceId;
+      return true;
+    });
+    return collectTaskTagsWithCounts(scoped).map((item) => item.tag);
   }
   toggleTagFilter(rawTag) {
     const tag = normalizeTag(rawTag);
@@ -5625,7 +5651,7 @@ class KanbanBoardView extends import_obsidian6.ItemView {
       textEl.textContent = formatDurationSecs(effectiveActiveSecs(task, now));
     }
   }
-  spaceProjectScopedTasks() {
+  projectScopedTasksForTags() {
     return this.tasks.filter((t) => {
       if (t.deleted)
         return false;
@@ -5634,6 +5660,8 @@ class KanbanBoardView extends import_obsidian6.ItemView {
       if (this.filter.spaceId && t.space_id !== this.filter.spaceId)
         return false;
       if (this.filter.projectId && t.project_id !== this.filter.projectId)
+        return false;
+      if (this.filter.priority && t.priority !== this.filter.priority)
         return false;
       return true;
     });
@@ -5862,6 +5890,7 @@ class KanbanBoardView extends import_obsidian6.ItemView {
       if (this.filter.projectId && this.projects.find((p) => p.id === this.filter.projectId)?.space_id !== this.filter.spaceId) {
         this.filter.projectId = "";
       }
+      this.pruneStaleTagFilters();
       this.render();
     });
     const projSel = filterBar.createEl("select", { cls: "omcp-select" });
@@ -5877,6 +5906,7 @@ class KanbanBoardView extends import_obsidian6.ItemView {
     projSel.value = this.filter.projectId;
     projSel.addEventListener("change", () => {
       this.filter.projectId = projSel.value;
+      this.pruneStaleTagFilters();
       this.render();
     });
     const prioSel = filterBar.createEl("select", { cls: "omcp-select" });
@@ -5892,6 +5922,7 @@ class KanbanBoardView extends import_obsidian6.ItemView {
     prioSel.value = this.filter.priority;
     prioSel.addEventListener("change", () => {
       this.filter.priority = prioSel.value;
+      this.pruneStaleTagFilters();
       this.render();
     });
     const cancelBtn = filterBar.createEl("button", {
@@ -5963,17 +5994,17 @@ class KanbanBoardView extends import_obsidian6.ItemView {
     this.renderColumns(boardEl, spaceById, projectLabels, visibleTasks, savedScroll);
   }
   renderTagBar(root) {
-    const scopedTasks = this.spaceProjectScopedTasks();
+    const hasProjectFilter = Boolean(this.filter.projectId);
+    const hasActiveTagFilter = this.filter.tags.length > 0 || this.filter.untaggedOnly;
+    if (!hasProjectFilter && !hasActiveTagFilter) {
+      return;
+    }
+    const scopedTasks = this.projectScopedTasksForTags();
     const tagCounts = collectTaskTagsWithCounts(scopedTasks);
     const untaggedCount = scopedTasks.filter((t) => (this.taskIndex.get(t.id)?.normalizedTags.length ?? normalizeTaskTags(t.tags).length) === 0).length;
     const countByTag = new Map(tagCounts.map((item) => [item.tag, item.count]));
-    const displayTags = [...tagCounts];
-    for (const activeTag of this.filter.tags) {
-      if (!countByTag.has(activeTag)) {
-        displayTags.push({ tag: activeTag, count: 0 });
-      }
-    }
-    const shouldShow = displayTags.length > 0 || this.filter.tags.length > 0 || this.filter.untaggedOnly;
+    const displayTags = hasProjectFilter ? [...tagCounts] : this.filter.tags.filter((tag) => countByTag.has(tag)).map((tag) => ({ tag, count: countByTag.get(tag) ?? 0 }));
+    const shouldShow = displayTags.length > 0 || hasProjectFilter && untaggedCount > 0 || this.filter.untaggedOnly;
     if (!shouldShow) {
       return;
     }
@@ -6027,7 +6058,7 @@ class KanbanBoardView extends import_obsidian6.ItemView {
         this.toggleTagFilter(tag);
       });
     }
-    if (untaggedCount > 0 || this.filter.untaggedOnly) {
+    if (hasProjectFilter && untaggedCount > 0 || this.filter.untaggedOnly) {
       const untaggedPill = tagBar.createEl("button", {
         cls: this.filter.untaggedOnly ? "omcp-tag-filter-pill omcp-tag-filter-untagged is-active" : "omcp-tag-filter-pill omcp-tag-filter-untagged",
         attr: {
@@ -6604,7 +6635,7 @@ class KanbanBoardView extends import_obsidian6.ItemView {
         defaultProjectId: this.filter.projectId || undefined,
         defaultNotePath: existing ? undefined : activeFile,
         defaultTags: !existing && !this.filter.untaggedOnly ? this.filter.tags : undefined,
-        availableTags: this.allBoardTagNames(),
+        availableTags: this.scopedTagNames(existing?.space_id ?? (this.filter.spaceId || undefined), existing?.project_id ?? (this.filter.projectId || undefined)),
         onSaved: () => this.plugin.refreshAllViews()
       }).open();
     });
@@ -6614,7 +6645,7 @@ class KanbanBoardView extends import_obsidian6.ItemView {
       new QuickTagTaskModal(this.app, {
         client,
         task,
-        availableTags: this.allBoardTagNames(),
+        availableTags: this.scopedTagNames(task.space_id ?? (this.filter.spaceId || undefined), task.project_id ?? (this.filter.projectId || undefined)),
         onSaved: () => this.plugin.refreshAllViews()
       }).open();
     });
