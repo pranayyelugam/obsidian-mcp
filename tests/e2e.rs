@@ -250,3 +250,114 @@ fn task_tag_query_and_mutation_e2e() {
 
     client.shutdown();
 }
+
+#[test]
+fn concurrent_two_session_reorg_never_loses_tasks_or_links_e2e() {
+    use common::{McpStdioClient, TestVault};
+    use serde_json::json;
+    use std::sync::{Arc, Barrier};
+
+    let vault = TestVault::new()
+        .create_obsidian_config(Some(r#"{"newLinkFormat":"shortest"}"#), None)
+        .write_file("Notes/Alpha.md", "# Alpha\nAlpha body.\n")
+        .write_file("Notes/Beta.md", "# Beta\nReferences [[Alpha]].\n")
+        .write_file("Notes/Gamma.md", "# Gamma\nReferences [[Beta]].\n");
+
+    let vault_str = vault.root_path().to_str().expect("vault path utf8").to_string();
+    let barrier = Arc::new(Barrier::new(2));
+
+    let v1 = vault_str.clone();
+    let b1 = Arc::clone(&barrier);
+    let h1 = std::thread::spawn(move || {
+        let mut c1 = McpStdioClient::spawn(&["--vault", &v1, "--no-cache"]);
+        c1.initialize();
+        b1.wait();
+
+        for i in 0..5 {
+            let resp = c1.call_tool(
+                "manage_tasks",
+                json!({
+                    "action": "create_task",
+                    "title": format!("C1-Task-{i}"),
+                    "note_ref": "Notes/Alpha.md"
+                }),
+            );
+            assert_ne!(resp["result"]["isError"].as_bool(), Some(true), "{resp:?}");
+        }
+
+        let mv = c1.call_tool(
+            "move_note",
+            json!({
+                "from_path": "Notes/Alpha.md",
+                "to_path": "Archive/Alpha.md"
+            }),
+        );
+        assert_ne!(mv["result"]["isError"].as_bool(), Some(true), "{mv:?}");
+        c1.shutdown();
+    });
+
+    let v2 = vault_str.clone();
+    let b2 = Arc::clone(&barrier);
+    let h2 = std::thread::spawn(move || {
+        let mut c2 = McpStdioClient::spawn(&["--vault", &v2, "--no-cache"]);
+        c2.initialize();
+        b2.wait();
+
+        for i in 0..5 {
+            let resp = c2.call_tool(
+                "manage_tasks",
+                json!({
+                    "action": "create_task",
+                    "title": format!("C2-Task-{i}"),
+                    "note_ref": "Notes/Gamma.md"
+                }),
+            );
+            assert_ne!(resp["result"]["isError"].as_bool(), Some(true), "{resp:?}");
+        }
+
+        let mv = c2.call_tool(
+            "move_note",
+            json!({
+                "from_path": "Notes/Gamma.md",
+                "to_path": "Archive/Gamma.md"
+            }),
+        );
+        assert_ne!(mv["result"]["isError"].as_bool(), Some(true), "{mv:?}");
+        c2.shutdown();
+    });
+
+    h1.join().unwrap();
+    h2.join().unwrap();
+
+    // Fresh third MCP client verifies 100% of tasks and updated note_refs persisted.
+    let mut verifier = McpStdioClient::spawn(&["--vault", &vault_str, "--no-cache"]);
+    verifier.initialize();
+    let list = verifier.call_tool(
+        "tasks_and_reminders",
+        json!({ "action": "list_tasks", "limit": 50 }),
+    );
+    assert_ne!(list["result"]["isError"].as_bool(), Some(true), "{list:?}");
+    let tasks = list["result"]["structuredContent"]["tasks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tasks.len(), 10, "expected all 10 tasks retained: {tasks:?}");
+
+    for i in 0..5 {
+        assert!(
+            tasks.iter().any(|t| {
+                t["title"].as_str() == Some(&format!("C1-Task-{i}"))
+                    && t["note_ref"].as_str() == Some("Archive/Alpha.md")
+            }),
+            "missing or un-rewritten C1-Task-{i}: {tasks:?}"
+        );
+        assert!(
+            tasks.iter().any(|t| {
+                t["title"].as_str() == Some(&format!("C2-Task-{i}"))
+                    && t["note_ref"].as_str() == Some("Archive/Gamma.md")
+            }),
+            "missing or un-rewritten C2-Task-{i}: {tasks:?}"
+        );
+    }
+
+    verifier.shutdown();
+}

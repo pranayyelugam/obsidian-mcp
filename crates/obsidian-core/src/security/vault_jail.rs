@@ -151,7 +151,10 @@ impl VaultJail {
             allow_permanent_delete,
             write_lock: Mutex::new(()),
         };
-        if !read_only {
+        if !read_only
+            && matches!(jail.open_obsp_dir_if_exists(), Ok(Some(_)))
+            && let Ok(Some(_lock)) = jail.try_lock_store_exclusive()
+        {
             let _ = jail.sweep_stale_tmp_files();
         }
         Ok(jail)
@@ -298,41 +301,41 @@ impl VaultJail {
         Ok(Some((size, mtime_ns, dev, ino)))
     }
 
-    /// Acquires an exclusive cross-process OS advisory lock on `.obsidian-mcp/store.lock`.
-    pub fn lock_store_exclusive(&self) -> VaultResult<StoreFileLock> {
-        if self.read_only {
-            return Err(VaultError::read_only("vault is open in read-only mode"));
-        }
-        let dir = self.ensure_obsp_dir()?;
-        Self::check_lock_file_target(&dir)?;
+    /// Reads the 32-byte footer BLAKE3 hash from `.obsidian-mcp/store.obsp`'s 48-byte
+    /// trailer without deserializing the footer, or returns `Ok(None)` if absent or invalid.
+    pub fn obsp_trailer_merkle(&self) -> VaultResult<Option<[u8; 32]>> {
+        use std::io::{Seek, SeekFrom};
+        const TRAILER_LEN: u64 = 48;
 
-        let mut opts = OpenOptions::new();
-        opts.read(true)
-            .write(true)
-            .create(true)
-            .follow(FollowSymlinks::No);
-        let file = dir
-            .open_with(OBSP_LOCK_FILENAME, &opts)
-            .map_err(|e| map_io_err("open store.lock for exclusive lock", e))?;
-        let fstat = file
-            .metadata()
-            .map_err(|e| map_io_err("inspect store.lock metadata", e))?;
-        if !fstat.is_file() {
-            return Err(VaultError::policy_denied(
-                "store.lock must be a regular non-symlink file",
-            ));
+        let Some(mut file) = self.open_obsp_store_read()? else {
+            return Ok(None);
+        };
+        let len = file
+            .seek(SeekFrom::End(0))
+            .map_err(|e| map_io_err("seek store.obsp trailer", e))?;
+        if len < TRAILER_LEN {
+            return Ok(None);
         }
-
-        let std_file = file.into_std();
-        std_file
-            .lock()
-            .map_err(|e| map_io_err("acquire exclusive store lock", e))?;
-        Ok(StoreFileLock { file: std_file })
+        file.seek(SeekFrom::End(-(TRAILER_LEN as i64)))
+            .map_err(|e| map_io_err("seek store.obsp trailer", e))?;
+        let mut trailer = [0u8; 48];
+        file.read_exact(&mut trailer)
+            .map_err(|e| map_io_err("read store.obsp trailer", e))?;
+        if &trailer[44..48] != b"OBSP" {
+            return Ok(None);
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&trailer[12..44]);
+        Ok(Some(hash))
     }
 
-    /// Acquires a shared cross-process OS advisory lock on `.obsidian-mcp/store.lock`.
-    pub fn lock_store_shared(&self) -> VaultResult<StoreFileLock> {
-        let (dir, write_create) = if self.read_only {
+    fn open_store_lock_file(&self, exclusive: bool) -> VaultResult<std::fs::File> {
+        let (dir, write_create) = if exclusive {
+            if self.read_only {
+                return Err(VaultError::read_only("vault is open in read-only mode"));
+            }
+            (self.ensure_obsp_dir()?, true)
+        } else if self.read_only {
             let Some(dir) = self.open_obsp_dir_if_exists()? else {
                 return Err(VaultError::not_found(
                     "store.lock directory does not exist in read-only vault",
@@ -352,7 +355,7 @@ impl VaultJail {
         }
         let file = dir
             .open_with(OBSP_LOCK_FILENAME, &opts)
-            .map_err(|e| map_io_err("open store.lock for shared lock", e))?;
+            .map_err(|e| map_io_err("open store.lock", e))?;
         let fstat = file
             .metadata()
             .map_err(|e| map_io_err("inspect store.lock metadata", e))?;
@@ -362,7 +365,34 @@ impl VaultJail {
             ));
         }
 
-        let std_file = file.into_std();
+        Ok(file.into_std())
+    }
+
+    /// Acquires an exclusive cross-process OS advisory lock on `.obsidian-mcp/store.lock`.
+    pub fn lock_store_exclusive(&self) -> VaultResult<StoreFileLock> {
+        let std_file = self.open_store_lock_file(true)?;
+        std_file
+            .lock()
+            .map_err(|e| map_io_err("acquire exclusive store lock", e))?;
+        Ok(StoreFileLock { file: std_file })
+    }
+
+    /// Non-blocking attempt to acquire an exclusive cross-process OS advisory lock on
+    /// `.obsidian-mcp/store.lock`, returning `Ok(None)` if another process holds the lock.
+    pub fn try_lock_store_exclusive(&self) -> VaultResult<Option<StoreFileLock>> {
+        let std_file = self.open_store_lock_file(true)?;
+        match std_file.try_lock() {
+            Ok(()) => Ok(Some(StoreFileLock { file: std_file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(map_io_err("try-acquire exclusive store lock", e))
+            }
+        }
+    }
+
+    /// Acquires a shared cross-process OS advisory lock on `.obsidian-mcp/store.lock`.
+    pub fn lock_store_shared(&self) -> VaultResult<StoreFileLock> {
+        let std_file = self.open_store_lock_file(false)?;
         std_file
             .lock_shared()
             .map_err(|e| map_io_err("acquire shared store lock", e))?;
@@ -437,6 +467,19 @@ impl VaultJail {
     where
         F: FnOnce(&mut dyn Write) -> VaultResult<()>,
     {
+        self.write_obsp_store_streaming_opts(true, write_fn)
+    }
+
+    /// Streams `.obsidian-mcp/store.obsp` atomically through a bounded writer, optionally
+    /// rotating any existing `store.obsp` to `store.obsp.bak` before replacing it.
+    pub fn write_obsp_store_streaming_opts<F>(
+        &self,
+        rotate_backup: bool,
+        write_fn: F,
+    ) -> VaultResult<()>
+    where
+        F: FnOnce(&mut dyn Write) -> VaultResult<()>,
+    {
         if self.read_only {
             return Err(VaultError::read_only("vault is open in read-only mode"));
         }
@@ -495,7 +538,7 @@ impl VaultJail {
             return Err(e);
         }
 
-        if has_existing {
+        if rotate_backup && has_existing {
             let bak_tmp = format!("{OBSP_BACKUP_FILENAME}.{}", next_tmp_filename());
             if dir.hard_link(OBSP_STORE_FILENAME, &dir, &bak_tmp).is_ok()
                 && dir.rename(&bak_tmp, &dir, OBSP_BACKUP_FILENAME).is_err()
@@ -3537,6 +3580,105 @@ mod tests {
         jail.write_obsp_store_atomic(b"OBSP-DATA").unwrap();
         let fp = jail.obsp_file_fingerprint().unwrap().unwrap();
         assert_eq!(fp.0, 9);
+    }
+
+    #[test]
+    fn try_lock_open_does_not_sweep_live_tmp_files_and_opts_preserves_backup() {
+        let (tmp, jail) = setup_vault();
+
+        // Create initial store and backup.
+        jail.write_obsp_store_atomic(b"GEN-1").unwrap();
+        jail.write_obsp_store_atomic(b"GEN-2").unwrap();
+
+        let obs_dir = ambient_dir(tmp.path()).open_dir(OBSIDIAN_MCP_DIR).unwrap();
+        let mut bak_before = Vec::new();
+        obs_dir
+            .open(OBSP_BACKUP_FILENAME)
+            .unwrap()
+            .read_to_end(&mut bak_before)
+            .unwrap();
+        assert_eq!(bak_before, b"GEN-1");
+
+        // write_obsp_store_streaming_opts(false, ...) must NOT overwrite store.obsp.bak.
+        jail.write_obsp_store_streaming_opts(false, |w| {
+            w.write_all(b"RECOVERED")
+                .map_err(|e| map_io_err("write recovered", e))
+        })
+        .unwrap();
+        let mut bak_after = Vec::new();
+        obs_dir
+            .open(OBSP_BACKUP_FILENAME)
+            .unwrap()
+            .read_to_end(&mut bak_after)
+            .unwrap();
+        assert_eq!(bak_after, b"GEN-1");
+
+        // While an exclusive lock is held, try_lock_store_exclusive returns Ok(None)
+        // and VaultJail::open must NOT sweep in-progress .obsidian-mcp-tmp-* files.
+        let excl = jail.lock_store_exclusive().unwrap();
+        obs_dir
+            .write(".obsidian-mcp-tmp-live-writer-1", b"in-progress")
+            .unwrap();
+
+        let jail2 = VaultJail::open(tmp.path(), PathGate::default(), false, false).unwrap();
+        assert!(jail2.try_lock_store_exclusive().unwrap().is_none());
+        assert!(
+            obs_dir
+                .symlink_metadata(".obsidian-mcp-tmp-live-writer-1")
+                .is_ok(),
+            "VaultJail::open must not delete tmp file while another session holds store.lock"
+        );
+
+        drop(excl);
+        let _jail3 = VaultJail::open(tmp.path(), PathGate::default(), false, false).unwrap();
+        assert!(
+            obs_dir
+                .symlink_metadata(".obsidian-mcp-tmp-live-writer-1")
+                .is_err(),
+            "VaultJail::open should sweep stale tmp file once store.lock is uncontended"
+        );
+    }
+
+    #[test]
+    fn obsp_trailer_merkle_reads_trailer_hash_and_detects_edits() {
+        let (_tmp, jail) = setup_vault();
+        assert_eq!(jail.obsp_trailer_merkle().unwrap(), None);
+
+        let mut store = crate::store::VaultStore::new_empty();
+        store
+            .create_task(
+                "Trailer Check 1",
+                None,
+                crate::store::TaskPriority::Medium,
+                None,
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        store.commit(&jail).unwrap();
+        let h1 = jail.obsp_trailer_merkle().unwrap().expect("trailer hash 1");
+
+        store
+            .create_task(
+                "Trailer Check 2",
+                None,
+                crate::store::TaskPriority::Medium,
+                None,
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        store.commit(&jail).unwrap();
+        let h2 = jail.obsp_trailer_merkle().unwrap().expect("trailer hash 2");
+        assert_ne!(h1, h2);
     }
 
     #[test]

@@ -112,6 +112,9 @@ function isResizableEmbedElement(embedEl) {
   if (embedEl.classList.contains("excalidraw-svg")) {
     return !embedEl.closest(".internal-embed");
   }
+  if (embedEl.classList.contains("mermaid")) {
+    return !embedEl.closest(".internal-embed") && Boolean(embedEl.querySelector("svg"));
+  }
   if (!embedEl.classList.contains("internal-embed")) {
     return false;
   }
@@ -132,6 +135,9 @@ function isResizableEmbedElement(embedEl) {
   return Boolean(img && !img.closest(".markdown-embed-content"));
 }
 function findVisualElement(embedEl) {
+  if (embedEl.classList.contains("mermaid")) {
+    return embedEl.querySelector("svg") ?? embedEl;
+  }
   return embedEl.querySelector("img.excalidraw-embedded-img") ?? embedEl.querySelector(".excalidraw-svg svg") ?? embedEl.querySelector(".excalidraw-svg") ?? embedEl.querySelector("img") ?? embedEl;
 }
 
@@ -480,6 +486,10 @@ class EmbedResizeController {
     const excalidrawSvg = el.closest(".excalidraw-svg");
     if (excalidrawSvg instanceof HTMLElement && isResizableEmbedElement(excalidrawSvg)) {
       return excalidrawSvg;
+    }
+    const mermaidEl = el.closest(".mermaid");
+    if (mermaidEl instanceof HTMLElement && isResizableEmbedElement(mermaidEl)) {
+      return mermaidEl;
     }
     const imgEl = el.closest("img");
     if (imgEl instanceof HTMLElement && isResizableEmbedElement(imgEl)) {
@@ -4050,7 +4060,7 @@ class ObsidianMcpSettingTab extends import_obsidian3.PluginSettingTab {
       this.plugin.settings.refreshOnExternalChange = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian3.Setting(containerEl).setName("Drag-to-resize embeds in notes").setDesc("Show a drag handle on embedded Excalidraw drawings and images in notes for temporary in-view resizing (double-click handle to reset; does not modify Markdown files).").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableEmbedDragResize).onChange(async (value) => {
+    new import_obsidian3.Setting(containerEl).setName("Drag-to-resize embeds in notes").setDesc("Show a drag handle on embedded Excalidraw drawings, Mermaid diagrams, and images in notes for temporary in-view resizing (double-click handle to reset; does not modify Markdown files).").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableEmbedDragResize).onChange(async (value) => {
       this.plugin.settings.enableEmbedDragResize = value;
       await this.plugin.saveSettings();
       this.plugin.syncEmbedResizeEnabled();
@@ -5490,6 +5500,7 @@ class KanbanBoardView extends import_obsidian6.ItemView {
   draggedTaskId = null;
   draggedSourceTag = null;
   isLoading = false;
+  pendingRefresh = false;
   errorMessage = null;
   constructor(leaf, plugin) {
     super(leaf);
@@ -5526,6 +5537,7 @@ class KanbanBoardView extends import_obsidian6.ItemView {
     await this.refresh();
   }
   async onClose() {
+    this.pendingRefresh = false;
     if (this.searchDebounceTimer !== null) {
       clearTimeout(this.searchDebounceTimer);
       this.searchDebounceTimer = null;
@@ -5535,9 +5547,11 @@ class KanbanBoardView extends import_obsidian6.ItemView {
   }
   async refresh() {
     if (this.isLoading) {
+      this.pendingRefresh = true;
       return;
     }
     this.isLoading = true;
+    this.pendingRefresh = false;
     this.errorMessage = null;
     try {
       const client = await this.plugin.ensureClient();
@@ -5556,6 +5570,10 @@ class KanbanBoardView extends import_obsidian6.ItemView {
     } finally {
       this.isLoading = false;
       this.render();
+      if (this.pendingRefresh) {
+        this.pendingRefresh = false;
+        this.refresh();
+      }
     }
   }
   rebuildTaskIndex() {

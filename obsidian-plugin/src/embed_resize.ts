@@ -98,6 +98,10 @@ function isResizableEmbedElement(embedEl: HTMLElement): boolean {
     return !embedEl.closest(".internal-embed");
   }
 
+  if (embedEl.classList.contains("mermaid")) {
+    return !embedEl.closest(".internal-embed") && Boolean(embedEl.querySelector("svg"));
+  }
+
   if (!embedEl.classList.contains("internal-embed")) {
     return false;
   }
@@ -119,6 +123,9 @@ function isResizableEmbedElement(embedEl: HTMLElement): boolean {
 }
 
 function findVisualElement(embedEl: HTMLElement): HTMLElement {
+  if (embedEl.classList.contains("mermaid")) {
+    return embedEl.querySelector<HTMLElement>("svg") ?? embedEl;
+  }
   return (
     embedEl.querySelector<HTMLElement>("img.excalidraw-embedded-img") ??
     embedEl.querySelector<HTMLElement>(".excalidraw-svg svg") ??
@@ -553,6 +560,10 @@ export class EmbedResizeController {
     const excalidrawSvg = el.closest(".excalidraw-svg");
     if (excalidrawSvg instanceof HTMLElement && isResizableEmbedElement(excalidrawSvg)) {
       return excalidrawSvg;
+    }
+    const mermaidEl = el.closest(".mermaid");
+    if (mermaidEl instanceof HTMLElement && isResizableEmbedElement(mermaidEl)) {
+      return mermaidEl;
     }
     const imgEl = el.closest("img");
     if (imgEl instanceof HTMLElement && isResizableEmbedElement(imgEl)) {

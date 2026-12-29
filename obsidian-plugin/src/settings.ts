@@ -168,7 +168,7 @@ export class ObsidianMcpSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Drag-to-resize embeds in notes")
       .setDesc(
-        "Show a drag handle on embedded Excalidraw drawings and images in notes for temporary in-view resizing (double-click handle to reset; does not modify Markdown files).",
+        "Show a drag handle on embedded Excalidraw drawings, Mermaid diagrams, and images in notes for temporary in-view resizing (double-click handle to reset; does not modify Markdown files).",
       )
       .addToggle((toggle) =>
         toggle

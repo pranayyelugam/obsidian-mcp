@@ -111,6 +111,7 @@ export class KanbanBoardView extends ItemView {
   private draggedTaskId: string | null = null;
   private draggedSourceTag: string | null = null;
   private isLoading = false;
+  private pendingRefresh = false;
   private errorMessage: string | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: ObsidianMcpPlugin) {
@@ -158,6 +159,7 @@ export class KanbanBoardView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this.pendingRefresh = false;
     if (this.searchDebounceTimer !== null) {
       clearTimeout(this.searchDebounceTimer);
       this.searchDebounceTimer = null;
@@ -168,9 +170,11 @@ export class KanbanBoardView extends ItemView {
 
   async refresh(): Promise<void> {
     if (this.isLoading) {
+      this.pendingRefresh = true;
       return;
     }
     this.isLoading = true;
+    this.pendingRefresh = false;
     this.errorMessage = null;
     try {
       const client = await this.plugin.ensureClient();
@@ -189,6 +193,10 @@ export class KanbanBoardView extends ItemView {
     } finally {
       this.isLoading = false;
       this.render();
+      if (this.pendingRefresh) {
+        this.pendingRefresh = false;
+        void this.refresh();
+      }
     }
   }
 

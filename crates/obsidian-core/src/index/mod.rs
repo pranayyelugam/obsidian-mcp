@@ -313,6 +313,8 @@ type ObspFingerprint = (u64, i128, u64, u64);
 struct ObspOpenResult {
     store: VaultStore,
     fingerprint: Option<ObspFingerprint>,
+    #[cfg(not(unix))]
+    trailer_hash: Option<[u8; 32]>,
     degraded: Option<String>,
 }
 
@@ -332,78 +334,129 @@ pub struct VaultEngine {
     store_merkle_hex: RwLock<String>,
     last_refresh_stats: RwLock<RefreshStats>,
     store_fingerprint: RwLock<Option<ObspFingerprint>>,
+    #[cfg(not(unix))]
+    store_trailer_hash: RwLock<Option<[u8; 32]>>,
     store_degraded: RwLock<Option<String>>,
     store_notify: Arc<tokio::sync::Notify>,
 }
 
+fn recover_from_backup_locked(jail: &VaultJail, primary_err: VaultError) -> ObspOpenResult {
+    eprintln!(
+        "[obsidian-mcp] warning: failed to open .obsidian-mcp/store.obsp ({primary_err}); attempting backup recovery"
+    );
+    match VaultStore::open_backup(jail) {
+        Ok(Some(mut bak_store)) => {
+            if !jail.is_read_only() {
+                match bak_store.compact_streaming_with(
+                    || jail.open_obsp_backup_read(),
+                    |fill| jail.write_obsp_store_streaming_opts(false, |writer| fill(writer)),
+                ) {
+                    Ok(()) => {
+                        eprintln!(
+                            "[obsidian-mcp] recovered .obsidian-mcp/store.obsp cleanly from store.obsp.bak"
+                        );
+                        let fingerprint = jail.obsp_file_fingerprint().ok().flatten();
+                        #[cfg(not(unix))]
+                        let trailer_hash = jail.obsp_trailer_merkle().ok().flatten();
+                        return ObspOpenResult {
+                            store: bak_store,
+                            fingerprint,
+                            #[cfg(not(unix))]
+                            trailer_hash,
+                            degraded: None,
+                        };
+                    }
+                    Err(compact_err) => {
+                        eprintln!(
+                            "[obsidian-mcp] warning: backup recovery rewrite failed ({compact_err}); continuing in degraded read-only store mode"
+                        );
+                        let fingerprint = jail.obsp_file_fingerprint().ok().flatten();
+                        #[cfg(not(unix))]
+                        let trailer_hash = jail.obsp_trailer_merkle().ok().flatten();
+                        return ObspOpenResult {
+                            store: bak_store,
+                            fingerprint,
+                            #[cfg(not(unix))]
+                            trailer_hash,
+                            degraded: Some(compact_err.to_string()),
+                        };
+                    }
+                }
+            }
+            eprintln!(
+                "[obsidian-mcp] recovered read-only store view from .obsidian-mcp/store.obsp.bak"
+            );
+            let fingerprint = jail.obsp_file_fingerprint().ok().flatten();
+            #[cfg(not(unix))]
+            let trailer_hash = jail.obsp_trailer_merkle().ok().flatten();
+            ObspOpenResult {
+                store: bak_store,
+                fingerprint,
+                #[cfg(not(unix))]
+                trailer_hash,
+                degraded: None,
+            }
+        }
+        Ok(None) | Err(_) => {
+            eprintln!(
+                "[obsidian-mcp] warning: .obsidian-mcp/store.obsp and backup are unreadable ({primary_err}); opening vault in degraded store mode so Markdown notes remain accessible"
+            );
+            let fingerprint = jail.obsp_file_fingerprint().ok().flatten();
+            #[cfg(not(unix))]
+            let trailer_hash = jail.obsp_trailer_merkle().ok().flatten();
+            ObspOpenResult {
+                store: VaultStore::new_empty(),
+                fingerprint,
+                #[cfg(not(unix))]
+                trailer_hash,
+                degraded: Some(primary_err.to_string()),
+            }
+        }
+    }
+}
+
 fn open_store_with_backup_fallback(jail: &VaultJail) -> ObspOpenResult {
-    let _shared_lock = jail.lock_store_shared().ok();
+    let shared_lock = jail.lock_store_shared().ok();
     match VaultStore::open(jail) {
         Ok(store) => {
             let fingerprint = jail.obsp_file_fingerprint().ok().flatten();
+            #[cfg(not(unix))]
+            let trailer_hash = jail.obsp_trailer_merkle().ok().flatten();
             ObspOpenResult {
                 store,
                 fingerprint,
+                #[cfg(not(unix))]
+                trailer_hash,
                 degraded: None,
             }
         }
         Err(primary_err) => {
-            eprintln!(
-                "[obsidian-mcp] warning: failed to open .obsidian-mcp/store.obsp ({primary_err}); attempting backup recovery"
-            );
-            match VaultStore::open_backup(jail) {
-                Ok(Some(mut bak_store)) => {
-                    if !jail.is_read_only() {
-                        match bak_store.compact_streaming_with(
-                            || jail.open_obsp_backup_read(),
-                            |fill| jail.write_obsp_store_streaming(|writer| fill(writer)),
-                        ) {
-                            Ok(()) => {
-                                eprintln!(
-                                    "[obsidian-mcp] recovered .obsidian-mcp/store.obsp cleanly from store.obsp.bak"
-                                );
-                                let fingerprint = jail.obsp_file_fingerprint().ok().flatten();
-                                return ObspOpenResult {
-                                    store: bak_store,
-                                    fingerprint,
-                                    degraded: None,
-                                };
-                            }
-                            Err(compact_err) => {
-                                eprintln!(
-                                    "[obsidian-mcp] warning: backup recovery rewrite failed ({compact_err}); continuing in degraded read-only store mode"
-                                );
-                                let fingerprint = jail.obsp_file_fingerprint().ok().flatten();
-                                return ObspOpenResult {
-                                    store: bak_store,
-                                    fingerprint,
-                                    degraded: Some(compact_err.to_string()),
-                                };
-                            }
+            drop(shared_lock);
+            if !jail.is_read_only() {
+                match jail.lock_store_exclusive() {
+                    Ok(_excl_lock) => {
+                        if let Ok(store) = VaultStore::open(jail) {
+                            let fingerprint = jail.obsp_file_fingerprint().ok().flatten();
+                            #[cfg(not(unix))]
+                            let trailer_hash = jail.obsp_trailer_merkle().ok().flatten();
+                            return ObspOpenResult {
+                                store,
+                                fingerprint,
+                                #[cfg(not(unix))]
+                                trailer_hash,
+                                degraded: None,
+                            };
                         }
+                        return recover_from_backup_locked(jail, primary_err);
                     }
-                    eprintln!(
-                        "[obsidian-mcp] recovered read-only store view from .obsidian-mcp/store.obsp.bak"
-                    );
-                    let fingerprint = jail.obsp_file_fingerprint().ok().flatten();
-                    ObspOpenResult {
-                        store: bak_store,
-                        fingerprint,
-                        degraded: None,
-                    }
-                }
-                Ok(None) | Err(_) => {
-                    eprintln!(
-                        "[obsidian-mcp] warning: .obsidian-mcp/store.obsp and backup are unreadable ({primary_err}); opening vault in degraded store mode so Markdown notes remain accessible"
-                    );
-                    let fingerprint = jail.obsp_file_fingerprint().ok().flatten();
-                    ObspOpenResult {
-                        store: VaultStore::new_empty(),
-                        fingerprint,
-                        degraded: Some(primary_err.to_string()),
+                    Err(lock_err) => {
+                        eprintln!(
+                            "[obsidian-mcp] warning: failed to acquire exclusive store lock during backup recovery ({lock_err})"
+                        );
                     }
                 }
             }
+            recover_from_backup_locked(jail, primary_err)
         }
     }
 }
@@ -440,6 +493,8 @@ impl VaultEngine {
             store_merkle_hex: RwLock::new(initial_store_merkle_hex),
             last_refresh_stats: RwLock::new(RefreshStats::default()),
             store_fingerprint: RwLock::new(opened.fingerprint),
+            #[cfg(not(unix))]
+            store_trailer_hash: RwLock::new(opened.trailer_hash),
             store_degraded: RwLock::new(opened.degraded),
             store_notify: Arc::new(tokio::sync::Notify::new()),
         })
@@ -548,6 +603,8 @@ impl VaultEngine {
             store_merkle_hex: RwLock::new(initial_store_merkle_hex),
             last_refresh_stats: RwLock::new(RefreshStats::default()),
             store_fingerprint: RwLock::new(opened.fingerprint),
+            #[cfg(not(unix))]
+            store_trailer_hash: RwLock::new(opened.trailer_hash),
             store_degraded: RwLock::new(opened.degraded),
             store_notify: Arc::new(tokio::sync::Notify::new()),
         };
@@ -1760,23 +1817,64 @@ impl VaultEngine {
     fn ensure_store_healthy(&self) -> VaultResult<()> {
         if let Some(diag) = self.store_degraded() {
             return Err(VaultError::conflict(format!(
-                "OBSP store is in degraded read-only mode due to corrupt backing file ({diag}); restore or repair .obsidian-mcp/store.obsp before mutating store"
+                "OBSP store is in degraded read-only mode due to corrupt backing file ({diag}); restore or repair .obsidian-mcp/store.obsp"
             )));
         }
         Ok(())
     }
 
-    fn reload_store_if_external_change_locked(&self, staged: &mut VaultStore) -> VaultResult<()> {
+    fn has_external_store_change(
+        &self,
+        disk_fp: Option<ObspFingerprint>,
+        cached_fp: Option<ObspFingerprint>,
+    ) -> VaultResult<bool> {
+        #[cfg(not(unix))]
+        if disk_fp == cached_fp && disk_fp.is_some() {
+            let disk_trailer = self.jail.obsp_trailer_merkle()?;
+            let cached_trailer = *self
+                .store_trailer_hash
+                .read()
+                .map_err(|_| VaultError::internal("store trailer hash lock poisoned"))?;
+            return Ok(disk_trailer != cached_trailer);
+        }
+        Ok(disk_fp != cached_fp)
+    }
+
+    fn update_cached_store_metadata(&self, disk_fp: Option<ObspFingerprint>) {
+        if let Ok(mut fp_guard) = self.store_fingerprint.write() {
+            *fp_guard = disk_fp;
+        }
+        #[cfg(not(unix))]
+        {
+            let trailer = if disk_fp.is_some() {
+                self.jail.obsp_trailer_merkle().ok().flatten()
+            } else {
+                None
+            };
+            if let Ok(mut tr_guard) = self.store_trailer_hash.write() {
+                *tr_guard = trailer;
+            }
+        }
+    }
+
+    fn reload_store_if_external_change_locked(&self, staged: &mut VaultStore) -> VaultResult<bool> {
         let disk_fp = self.jail.obsp_file_fingerprint()?;
         let cached_fp = *self
             .store_fingerprint
             .read()
             .map_err(|_| VaultError::internal("store fingerprint lock poisoned"))?;
-        if disk_fp != cached_fp {
+        if self.has_external_store_change(disk_fp, cached_fp)? {
+            if disk_fp.is_none() && !staged.is_empty() && cached_fp.is_some() {
+                eprintln!(
+                    "[obsidian-mcp] warning: .obsidian-mcp/store.obsp is missing on disk while in-memory store is non-empty; preserving in-memory store"
+                );
+                return Ok(false);
+            }
             let reloaded = VaultStore::open(&self.jail)?;
             *staged = reloaded;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn enable_projections(&self) -> bool {
@@ -1784,6 +1882,7 @@ impl VaultEngine {
     }
 
     pub fn with_store<T>(&self, f: impl FnOnce(&VaultStore) -> VaultResult<T>) -> VaultResult<T> {
+        self.ensure_store_healthy()?;
         let store = self
             .store
             .read()
@@ -1809,13 +1908,13 @@ impl VaultEngine {
         self.ensure_store_healthy()?;
 
         let _flock = self.jail.lock_store_exclusive()?;
-        let (result, committed, written_files, next_hex) = {
+        let (result, proj_res) = {
             let mut store = self
                 .store
                 .write()
                 .map_err(|_| VaultError::internal("store write lock poisoned"))?;
             let mut staged = store.clone();
-            self.reload_store_if_external_change_locked(&mut staged)?;
+            let reloaded = self.reload_store_if_external_change_locked(&mut staged)?;
 
             if !staged.is_empty() && (self.enable_projections || force_projections) {
                 let _ = reconcile_checkboxes_into_store(&self.jail, &mut staged)?;
@@ -1827,29 +1926,29 @@ impl VaultEngine {
             } else {
                 false
             };
-            let written_files = if committed && (self.enable_projections || force_projections) {
-                sync_store_projections(&self.jail, &staged)?
+
+            let proj_res = if committed || reloaded {
+                let disk_fp = self.jail.obsp_file_fingerprint().ok().flatten();
+                self.update_cached_store_metadata(disk_fp);
+                let next_hex = if staged.is_empty() {
+                    String::new()
+                } else {
+                    staged.merkle_hex()
+                };
+                *store = staged;
+                self.set_store_merkle_hex(next_hex)?;
+                if committed && (self.enable_projections || force_projections) {
+                    sync_store_projections(&self.jail, &store)
+                } else {
+                    Ok(Vec::new())
+                }
             } else {
-                Vec::new()
+                Ok(Vec::new())
             };
-            let next_hex = if staged.is_empty() {
-                String::new()
-            } else {
-                staged.merkle_hex()
-            };
-            if let Ok(fp) = self.jail.obsp_file_fingerprint()
-                && let Ok(mut fp_guard) = self.store_fingerprint.write()
-            {
-                *fp_guard = fp;
-            }
-            *store = staged;
-            (result, committed, written_files, next_hex)
+            (result, proj_res)
         };
 
-        if committed {
-            self.set_store_merkle_hex(next_hex)?;
-        }
-
+        let written_files = proj_res?;
         Ok((result, written_files))
     }
 
@@ -1860,36 +1959,32 @@ impl VaultEngine {
         self.ensure_store_healthy()?;
 
         let _flock = self.jail.lock_store_exclusive()?;
-        let next_hex = {
+        {
             let mut store = self
                 .store
                 .write()
                 .map_err(|_| VaultError::internal("store write lock poisoned"))?;
             let mut staged = store.clone();
-            self.reload_store_if_external_change_locked(&mut staged)?;
+            let _ = self.reload_store_if_external_change_locked(&mut staged)?;
             if !staged.is_empty() && self.enable_projections {
                 let _ = reconcile_checkboxes_into_store(&self.jail, &mut staged)?;
             }
             staged.compact(&self.jail)?;
-            if self.enable_projections {
-                sync_store_projections(&self.jail, &staged)?;
-            }
+            let disk_fp = self.jail.obsp_file_fingerprint().ok().flatten();
+            self.update_cached_store_metadata(disk_fp);
             let next_hex = if staged.is_empty() {
                 String::new()
             } else {
                 staged.merkle_hex()
             };
-            if let Ok(fp) = self.jail.obsp_file_fingerprint()
-                && let Ok(mut fp_guard) = self.store_fingerprint.write()
-            {
-                *fp_guard = fp;
-            }
             *store = staged;
-            next_hex
-        };
-
-        self.set_store_merkle_hex(next_hex)?;
-        Ok(())
+            self.set_store_merkle_hex(next_hex)?;
+            if self.enable_projections {
+                sync_store_projections(&self.jail, &store).map(|_| ())
+            } else {
+                Ok(())
+            }
+        }
     }
 
     /// Reconcile `[ ]` / `[x]` task checkboxes toggled in non-stale `obsidian-mcp-generated: true`
@@ -1911,7 +2006,7 @@ impl VaultEngine {
         }
 
         let _flock = self.jail.lock_store_exclusive()?;
-        let (reconciled, committed, reloaded, written_files, next_hex) = {
+        let (reconciled, proj_res) = {
             let mut store = self
                 .store
                 .write()
@@ -1921,12 +2016,17 @@ impl VaultEngine {
                 .store_fingerprint
                 .read()
                 .map_err(|_| VaultError::internal("store fingerprint lock poisoned"))?;
-            let reloaded = if disk_fp != cached_fp {
-                *store = VaultStore::open(&self.jail)?;
-                if let Ok(mut fp_guard) = self.store_fingerprint.write() {
-                    *fp_guard = disk_fp;
+            let reloaded = if self.has_external_store_change(disk_fp, cached_fp)? {
+                if disk_fp.is_none() && !store.is_empty() && cached_fp.is_some() {
+                    eprintln!(
+                        "[obsidian-mcp] warning: .obsidian-mcp/store.obsp is missing on disk while in-memory store is non-empty; preserving in-memory store"
+                    );
+                    false
+                } else {
+                    *store = VaultStore::open(&self.jail)?;
+                    self.update_cached_store_metadata(disk_fp);
+                    true
                 }
-                true
             } else {
                 false
             };
@@ -1937,61 +2037,58 @@ impl VaultEngine {
                 collect_pending_checkbox_reconciliations(&self.jail, &store)
             };
             if changes.is_empty() {
-                let next_hex = if reloaded {
-                    if store.is_empty() {
+                if reloaded {
+                    let next_hex = if store.is_empty() {
                         String::new()
                     } else {
                         store.merkle_hex()
-                    }
-                } else {
-                    String::new()
-                };
-                (0, false, reloaded, Vec::new(), next_hex)
+                    };
+                    self.set_store_merkle_hex(next_hex)?;
+                }
+                (0, Ok(Vec::new()))
             } else {
                 let mut staged = store.clone();
                 let reconciled = apply_checkbox_reconciliations(&mut staged, changes)?;
                 if reconciled == 0 {
-                    let next_hex = if reloaded {
-                        if store.is_empty() {
+                    if reloaded {
+                        let next_hex = if store.is_empty() {
                             String::new()
                         } else {
                             store.merkle_hex()
-                        }
-                    } else {
-                        String::new()
-                    };
-                    (0, false, reloaded, Vec::new(), next_hex)
+                        };
+                        self.set_store_merkle_hex(next_hex)?;
+                    }
+                    (0, Ok(Vec::new()))
                 } else {
                     let committed = if staged.is_dirty() {
                         staged.commit(&self.jail)?
                     } else {
                         false
                     };
-                    let written_files = if committed && (self.enable_projections || force) {
-                        sync_store_projections(&self.jail, &staged)?
+                    let proj_res = if committed || reloaded {
+                        let disk_fp = self.jail.obsp_file_fingerprint().ok().flatten();
+                        self.update_cached_store_metadata(disk_fp);
+                        let next_hex = if staged.is_empty() {
+                            String::new()
+                        } else {
+                            staged.merkle_hex()
+                        };
+                        *store = staged;
+                        self.set_store_merkle_hex(next_hex)?;
+                        if committed && (self.enable_projections || force) {
+                            sync_store_projections(&self.jail, &store)
+                        } else {
+                            Ok(Vec::new())
+                        }
                     } else {
-                        Vec::new()
+                        Ok(Vec::new())
                     };
-                    let next_hex = if staged.is_empty() {
-                        String::new()
-                    } else {
-                        staged.merkle_hex()
-                    };
-                    if let Ok(fp) = self.jail.obsp_file_fingerprint()
-                        && let Ok(mut fp_guard) = self.store_fingerprint.write()
-                    {
-                        *fp_guard = fp;
-                    }
-                    *store = staged;
-                    (reconciled, committed, reloaded, written_files, next_hex)
+                    (reconciled, proj_res)
                 }
             }
         };
 
-        if committed || reloaded {
-            self.set_store_merkle_hex(next_hex)?;
-        }
-
+        let written_files = proj_res?;
         Ok((reconciled, written_files))
     }
 
@@ -2004,13 +2101,13 @@ impl VaultEngine {
         self.ensure_store_healthy()?;
 
         let _flock = self.jail.lock_store_exclusive()?;
-        let (reconciled_tasks, committed, written_files, next_hex) = {
+        let (reconciled_tasks, proj_res) = {
             let mut store = self
                 .store
                 .write()
                 .map_err(|_| VaultError::internal("store write lock poisoned"))?;
             let mut staged = store.clone();
-            self.reload_store_if_external_change_locked(&mut staged)?;
+            let reloaded = self.reload_store_if_external_change_locked(&mut staged)?;
 
             let reconciled_tasks = if staged.is_empty() {
                 0
@@ -2022,25 +2119,22 @@ impl VaultEngine {
             } else {
                 false
             };
-            let written_files = sync_store_projections(&self.jail, &staged)?;
-            let next_hex = if staged.is_empty() {
-                String::new()
-            } else {
-                staged.merkle_hex()
-            };
-            if let Ok(fp) = self.jail.obsp_file_fingerprint()
-                && let Ok(mut fp_guard) = self.store_fingerprint.write()
-            {
-                *fp_guard = fp;
+            if committed || reloaded {
+                let disk_fp = self.jail.obsp_file_fingerprint().ok().flatten();
+                self.update_cached_store_metadata(disk_fp);
+                let next_hex = if staged.is_empty() {
+                    String::new()
+                } else {
+                    staged.merkle_hex()
+                };
+                *store = staged;
+                self.set_store_merkle_hex(next_hex)?;
             }
-            *store = staged;
-            (reconciled_tasks, committed, written_files, next_hex)
+            let proj_res = sync_store_projections(&self.jail, &store);
+            (reconciled_tasks, proj_res)
         };
 
-        if committed {
-            self.set_store_merkle_hex(next_hex)?;
-        }
-
+        let written_files = proj_res?;
         Ok(ProjectionSyncReport {
             reconciled_tasks,
             files_written: written_files.len(),
@@ -2058,25 +2152,23 @@ impl VaultEngine {
             return Ok(Vec::new());
         }
 
-        let moved: Vec<&(String, String, String, String)> = {
-            let store = self
-                .store
-                .read()
-                .map_err(|_| VaultError::internal("store read lock poisoned"))?;
-            let mut list: Vec<&(String, String, String, String)> = old_entries
-                .iter()
-                .filter(|(pid, old_dir, _, _)| {
-                    store.project_dir_rel_path(pid).as_deref() != Some(old_dir.as_str())
-                })
-                .collect();
-            // Deepest old directories first so child boards/folders prune before parent folders.
-            list.sort_by(|a, b| {
-                let da = a.1.split('/').count();
-                let db = b.1.split('/').count();
-                db.cmp(&da).then_with(|| b.1.len().cmp(&a.1.len()))
-            });
-            list
-        };
+        let _flock = self.jail.lock_store_exclusive()?;
+        let store = self
+            .store
+            .read()
+            .map_err(|_| VaultError::internal("store read lock poisoned"))?;
+        let mut moved: Vec<&(String, String, String, String)> = old_entries
+            .iter()
+            .filter(|(pid, old_dir, _, _)| {
+                store.project_dir_rel_path(pid).as_deref() != Some(old_dir.as_str())
+            })
+            .collect();
+        // Deepest old directories first so child boards/folders prune before parent folders.
+        moved.sort_by(|a, b| {
+            let da = a.1.split('/').count();
+            let db = b.1.split('/').count();
+            db.cmp(&da).then_with(|| b.1.len().cmp(&a.1.len()))
+        });
 
         let mut preserved = Vec::new();
         for (_pid, old_dir, old_md, old_canvas) in moved {
@@ -2248,12 +2340,36 @@ impl VaultEngine {
     /// Checks whether `.obsidian-mcp/store.obsp` changed externally on disk and reloads it
     /// into the in-memory store & Merkle state when needed.
     pub fn check_external_store_or_vault_staleness(&self) -> VaultResult<bool> {
+        let fast_disk_fp = self.jail.obsp_file_fingerprint()?;
+        let fast_cached_fp = *self
+            .store_fingerprint
+            .read()
+            .map_err(|_| VaultError::internal("store fingerprint lock poisoned"))?;
+        if !self.has_external_store_change(fast_disk_fp, fast_cached_fp)?
+            && self.store_degraded().is_none()
+        {
+            return Ok(false);
+        }
+
+        let _flock = self.jail.lock_store_shared().ok();
+        let mut store = self
+            .store
+            .write()
+            .map_err(|_| VaultError::internal("store write lock poisoned"))?;
+
         let disk_fp = self.jail.obsp_file_fingerprint()?;
         let cached_fp = *self
             .store_fingerprint
             .read()
             .map_err(|_| VaultError::internal("store fingerprint lock poisoned"))?;
-        if disk_fp == cached_fp {
+        if !self.has_external_store_change(disk_fp, cached_fp)? && self.store_degraded().is_none() {
+            return Ok(false);
+        }
+
+        if disk_fp.is_none() && !store.is_empty() {
+            eprintln!(
+                "[obsidian-mcp] warning: .obsidian-mcp/store.obsp is missing on disk while in-memory store is non-empty; preserving in-memory store"
+            );
             return Ok(false);
         }
 
@@ -2263,19 +2379,10 @@ impl VaultEngine {
         } else {
             reloaded.merkle_hex()
         };
-        {
-            let mut store = self
-                .store
-                .write()
-                .map_err(|_| VaultError::internal("store write lock poisoned"))?;
-            *store = reloaded;
-        }
-        {
-            let mut fp_guard = self
-                .store_fingerprint
-                .write()
-                .map_err(|_| VaultError::internal("store fingerprint lock poisoned"))?;
-            *fp_guard = disk_fp;
+        *store = reloaded;
+        self.update_cached_store_metadata(disk_fp);
+        if let Ok(mut degraded_guard) = self.store_degraded.write() {
+            *degraded_guard = None;
         }
         self.set_store_merkle_hex(next_hex)?;
         Ok(true)
@@ -2302,7 +2409,7 @@ impl VaultEngine {
                 .store
                 .read()
                 .map_err(|_| VaultError::internal("store read lock poisoned"))?;
-            if store.is_empty() {
+            if store.is_empty() && self.jail.obsp_file_fingerprint()?.is_none() {
                 return Ok(false);
             }
         }
@@ -2319,7 +2426,7 @@ impl VaultEngine {
                 .store
                 .read()
                 .map_err(|_| VaultError::internal("store read lock poisoned"))?;
-            if store.is_empty() {
+            if store.is_empty() && self.jail.obsp_file_fingerprint()?.is_none() {
                 return Ok(0);
             }
         }
@@ -3424,5 +3531,428 @@ mod tests {
             })
             .unwrap();
         assert!(resp.hits.is_empty());
+    }
+
+    #[test]
+    fn concurrent_engines_mutate_rewrite_and_open_never_lose_tasks() {
+        use crate::store::TaskPriority;
+        use std::sync::Barrier;
+
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path();
+        write_vault_file(vault_root, "Notes/A.md", "# A\n");
+        write_vault_file(vault_root, "Notes/B.md", "# B\n");
+
+        let desc = test_descriptor(vault_root);
+        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicTestEmbedder::default());
+        let engine_a = Arc::new(
+            VaultEngine::open_with_options(
+                &desc,
+                false,
+                false,
+                None,
+                embedder.clone(),
+                false,
+                true,
+            )
+            .unwrap(),
+        );
+        let engine_b = Arc::new(
+            VaultEngine::open_with_options(&desc, false, false, None, embedder, false, true)
+                .unwrap(),
+        );
+
+        let barrier = Arc::new(Barrier::new(3));
+
+        let a_ref = Arc::clone(&engine_a);
+        let b_a = Arc::clone(&barrier);
+        let t_a = std::thread::spawn(move || {
+            b_a.wait();
+            for i in 0..10 {
+                a_ref
+                    .mutate_store(|store, _| {
+                        store.create_task(
+                            &format!("SessionA-Task-{i}"),
+                            None,
+                            TaskPriority::Medium,
+                            None,
+                            None,
+                            Some("Notes/A.md".to_string()),
+                            Vec::new(),
+                            None,
+                            None,
+                            Vec::new(),
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                if i == 5 {
+                    let _ = a_ref.rewrite_store_note_path("Notes/A.md", "Archive/A.md");
+                }
+            }
+            a_ref
+                .rewrite_store_note_path("Notes/A.md", "Archive/A.md")
+                .unwrap();
+        });
+
+        let b_ref = Arc::clone(&engine_b);
+        let b_b = Arc::clone(&barrier);
+        let t_b = std::thread::spawn(move || {
+            b_b.wait();
+            for i in 0..10 {
+                b_ref
+                    .mutate_store(|store, _| {
+                        store.create_task(
+                            &format!("SessionB-Task-{i}"),
+                            None,
+                            TaskPriority::High,
+                            None,
+                            None,
+                            Some("Notes/B.md".to_string()),
+                            Vec::new(),
+                            None,
+                            None,
+                            Vec::new(),
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                if i == 5 {
+                    let _ = b_ref.rewrite_store_note_path("Notes/B.md", "Archive/B.md");
+                }
+            }
+            b_ref
+                .rewrite_store_note_path("Notes/B.md", "Archive/B.md")
+                .unwrap();
+        });
+
+        let root_c = vault_root.to_path_buf();
+        let b_c = Arc::clone(&barrier);
+        let t_c = std::thread::spawn(move || {
+            b_c.wait();
+            for _ in 0..12 {
+                let _ = VaultJail::open(&root_c, PathGate::default(), false, false).unwrap();
+                std::thread::yield_now();
+            }
+        });
+
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        t_c.join().unwrap();
+
+        let fresh = VaultEngine::open_store_only(&desc, true, false).unwrap();
+        let tasks = fresh
+            .with_store(|s| {
+                Ok(s.footer()
+                    .tasks
+                    .values()
+                    .map(|t| (t.title.clone(), t.note_ref.clone()))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap();
+
+        assert_eq!(tasks.len(), 20, "expected all 20 tasks retained: {tasks:?}");
+        for i in 0..10 {
+            assert!(
+                tasks
+                    .iter()
+                    .any(|(title, nr)| title == &format!("SessionA-Task-{i}")
+                        && nr.as_deref() == Some("Archive/A.md")),
+                "missing or un-rewritten SessionA-Task-{i}: {tasks:?}"
+            );
+            assert!(
+                tasks
+                    .iter()
+                    .any(|(title, nr)| title == &format!("SessionB-Task-{i}")
+                        && nr.as_deref() == Some("Archive/B.md")),
+                "missing or un-rewritten SessionB-Task-{i}: {tasks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_staleness_check_and_mutate_store_never_overwrite_backwards() {
+        use crate::store::TaskPriority;
+        use std::sync::Barrier;
+
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path();
+        write_vault_file(vault_root, "Notes/Seed.md", "# Seed\n");
+
+        let desc = test_descriptor(vault_root);
+        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicTestEmbedder::default());
+        let engine = Arc::new(
+            VaultEngine::open_with_options(
+                &desc,
+                false,
+                false,
+                None,
+                embedder.clone(),
+                false,
+                false,
+            )
+            .unwrap(),
+        );
+        let external =
+            VaultEngine::open_with_options(&desc, false, false, None, embedder, false, false)
+                .unwrap();
+
+        // Seed an initial task via external engine so disk_fp != engine.cached_fp.
+        external
+            .mutate_store(|s, _| {
+                s.create_task(
+                    "ExternalSeedTask",
+                    None,
+                    TaskPriority::Low,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let e1 = Arc::clone(&engine);
+        let b1 = Arc::clone(&barrier);
+        let watcher = std::thread::spawn(move || {
+            b1.wait();
+            for _ in 0..20 {
+                let _ = e1.check_external_store_or_vault_staleness().unwrap();
+                std::thread::yield_now();
+            }
+        });
+
+        let e2 = Arc::clone(&engine);
+        let b2 = Arc::clone(&barrier);
+        let mutator = std::thread::spawn(move || {
+            b2.wait();
+            for i in 0..15 {
+                e2.mutate_store(|s, _| {
+                    s.create_task(
+                        &format!("ConcurrentTask-{i}"),
+                        None,
+                        TaskPriority::Medium,
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        None,
+                        None,
+                        Vec::new(),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            }
+        });
+
+        watcher.join().unwrap();
+        mutator.join().unwrap();
+
+        // Force one final staleness check; task count must remain 16 (never regressed).
+        let _ = engine.check_external_store_or_vault_staleness().unwrap();
+        let mem_titles: Vec<String> = engine
+            .with_store(|s| {
+                Ok(s.footer()
+                    .tasks
+                    .values()
+                    .map(|t| t.title.clone())
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(mem_titles.len(), 16, "in-memory tasks: {mem_titles:?}");
+        assert!(mem_titles.contains(&"ExternalSeedTask".to_string()));
+        for i in 0..15 {
+            assert!(mem_titles.contains(&format!("ConcurrentTask-{i}")));
+        }
+    }
+
+    #[test]
+    fn corrupt_primary_recovery_preserves_backup_and_degraded_with_store_errors() {
+        use crate::security::vault_jail::OBSP_BACKUP_FILENAME;
+        use crate::security::{OBSIDIAN_MCP_DIR, OBSP_STORE_FILENAME};
+        use crate::store::TaskPriority;
+        use std::io::Read as _;
+
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path();
+        write_vault_file(vault_root, "Notes/Readable.md", "# Readable\nVault prose.\n");
+
+        let desc = test_descriptor(vault_root);
+        let engine = VaultEngine::open_store_only(&desc, false, false).unwrap();
+
+        // Gen 1
+        engine
+            .mutate_store(|s, _| {
+                s.create_task(
+                    "BackupTask-1",
+                    None,
+                    TaskPriority::High,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Gen 2 -> Gen 1 is rotated into store.obsp.bak
+        engine
+            .mutate_store(|s, _| {
+                s.create_task(
+                    "PrimaryTask-2",
+                    None,
+                    TaskPriority::Medium,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(engine);
+
+        let root_dir = cap_std::fs::Dir::open_ambient_dir(
+            vault_root,
+            cap_std::ambient_authority(),
+        )
+        .unwrap();
+        let obs_dir = root_dir.open_dir(OBSIDIAN_MCP_DIR).unwrap();
+        let mut valid_primary = Vec::new();
+        obs_dir
+            .open(OBSP_STORE_FILENAME)
+            .unwrap()
+            .read_to_end(&mut valid_primary)
+            .unwrap();
+        let mut original_bak = Vec::new();
+        obs_dir
+            .open(OBSP_BACKUP_FILENAME)
+            .unwrap()
+            .read_to_end(&mut original_bak)
+            .unwrap();
+
+        // Corrupt primary store.obsp
+        obs_dir.write(OBSP_STORE_FILENAME, b"CORRUPT_PRIMARY_BYTES").unwrap();
+
+        let recovered = VaultEngine::open_store_only(&desc, false, false).unwrap();
+        assert!(recovered.store_degraded().is_none());
+        let recovered_titles: Vec<String> = recovered
+            .with_store(|s| {
+                Ok(s.footer()
+                    .tasks
+                    .values()
+                    .map(|t| t.title.clone())
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(recovered_titles, vec!["BackupTask-1".to_string()]);
+
+        // Crucial: store.obsp.bak must NOT have been overwritten with CORRUPT_PRIMARY_BYTES!
+        let mut bak_after = Vec::new();
+        obs_dir
+            .open(OBSP_BACKUP_FILENAME)
+            .unwrap()
+            .read_to_end(&mut bak_after)
+            .unwrap();
+        assert_eq!(bak_after, original_bak);
+        drop(recovered);
+
+        // Corrupt BOTH primary and backup -> degraded mode must surface explicit error on with_store
+        // while Markdown notes remain readable and searchable.
+        obs_dir.write(OBSP_STORE_FILENAME, b"CORRUPT_BOTH_1").unwrap();
+        obs_dir.write(OBSP_BACKUP_FILENAME, b"CORRUPT_BOTH_2").unwrap();
+
+        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicTestEmbedder::default());
+        let degraded =
+            VaultEngine::open_with_options(&desc, false, false, None, embedder, false, false)
+                .unwrap();
+        assert!(degraded.store_degraded().is_some());
+        let err = degraded.with_store(|s| Ok(s.stats())).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert_eq!(
+            degraded.jail().read_text("Notes/Readable.md").unwrap().content,
+            "# Readable\nVault prose.\n"
+        );
+        let search_res = degraded
+            .search(&SearchRequest {
+                query: "Vault prose".to_string(),
+                mode: SearchMode::Bm25,
+                filters: SearchFilters::default(),
+                limit: 10,
+                cursor: None,
+                max_matches_per_file: 5,
+                include_snippets: true,
+            })
+            .unwrap();
+        assert_eq!(search_res.hits.len(), 1);
+
+        // Repair store.obsp on disk and check staleness -> clears store_degraded and restores tasks!
+        obs_dir.write(OBSP_STORE_FILENAME, &valid_primary).unwrap();
+        assert!(degraded.check_external_store_or_vault_staleness().unwrap());
+        assert!(degraded.store_degraded().is_none());
+        let restored_count = degraded
+            .with_store(|s| Ok(s.footer().tasks.len()))
+            .unwrap();
+        assert_eq!(restored_count, 2);
+    }
+
+    #[test]
+    fn rewrite_store_note_path_on_empty_in_memory_engine_reloads_and_updates() {
+        use crate::store::TaskPriority;
+
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path();
+        write_vault_file(vault_root, "Notes/Old.md", "# Old\n");
+
+        let desc = test_descriptor(vault_root);
+        let engine_a = VaultEngine::open_store_only(&desc, false, false).unwrap();
+        let engine_b = VaultEngine::open_store_only(&desc, false, false).unwrap();
+
+        // Both engines started with empty in-memory stores. Engine A now creates a task on disk.
+        let task = engine_a
+            .mutate_store(|s, _| {
+                s.create_task(
+                    "Linked Task",
+                    None,
+                    TaskPriority::Medium,
+                    None,
+                    None,
+                    Some("Notes/Old.md".to_string()),
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                )
+            })
+            .unwrap();
+
+        // Engine B still has empty in-memory store, but must detect store.obsp on disk and rewrite!
+        let changed = engine_b
+            .rewrite_store_note_path("Notes/Old.md", "Archive/New.md")
+            .unwrap();
+        assert!(changed);
+
+        let updated_ref = engine_b
+            .with_store(|s| Ok(s.get_task(&task.id).unwrap().note_ref.clone()))
+            .unwrap();
+        assert_eq!(updated_ref.as_deref(), Some("Archive/New.md"));
+
+        let fresh = VaultEngine::open_store_only(&desc, true, false).unwrap();
+        let disk_ref = fresh
+            .with_store(|s| Ok(s.get_task(&task.id).unwrap().note_ref.clone()))
+            .unwrap();
+        assert_eq!(disk_ref.as_deref(), Some("Archive/New.md"));
     }
 }

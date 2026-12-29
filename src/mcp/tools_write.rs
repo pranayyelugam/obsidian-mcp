@@ -666,20 +666,11 @@ impl ObsidianServer {
                 .jail()
                 .move_file(from_rel, to_rel, overwrite, expected_hash)?;
 
-            let post_res: VaultResult<()> = (|| {
-                for rw in &rewrites {
-                    engine.jail().write_atomic(
-                        &rw.rel_path,
-                        &rw.new_content,
-                        false,
-                        Some(&rw.orig_hash),
-                    )?;
-                }
-                let _ = engine.rewrite_store_note_path(from_rel, &mv.rel_path)?;
-                Ok(())
-            })();
+            let store_res = engine.rewrite_store_note_path(from_rel, &mv.rel_path);
+            let link_res = apply_planned_link_rewrites(&engine, &rewrites);
             let refresh_res = engine.refresh();
-            post_res?;
+            store_res?;
+            link_res?;
             refresh_res?;
 
             let file_count = updated_files.len();
@@ -2820,13 +2811,25 @@ fn prepend_after_prefix(prefix: &str, body_slice: &str, content: &str) -> String
 // move_note link rewriting engine
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+enum FileLinkRewriteStep {
+    Standard {
+        spec: LinkRewriteSpec,
+        canvas_to_rel: String,
+    },
+    MarkdownRelativeOnly(LinkRewriteSpec),
+}
+
 struct PlannedFileRewrite {
     rel_path: String,
     new_content: String,
     orig_hash: String,
     links_updated: usize,
+    doc_kind: Option<DocKind>,
+    steps: Vec<FileLinkRewriteStep>,
 }
 
+#[derive(Clone)]
 struct LinkRewriteSpec {
     matching_targets: HashSet<String>,
     wiki_dest: String,
@@ -2923,20 +2926,11 @@ fn execute_folder_move(
 
     let mv_dir = engine.jail().move_dir(from_rel, to_rel)?;
 
-    let post_res: VaultResult<()> = (|| {
-        for rw in &rewrites {
-            engine.jail().write_atomic(
-                &rw.rel_path,
-                &rw.new_content,
-                false,
-                Some(&rw.orig_hash),
-            )?;
-        }
-        let _ = engine.rewrite_store_note_prefix(&mv_dir.from_rel, &mv_dir.to_rel)?;
-        Ok(())
-    })();
+    let store_res = engine.rewrite_store_note_prefix(&mv_dir.from_rel, &mv_dir.to_rel);
+    let link_res = apply_planned_link_rewrites(engine, &rewrites);
     let refresh_res = engine.refresh();
-    post_res?;
+    store_res?;
+    link_res?;
     refresh_res?;
 
     let moved_dest: Vec<String> = mv_dir.moved_files.into_iter().map(|(_, dst)| dst).collect();
@@ -3029,8 +3023,7 @@ fn plan_batch_move_link_rewrites(
         let doc_kind = engine.get_doc(&src_path).map(|d| d.kind);
         let lower = src_path.to_ascii_lowercase();
 
-        let mut working_content = rd.content.clone();
-        let mut total_links_updated = 0_usize;
+        let mut steps = Vec::new();
 
         for (from_rel, to_rel) in &target_pairs {
             let mut matching_targets = HashSet::new();
@@ -3061,23 +3054,10 @@ fn plan_batch_move_link_rewrites(
                 use_markdown_links: app.use_markdown_links,
             };
 
-            let (next_content, links_updated) = if matches!(doc_kind, Some(DocKind::Excalidraw))
-                || lower.ends_with(".excalidraw.md")
-                || lower.ends_with(".excalidraw")
-            {
-                rewrite_excalidraw_links(&rd.rel_path, &working_content, &spec)?
-            } else if matches!(doc_kind, Some(DocKind::Canvas)) || lower.ends_with(".canvas") {
-                rewrite_canvas_links(&working_content, &spec.matching_targets, to_rel)?
-            } else if matches!(doc_kind, Some(DocKind::Markdown)) || lower.ends_with(".md") {
-                rewrite_markdown_document(&working_content, &spec)?
-            } else {
-                continue;
-            };
-
-            if links_updated > 0 && next_content != working_content {
-                working_content = next_content;
-                total_links_updated += links_updated;
-            }
+            steps.push(FileLinkRewriteStep::Standard {
+                spec,
+                canvas_to_rel: to_rel.clone(),
+            });
         }
 
         // Rewrite relative Markdown links inside a moved note that point to unmoved vault files.
@@ -3111,14 +3091,16 @@ fn plan_batch_move_link_rewrites(
                         .to_string(),
                     use_markdown_links: true,
                 };
-                let (next_content, links_updated) =
-                    rewrite_markdown_document_md_only(&working_content, &spec)?;
-                if links_updated > 0 && next_content != working_content {
-                    working_content = next_content;
-                    total_links_updated += links_updated;
-                }
+                steps.push(FileLinkRewriteStep::MarkdownRelativeOnly(spec));
             }
         }
+
+        if steps.is_empty() {
+            continue;
+        }
+
+        let (working_content, total_links_updated) =
+            apply_file_link_rewrites(&rd.rel_path, &rd.content, doc_kind, &steps)?;
 
         if total_links_updated > 0 && working_content != rd.content {
             rewrites.push(PlannedFileRewrite {
@@ -3126,11 +3108,95 @@ fn plan_batch_move_link_rewrites(
                 new_content: working_content,
                 orig_hash: rd.content_hash,
                 links_updated: total_links_updated,
+                doc_kind,
+                steps,
             });
         }
     }
 
     Ok(rewrites)
+}
+
+fn apply_file_link_rewrites(
+    rel_path: &str,
+    raw_content: &str,
+    doc_kind: Option<DocKind>,
+    steps: &[FileLinkRewriteStep],
+) -> VaultResult<(String, usize)> {
+    let lower = rel_path.to_ascii_lowercase();
+    let mut working_content = raw_content.to_string();
+    let mut total_links_updated = 0_usize;
+
+    for step in steps {
+        let (next_content, links_updated) = match step {
+            FileLinkRewriteStep::Standard {
+                spec,
+                canvas_to_rel,
+            } => {
+                if matches!(doc_kind, Some(DocKind::Excalidraw))
+                    || lower.ends_with(".excalidraw.md")
+                    || lower.ends_with(".excalidraw")
+                {
+                    rewrite_excalidraw_links(rel_path, &working_content, spec)?
+                } else if matches!(doc_kind, Some(DocKind::Canvas)) || lower.ends_with(".canvas") {
+                    rewrite_canvas_links(&working_content, &spec.matching_targets, canvas_to_rel)?
+                } else if matches!(doc_kind, Some(DocKind::Markdown)) || lower.ends_with(".md") {
+                    rewrite_markdown_document(&working_content, spec)?
+                } else {
+                    continue;
+                }
+            }
+            FileLinkRewriteStep::MarkdownRelativeOnly(spec) => {
+                if matches!(doc_kind, Some(DocKind::Markdown)) || lower.ends_with(".md") {
+                    rewrite_markdown_document_md_only(&working_content, spec)?
+                } else {
+                    continue;
+                }
+            }
+        };
+
+        if links_updated > 0 && next_content != working_content {
+            working_content = next_content;
+            total_links_updated += links_updated;
+        }
+    }
+
+    Ok((working_content, total_links_updated))
+}
+
+fn apply_planned_link_rewrites(
+    engine: &VaultEngine,
+    rewrites: &[PlannedFileRewrite],
+) -> VaultResult<()> {
+    for rw in rewrites {
+        match engine.jail().write_atomic(
+            &rw.rel_path,
+            &rw.new_content,
+            false,
+            Some(&rw.orig_hash),
+        ) {
+            Ok(_) => {}
+            Err(err) if err.code == ErrorCode::Conflict => {
+                let fresh = engine.jail().read_text(&rw.rel_path)?;
+                let (rebased_content, _) = apply_file_link_rewrites(
+                    &fresh.rel_path,
+                    &fresh.content,
+                    rw.doc_kind,
+                    &rw.steps,
+                )?;
+                if rebased_content != fresh.content {
+                    engine.jail().write_atomic(
+                        &fresh.rel_path,
+                        &rebased_content,
+                        false,
+                        Some(&fresh.content_hash),
+                    )?;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn rel_parent_dir(rel_path: &str) -> &str {
@@ -3950,7 +4016,15 @@ fn rewrite_canvas_links(
 
 #[cfg(test)]
 mod tests {
-    use super::append_with_newline;
+    use super::{
+        FileLinkRewriteStep, LinkRewriteSpec, PlannedFileRewrite, append_with_newline,
+        apply_planned_link_rewrites,
+    };
+    use obsidian_core::config::VaultDescriptor;
+    use obsidian_core::index::VaultEngine;
+    use obsidian_core::index::graph::DocKind;
+    use std::collections::HashSet;
+    use tempfile::TempDir;
 
     #[test]
     fn append_with_newline_separates_list_items_and_adds_trailing_newline() {
@@ -3978,5 +4052,61 @@ mod tests {
             append_with_newline("Paragraph\n", "More text"),
             "Paragraph\nMore text\n"
         );
+    }
+
+    #[test]
+    fn apply_planned_link_rewrites_rebases_on_concurrent_conflict() {
+        let tmp = TempDir::new().unwrap();
+        let desc = VaultDescriptor {
+            id: "v1".to_string(),
+            name: "v1".to_string(),
+            path: tmp.path().to_path_buf(),
+            ts: 0,
+            open: true,
+        };
+        let engine = VaultEngine::open_store_only(&desc, false, false).unwrap();
+        let orig = engine
+            .jail()
+            .write_atomic("Notes/Backlink.md", "# Backlink\nSee [[Alpha]].\n", true, None)
+            .unwrap();
+
+        // Simulate concurrent edit by another session after planning.
+        engine
+            .jail()
+            .write_atomic(
+                "Notes/Backlink.md",
+                "# Backlink\nConcurrent paragraph added.\nSee [[Alpha]].\n",
+                false,
+                Some(&orig.content_hash),
+            )
+            .unwrap();
+
+        let mut matching = HashSet::new();
+        matching.insert("alpha".to_string());
+        let spec = LinkRewriteSpec {
+            matching_targets: matching,
+            wiki_dest: "Archive/Alpha".to_string(),
+            md_dest: "Archive/Alpha.md".to_string(),
+            display_stem: "Alpha".to_string(),
+            use_markdown_links: false,
+        };
+        let planned = vec![PlannedFileRewrite {
+            rel_path: "Notes/Backlink.md".to_string(),
+            new_content: "# Backlink\nSee [[Archive/Alpha]].\n".to_string(),
+            orig_hash: orig.content_hash,
+            links_updated: 1,
+            doc_kind: Some(DocKind::Markdown),
+            steps: vec![FileLinkRewriteStep::Standard {
+                spec,
+                canvas_to_rel: "Archive/Alpha.md".to_string(),
+            }],
+        }];
+
+        apply_planned_link_rewrites(&engine, &planned).unwrap();
+
+        let final_content = engine.jail().read_text("Notes/Backlink.md").unwrap().content;
+        assert!(final_content.contains("Concurrent paragraph added."));
+        assert!(final_content.contains("[[Archive/Alpha]]"));
+        assert!(!final_content.contains("[[Alpha]]"));
     }
 }
