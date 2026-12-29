@@ -334,6 +334,60 @@ export function formatNoteRefLabel(notePath: string): string {
   return stripped || notePath;
 }
 
+const KANBAN_PRIORITY_ORDER: Record<TaskPriority, number> = {
+  urgent: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+};
+
+/**
+ * Return a sorted copy of `tasks` tailored for a Kanban column `status`
+ * without mutating the input array.
+ */
+export function sortKanbanTasks(tasks: TaskDto[], status: TaskStatus): TaskDto[] {
+  const copy = [...tasks];
+  if (status === "done" || status === "cancelled") {
+    return copy.sort((a, b) => {
+      const aDone = a.completed_at_ms ?? a.updated_at_ms;
+      const bDone = b.completed_at_ms ?? b.updated_at_ms;
+      if (bDone !== aDone) return bDone - aDone;
+      if (b.updated_at_ms !== a.updated_at_ms) return b.updated_at_ms - a.updated_at_ms;
+      return a.title.localeCompare(b.title);
+    });
+  }
+
+  return copy.sort((a, b) => {
+    const prioDiff =
+      (KANBAN_PRIORITY_ORDER[a.priority] ?? 99) - (KANBAN_PRIORITY_ORDER[b.priority] ?? 99);
+    if (prioDiff !== 0) return prioDiff;
+
+    const aHasDue = typeof a.due_at_ms === "number" && Number.isFinite(a.due_at_ms);
+    const bHasDue = typeof b.due_at_ms === "number" && Number.isFinite(b.due_at_ms);
+    if (aHasDue !== bHasDue) return aHasDue ? -1 : 1;
+    if (aHasDue && bHasDue && a.due_at_ms! !== b.due_at_ms!) {
+      return a.due_at_ms! - b.due_at_ms!;
+    }
+
+    if (b.updated_at_ms !== a.updated_at_ms) return b.updated_at_ms - a.updated_at_ms;
+    return a.title.localeCompare(b.title);
+  });
+}
+
+/**
+ * Partition card tags into up to `maxVisible` visible tags and any overflow tags.
+ */
+export function partitionVisibleTags(
+  tags: string[],
+  maxVisible: number = 3,
+): { visible: string[]; overflow: string[] } {
+  const limit = Math.max(0, Math.floor(maxVisible));
+  return {
+    visible: tags.slice(0, limit),
+    overflow: tags.slice(limit),
+  };
+}
+
 /** Split text into plain and inline `` `code` `` segments, preserving unmatched backticks as plain text. */
 export function splitInlineCodeSegments(text: string): Array<{ text: string; code: boolean }> {
   const segments: Array<{ text: string; code: boolean }> = [];

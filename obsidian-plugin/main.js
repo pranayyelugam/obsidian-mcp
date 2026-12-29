@@ -244,6 +244,48 @@ function formatNoteRefLabel(notePath) {
   const stripped = base.replace(/\.md$/i, "").trim();
   return stripped || notePath;
 }
+var KANBAN_PRIORITY_ORDER = {
+  urgent: 0,
+  high: 1,
+  medium: 2,
+  low: 3
+};
+function sortKanbanTasks(tasks, status) {
+  const copy = [...tasks];
+  if (status === "done" || status === "cancelled") {
+    return copy.sort((a, b) => {
+      const aDone = a.completed_at_ms ?? a.updated_at_ms;
+      const bDone = b.completed_at_ms ?? b.updated_at_ms;
+      if (bDone !== aDone)
+        return bDone - aDone;
+      if (b.updated_at_ms !== a.updated_at_ms)
+        return b.updated_at_ms - a.updated_at_ms;
+      return a.title.localeCompare(b.title);
+    });
+  }
+  return copy.sort((a, b) => {
+    const prioDiff = (KANBAN_PRIORITY_ORDER[a.priority] ?? 99) - (KANBAN_PRIORITY_ORDER[b.priority] ?? 99);
+    if (prioDiff !== 0)
+      return prioDiff;
+    const aHasDue = typeof a.due_at_ms === "number" && Number.isFinite(a.due_at_ms);
+    const bHasDue = typeof b.due_at_ms === "number" && Number.isFinite(b.due_at_ms);
+    if (aHasDue !== bHasDue)
+      return aHasDue ? -1 : 1;
+    if (aHasDue && bHasDue && a.due_at_ms !== b.due_at_ms) {
+      return a.due_at_ms - b.due_at_ms;
+    }
+    if (b.updated_at_ms !== a.updated_at_ms)
+      return b.updated_at_ms - a.updated_at_ms;
+    return a.title.localeCompare(b.title);
+  });
+}
+function partitionVisibleTags(tags, maxVisible = 3) {
+  const limit = Math.max(0, Math.floor(maxVisible));
+  return {
+    visible: tags.slice(0, limit),
+    overflow: tags.slice(limit)
+  };
+}
 function splitInlineCodeSegments(text) {
   const segments = [];
   let i = 0;
@@ -4384,11 +4426,23 @@ class GraphExplorerView extends import_obsidian4.ItemView {
 var import_obsidian5 = require("obsidian");
 var VIEW_TYPE_KANBAN = "obsidian-mcp-kanban";
 var COLUMNS = [
-  { status: "todo", label: "Todo", cls: "omcp-col-todo" },
-  { status: "in_progress", label: "In Progress", cls: "omcp-col-progress" },
-  { status: "blocked", label: "Blocked", cls: "omcp-col-blocked" },
-  { status: "done", label: "Done", cls: "omcp-col-done" }
+  { status: "todo", label: "Todo", cls: "omcp-col-todo", icon: "circle" },
+  { status: "in_progress", label: "In Progress", cls: "omcp-col-progress", icon: "circle-dot" },
+  { status: "blocked", label: "Blocked", cls: "omcp-col-blocked", icon: "alert-circle" },
+  { status: "done", label: "Done", cls: "omcp-col-done", icon: "check-circle-2" }
 ];
+var CANCELLED_COLUMN = {
+  status: "cancelled",
+  label: "Cancelled",
+  cls: "omcp-col-cancelled",
+  icon: "x-circle"
+};
+var PRIORITY_LABELS = {
+  urgent: "Urgent",
+  high: "High",
+  medium: "Medium",
+  low: "Low"
+};
 
 class KanbanBoardView extends import_obsidian5.ItemView {
   plugin;
@@ -4399,6 +4453,8 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     search: "",
     showCancelled: false
   };
+  density = "comfortable";
+  activeQuickAddStatus = null;
   spaces = [];
   projects = [];
   tasks = [];
@@ -4483,6 +4539,19 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       }
     }
   }
+  hasActiveFilters() {
+    return Boolean(this.filter.spaceId || this.filter.projectId || this.filter.priority || this.filter.search.trim());
+  }
+  totalBoardTaskCount() {
+    return this.tasks.filter((t) => !t.deleted && (this.filter.showCancelled || t.status !== "cancelled")).length;
+  }
+  formatTaskCountText(visibleCount) {
+    const total = this.totalBoardTaskCount();
+    if (this.hasActiveFilters()) {
+      return `${visibleCount} / ${total}`;
+    }
+    return `${visibleCount} ${visibleCount === 1 ? "task" : "tasks"}`;
+  }
   tickActiveTimers() {
     const now = Date.now();
     const els = this.contentEl.querySelectorAll("[data-timer-task-id]");
@@ -4493,7 +4562,8 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       const task = this.tasks.find((t) => t.id === taskId);
       if (!task)
         return;
-      el.textContent = `⏱ ${formatDurationSecs(effectiveActiveSecs(task, now))}`;
+      const textEl = el.querySelector(".omcp-timer-text") ?? el;
+      textEl.textContent = formatDurationSecs(effectiveActiveSecs(task, now));
     });
   }
   filteredTasks() {
@@ -4517,48 +4587,126 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       return true;
     });
   }
+  captureScrollState(boardEl) {
+    const board = boardEl ?? this.contentEl.querySelector(".omcp-board");
+    const columnScrollTops = new Map;
+    if (!board) {
+      return { boardScrollLeft: 0, columnScrollTops };
+    }
+    board.querySelectorAll(".omcp-col[data-status]").forEach((col) => {
+      const status = col.getAttribute("data-status");
+      const listEl = col.querySelector(".omcp-col-list");
+      if (status && listEl) {
+        columnScrollTops.set(status, listEl.scrollTop);
+      }
+    });
+    return {
+      boardScrollLeft: board.scrollLeft,
+      columnScrollTops
+    };
+  }
+  restoreScrollState(boardEl, state) {
+    boardEl.scrollLeft = state.boardScrollLeft;
+    for (const [status, scrollTop] of state.columnScrollTops) {
+      const listEl = boardEl.querySelector(`.omcp-col[data-status="${status}"] .omcp-col-list`);
+      if (listEl) {
+        listEl.scrollTop = scrollTop;
+      }
+    }
+  }
   render() {
     const root = this.contentEl;
+    const savedScroll = this.captureScrollState();
     root.empty();
     root.addClass("omcp-root", "omcp-kanban-root");
     const projectLabels = buildProjectHierarchyLabels(this.spaces, this.projects);
     const spaceById = new Map(this.spaces.map((s) => [s.id, s]));
-    const header = root.createDiv({ cls: "omcp-toolbar" });
-    const titleWrap = header.createDiv({ cls: "omcp-toolbar-title" });
-    titleWrap.createSpan({ cls: "omcp-title-text", text: "Kanban Board" });
+    const header = root.createDiv({ cls: "omcp-kanban-header" });
+    const headerLeft = header.createDiv({ cls: "omcp-kanban-header-left" });
+    headerLeft.createSpan({ cls: "omcp-kanban-title", text: "Kanban" });
     const conn = this.plugin.getConnectionSummary();
-    titleWrap.createSpan({
-      cls: conn.mode === "remote" ? "omcp-badge omcp-badge-remote" : "omcp-badge omcp-badge-local",
-      text: conn.pillText,
+    const cleanConnText = conn.pillText.replace(/^[\u{1F300}-\u{1FAFF}\uFE0F\s]+/u, "").trim();
+    const connPill = headerLeft.createSpan({
+      cls: conn.mode === "remote" ? "omcp-conn-pill omcp-conn-pill-remote" : "omcp-conn-pill omcp-conn-pill-local",
       attr: { title: conn.tooltip }
     });
+    connPill.createSpan({ cls: "omcp-dot" });
+    connPill.createSpan({ cls: "omcp-conn-pill-text", text: cleanConnText || conn.pillText });
     const visibleTasks = this.filteredTasks();
-    const countBadge = titleWrap.createSpan({
-      cls: "omcp-badge omcp-badge-muted",
-      text: `${visibleTasks.length} tasks`
+    const countBadge = headerLeft.createSpan({
+      cls: "omcp-kanban-count",
+      text: this.formatTaskCountText(visibleTasks.length)
     });
-    const controls = header.createDiv({ cls: "omcp-toolbar-controls" });
-    const addTaskBtn = controls.createEl("button", { cls: "omcp-btn omcp-btn-primary", text: "+ Task" });
-    addTaskBtn.addEventListener("click", () => this.openTaskModal());
-    const addSpaceBtn = controls.createEl("button", { cls: "omcp-btn", text: "+ Space" });
+    const headerRight = header.createDiv({ cls: "omcp-kanban-header-right" });
+    const densitySeg = headerRight.createDiv({
+      cls: "omcp-segmented",
+      attr: { role: "group", "aria-label": "Board density" }
+    });
+    const comfortableBtn = densitySeg.createEl("button", {
+      cls: this.density === "comfortable" ? "omcp-segmented-btn is-active" : "omcp-segmented-btn",
+      text: "Comfortable",
+      attr: { type: "button", title: "Comfortable card density" }
+    });
+    const compactBtn = densitySeg.createEl("button", {
+      cls: this.density === "compact" ? "omcp-segmented-btn is-active" : "omcp-segmented-btn",
+      text: "Compact",
+      attr: { type: "button", title: "Compact card density" }
+    });
+    const addSpaceBtn = headerRight.createEl("button", {
+      cls: "omcp-btn omcp-btn-subtle",
+      text: "+ Space",
+      attr: { type: "button" }
+    });
     addSpaceBtn.addEventListener("click", () => this.openSpaceModal());
-    const addProjBtn = controls.createEl("button", { cls: "omcp-btn", text: "+ Project" });
+    const addProjBtn = headerRight.createEl("button", {
+      cls: "omcp-btn omcp-btn-subtle",
+      text: "+ Project",
+      attr: { type: "button" }
+    });
     addProjBtn.addEventListener("click", () => this.openProjectModal());
-    const syncBtn = controls.createEl("button", { cls: "omcp-btn", text: "Sync" });
+    const syncBtn = headerRight.createEl("button", {
+      cls: "omcp-btn omcp-btn-icon",
+      attr: {
+        type: "button",
+        title: "Sync Markdown projections",
+        "aria-label": "Sync Markdown projections"
+      }
+    });
+    import_obsidian5.setIcon(syncBtn, "refresh-cw");
     syncBtn.addEventListener("click", () => {
       this.handleSync();
     });
-    const refreshBtn = controls.createEl("button", { cls: "omcp-btn", text: "Refresh" });
+    const refreshBtn = headerRight.createEl("button", {
+      cls: "omcp-btn omcp-btn-icon",
+      attr: {
+        type: "button",
+        title: "Refresh board",
+        "aria-label": "Refresh board"
+      }
+    });
+    import_obsidian5.setIcon(refreshBtn, "rotate-cw");
     refreshBtn.addEventListener("click", () => {
       this.refresh();
     });
-    const filterBar = root.createDiv({ cls: "omcp-filterbar" });
+    const addTaskBtn = headerRight.createEl("button", {
+      cls: "omcp-btn omcp-btn-primary",
+      text: "+ Task",
+      attr: { type: "button" }
+    });
+    addTaskBtn.addEventListener("click", () => this.openTaskModal());
+    const filterBar = root.createDiv({ cls: "omcp-kanban-filters" });
+    const searchWrap = filterBar.createDiv({ cls: "omcp-search-wrap" });
+    const searchIcon = searchWrap.createSpan({ cls: "omcp-search-icon" });
+    import_obsidian5.setIcon(searchIcon, "search");
+    const searchInput = searchWrap.createEl("input", {
+      cls: "omcp-input omcp-search-field",
+      attr: { type: "search", placeholder: "Filter tasks..." }
+    });
+    searchInput.value = this.filter.search;
     const spaceSel = filterBar.createEl("select", { cls: "omcp-select" });
-    const allSpaceOpt = spaceSel.createEl("option", { value: "", text: "All Spaces" });
-    allSpaceOpt.value = "";
+    spaceSel.createEl("option", { value: "", text: "All Spaces" }).value = "";
     for (const sp of this.spaces) {
-      const opt = spaceSel.createEl("option", { value: sp.id, text: sp.name });
-      opt.value = sp.id;
+      spaceSel.createEl("option", { value: sp.id, text: sp.name }).value = sp.id;
     }
     spaceSel.value = this.filter.spaceId;
     spaceSel.addEventListener("change", () => {
@@ -4569,15 +4717,13 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       this.render();
     });
     const projSel = filterBar.createEl("select", { cls: "omcp-select" });
-    const allProjOpt = projSel.createEl("option", { value: "", text: "All Projects" });
-    allProjOpt.value = "";
+    projSel.createEl("option", { value: "", text: "All Projects" }).value = "";
     for (const p of this.projects) {
       if (!this.filter.spaceId || p.space_id === this.filter.spaceId) {
-        const opt = projSel.createEl("option", {
+        projSel.createEl("option", {
           value: p.id,
           text: projectLabels.get(p.id) ?? p.name
-        });
-        opt.value = p.id;
+        }).value = p.id;
       }
     }
     projSel.value = this.filter.projectId;
@@ -4593,71 +4739,102 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       ["medium", "Medium"],
       ["low", "Low"]
     ]) {
-      const opt = prioSel.createEl("option", { value: val, text: label });
-      opt.value = val;
+      prioSel.createEl("option", { value: val, text: label }).value = val;
     }
     prioSel.value = this.filter.priority;
     prioSel.addEventListener("change", () => {
       this.filter.priority = prioSel.value;
       this.render();
     });
-    const searchInput = filterBar.createEl("input", {
-      cls: "omcp-input",
-      attr: { type: "search", placeholder: "Filter tasks..." }
-    });
-    searchInput.value = this.filter.search;
-    searchInput.addEventListener("input", () => {
-      this.filter.search = searchInput.value;
-      countBadge.textContent = `${this.filteredTasks().length} tasks`;
-      this.renderColumns(boardEl, spaceById, projectLabels);
-    });
     const cancelBtn = filterBar.createEl("button", {
-      cls: this.filter.showCancelled ? "omcp-btn omcp-btn-active" : "omcp-btn",
+      cls: this.filter.showCancelled ? "omcp-filter-pill is-active" : "omcp-filter-pill",
       text: "Cancelled",
-      attr: { title: "Toggle cancelled column" }
+      attr: { type: "button", title: "Toggle cancelled column" }
     });
     cancelBtn.addEventListener("click", () => {
       this.filter.showCancelled = !this.filter.showCancelled;
       this.render();
     });
+    const clearBtn = filterBar.createEl("button", {
+      cls: this.hasActiveFilters() ? "omcp-btn-clear" : "omcp-btn-clear is-hidden",
+      text: "Clear",
+      attr: { type: "button", title: "Clear active filters" }
+    });
+    clearBtn.addEventListener("click", () => {
+      this.filter.spaceId = "";
+      this.filter.projectId = "";
+      this.filter.priority = "";
+      this.filter.search = "";
+      this.render();
+    });
     if (this.errorMessage) {
       const errBanner = root.createDiv({ cls: "omcp-error-banner" });
       errBanner.createSpan({ text: `MCP Error: ${this.errorMessage}` });
-      const retryBtn = errBanner.createEl("button", { cls: "omcp-btn", text: "Reconnect" });
+      const retryBtn = errBanner.createEl("button", {
+        cls: "omcp-btn",
+        text: "Reconnect",
+        attr: { type: "button" }
+      });
       retryBtn.addEventListener("click", () => {
         this.plugin.reconnectClient().then(() => this.refresh());
       });
     }
-    const boardEl = root.createDiv({
-      cls: this.filter.showCancelled ? "omcp-board omcp-board-has-cancelled" : "omcp-board"
+    const boardClasses = ["omcp-board"];
+    if (this.filter.showCancelled)
+      boardClasses.push("omcp-board-has-cancelled");
+    if (this.density === "compact")
+      boardClasses.push("omcp-board-compact");
+    const boardEl = root.createDiv({ cls: boardClasses.join(" ") });
+    const setDensity = (next) => {
+      if (this.density === next)
+        return;
+      this.density = next;
+      comfortableBtn.toggleClass("is-active", next === "comfortable");
+      compactBtn.toggleClass("is-active", next === "compact");
+      boardEl.toggleClass("omcp-board-compact", next === "compact");
+    };
+    comfortableBtn.addEventListener("click", () => setDensity("comfortable"));
+    compactBtn.addEventListener("click", () => setDensity("compact"));
+    searchInput.addEventListener("input", () => {
+      this.filter.search = searchInput.value;
+      countBadge.textContent = this.formatTaskCountText(this.filteredTasks().length);
+      clearBtn.toggleClass("is-hidden", !this.hasActiveFilters());
+      this.renderColumns(boardEl, spaceById, projectLabels);
     });
-    this.renderColumns(boardEl, spaceById, projectLabels);
+    this.renderColumns(boardEl, spaceById, projectLabels, savedScroll);
   }
-  renderColumns(boardEl, spaceById, projectLabels) {
+  renderColumns(boardEl, spaceById, projectLabels, preservedScroll) {
+    const scrollState = preservedScroll ?? this.captureScrollState(boardEl);
     boardEl.empty();
     const visible = this.filteredTasks();
-    const activeColumns = this.filter.showCancelled ? [...COLUMNS, { status: "cancelled", label: "Cancelled", cls: "omcp-col-cancelled" }] : COLUMNS;
+    const activeColumns = this.filter.showCancelled ? [...COLUMNS, CANCELLED_COLUMN] : COLUMNS;
     const nowMs = Date.now();
     for (const col of activeColumns) {
-      const colTasks = visible.filter((t) => t.status === col.status);
+      const colTasks = sortKanbanTasks(visible.filter((t) => t.status === col.status), col.status);
       const colEl = boardEl.createDiv({ cls: `omcp-col ${col.cls}` });
       colEl.setAttr("data-status", col.status);
       const colHeader = colEl.createDiv({ cls: "omcp-col-header" });
-      colHeader.createSpan({ cls: "omcp-col-title", text: col.label });
-      colHeader.createSpan({ cls: "omcp-col-count", text: String(colTasks.length) });
-      if (col.status === "todo") {
-        const quickRow = colEl.createDiv({ cls: "omcp-quick-add" });
-        const quickInput = quickRow.createEl("input", {
-          cls: "omcp-input omcp-quick-add-input",
-          attr: { type: "text", placeholder: "+ Quick add task (Enter)..." }
-        });
-        quickInput.addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter" && quickInput.value.trim().length > 0) {
-            const title = quickInput.value.trim();
-            quickInput.disabled = true;
-            this.handleQuickAdd(title, quickInput);
+      const headerLeft = colHeader.createDiv({ cls: "omcp-col-header-left" });
+      const colIcon = headerLeft.createSpan({ cls: "omcp-col-icon" });
+      import_obsidian5.setIcon(colIcon, col.icon);
+      headerLeft.createSpan({ cls: "omcp-col-title", text: col.label });
+      headerLeft.createSpan({ cls: "omcp-col-count", text: String(colTasks.length) });
+      if (col.status !== "cancelled") {
+        const addBtn = colHeader.createEl("button", {
+          cls: "omcp-col-add-btn",
+          attr: {
+            type: "button",
+            title: `Add task to ${col.label}`,
+            "aria-label": `Add task to ${col.label}`
           }
         });
+        import_obsidian5.setIcon(addBtn, "plus");
+        addBtn.addEventListener("click", () => {
+          this.openColumnQuickAdd(colEl, colHeader, col.status, true);
+        });
+      }
+      if (this.activeQuickAddStatus === col.status) {
+        this.openColumnQuickAdd(colEl, colHeader, col.status, false);
       }
       const listEl = colEl.createDiv({ cls: "omcp-col-list" });
       this.wireDropZone(colEl, col.status);
@@ -4668,6 +4845,71 @@ class KanbanBoardView extends import_obsidian5.ItemView {
           this.renderCard(listEl, task, spaceById, projectLabels, nowMs);
         }
       }
+      if (col.status === "todo") {
+        const footerEl = listEl.createDiv({ cls: "omcp-col-footer" });
+        const footerBtn = footerEl.createEl("button", {
+          cls: "omcp-col-footer-add",
+          attr: { type: "button" }
+        });
+        const plusEl = footerBtn.createSpan({ cls: "omcp-col-footer-icon" });
+        import_obsidian5.setIcon(plusEl, "plus");
+        footerBtn.createSpan({ text: "Add task" });
+        footerBtn.addEventListener("click", () => {
+          listEl.scrollTop = 0;
+          this.openColumnQuickAdd(colEl, colHeader, "todo", true);
+        });
+      }
+    }
+    this.restoreScrollState(boardEl, scrollState);
+  }
+  openColumnQuickAdd(colEl, colHeader, status, focusInput) {
+    this.activeQuickAddStatus = status;
+    const existing = colEl.querySelector(".omcp-quick-add");
+    if (existing) {
+      const existingInput = existing.querySelector("input");
+      if (existingInput && focusInput) {
+        existingInput.focus();
+      }
+      return;
+    }
+    const quickRow = document.createElement("div");
+    quickRow.className = "omcp-quick-add";
+    colHeader.after(quickRow);
+    const quickInput = quickRow.createEl("input", {
+      cls: "omcp-input omcp-quick-add-input",
+      attr: {
+        type: "text",
+        placeholder: "Task title (Enter to add, Esc to cancel)..."
+      }
+    });
+    let submitting = false;
+    quickInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        this.activeQuickAddStatus = null;
+        quickRow.remove();
+        return;
+      }
+      if (ev.key === "Enter" && quickInput.value.trim().length > 0 && !submitting) {
+        ev.preventDefault();
+        submitting = true;
+        const title = quickInput.value.trim();
+        quickInput.disabled = true;
+        this.handleQuickAdd(title, status, quickInput, () => {
+          submitting = false;
+        });
+      }
+    });
+    quickInput.addEventListener("blur", () => {
+      if (!submitting && quickInput.value.trim().length === 0) {
+        if (this.activeQuickAddStatus === status) {
+          this.activeQuickAddStatus = null;
+        }
+        quickRow.remove();
+      }
+    });
+    if (focusInput) {
+      quickInput.focus();
     }
   }
   wireDropZone(colEl, targetStatus) {
@@ -4696,9 +4938,21 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       this.handleTransition(taskId, targetStatus);
     });
   }
+  createQuickActionBtn(parent, iconName, title, extraCls, onClick) {
+    const btn = parent.createEl("button", {
+      cls: extraCls ? `omcp-icon-btn ${extraCls}` : "omcp-icon-btn",
+      attr: { type: "button", title, "aria-label": title }
+    });
+    import_obsidian5.setIcon(btn, iconName);
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      onClick();
+    });
+    return btn;
+  }
   renderCard(listEl, task, spaceById, projectLabels, nowMs) {
-    const statusCls = task.status === "done" ? " omcp-card-done" : task.status === "in_progress" ? " omcp-card-active" : "";
-    const card = listEl.createDiv({ cls: `omcp-card omcp-prio-${task.priority}${statusCls}` });
+    const statusCls = task.status === "done" || task.status === "cancelled" ? " omcp-card-done" : task.status === "in_progress" ? " omcp-card-active" : "";
+    const card = listEl.createDiv({ cls: `omcp-card${statusCls}` });
     card.draggable = true;
     card.setAttr("data-task-id", task.id);
     card.addEventListener("dragstart", (ev) => {
@@ -4719,22 +4973,47 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       this.openTaskModal(task);
     });
     const topRow = card.createDiv({ cls: "omcp-card-top" });
-    topRow.createSpan({
-      cls: `omcp-prio-pill omcp-prio-pill-${task.priority}`,
-      text: task.priority
+    const topLeft = topRow.createDiv({ cls: "omcp-card-top-left" });
+    const prioBadge = topLeft.createSpan({
+      cls: `omcp-prio-badge omcp-prio-badge-${task.priority}`
     });
+    prioBadge.createSpan({ cls: "omcp-prio-dot" });
+    prioBadge.createSpan({ cls: "omcp-prio-label", text: PRIORITY_LABELS[task.priority] });
+    if (task.project_id && !this.filter.projectId) {
+      const label = projectLabels.get(task.project_id) ?? task.project_id;
+      topLeft.createSpan({
+        cls: "omcp-card-context",
+        text: label,
+        attr: { title: label }
+      });
+    } else if (task.space_id && !this.filter.spaceId) {
+      const sName = spaceById.get(task.space_id)?.name ?? task.space_id;
+      topLeft.createSpan({
+        cls: "omcp-card-context",
+        text: sName,
+        attr: { title: sName }
+      });
+    }
     const activeSecs = effectiveActiveSecs(task, nowMs);
     if (task.status === "in_progress" || activeSecs > 0) {
       const timerEl = topRow.createSpan({
-        cls: task.status === "in_progress" ? "omcp-timer omcp-timer-live" : "omcp-timer",
-        text: `⏱ ${formatDurationSecs(activeSecs)}`
+        cls: task.status === "in_progress" ? "omcp-timer omcp-timer-live" : "omcp-timer"
       });
       if (task.status === "in_progress") {
         timerEl.setAttr("data-timer-task-id", task.id);
+        timerEl.createSpan({ cls: "omcp-timer-dot" });
+      } else {
+        const clockIcon = timerEl.createSpan({ cls: "omcp-timer-icon" });
+        import_obsidian5.setIcon(clockIcon, "clock");
       }
+      timerEl.createSpan({ cls: "omcp-timer-text", text: formatDurationSecs(activeSecs) });
     }
-    card.createDiv({ cls: "omcp-card-title", text: task.title });
-    if (task.description) {
+    card.createDiv({
+      cls: "omcp-card-title",
+      text: task.title,
+      attr: { title: task.title }
+    });
+    if (task.description && task.description.trim().length > 0) {
       const descEl = card.createDiv({
         cls: "omcp-card-desc",
         attr: { title: task.description }
@@ -4748,127 +5027,96 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       }
     }
     const metaRow = card.createDiv({ cls: "omcp-card-meta" });
-    if (task.project_id) {
-      if (!this.filter.projectId) {
-        const label = projectLabels.get(task.project_id) ?? task.project_id;
-        metaRow.createSpan({ cls: "omcp-chip", text: label });
-      }
-    } else if (task.space_id && !this.filter.spaceId) {
-      const sName = spaceById.get(task.space_id)?.name ?? task.space_id;
-      metaRow.createSpan({ cls: "omcp-chip", text: sName });
-    }
     const due = formatDueLabel(task.due_at_ms, nowMs);
     if (due) {
-      metaRow.createSpan({
-        cls: due.overdue ? "omcp-chip omcp-chip-danger" : "omcp-chip omcp-chip-warn",
-        text: due.text
+      const dueChip = metaRow.createSpan({
+        cls: due.overdue ? "omcp-meta-chip omcp-meta-chip-danger" : "omcp-meta-chip omcp-meta-chip-warn"
       });
+      const calIcon = dueChip.createSpan({ cls: "omcp-meta-icon" });
+      import_obsidian5.setIcon(calIcon, "calendar");
+      dueChip.createSpan({ cls: "omcp-meta-label", text: due.text });
     }
     if (task.note_ref) {
-      const noteChip = metaRow.createEl("button", {
-        cls: "omcp-chip omcp-chip-link",
-        text: `\uD83D\uDCC4 ${formatNoteRefLabel(task.note_ref)}`,
-        attr: { title: `Open ${task.note_ref}` }
+      const noteBtn = metaRow.createEl("button", {
+        cls: "omcp-meta-chip omcp-meta-chip-link",
+        attr: { type: "button", title: `Open ${task.note_ref}` }
       });
-      noteChip.addEventListener("click", (ev) => {
+      const noteIcon = noteBtn.createSpan({ cls: "omcp-meta-icon" });
+      import_obsidian5.setIcon(noteIcon, "file-text");
+      noteBtn.createSpan({ cls: "omcp-meta-label", text: formatNoteRefLabel(task.note_ref) });
+      noteBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.app.workspace.openLinkText(task.note_ref, "", false);
       });
     }
-    for (const tag of task.tags) {
-      metaRow.createSpan({ cls: "omcp-tag", text: `#${tag}` });
+    const { visible: visibleTags, overflow: overflowTags } = partitionVisibleTags(task.tags, 3);
+    for (const tag of visibleTags) {
+      metaRow.createSpan({
+        cls: "omcp-tag",
+        text: `#${tag}`,
+        attr: { title: `#${tag}` }
+      });
+    }
+    if (overflowTags.length > 0) {
+      metaRow.createSpan({
+        cls: "omcp-tag omcp-tag-overflow",
+        text: `+${overflowTags.length}`,
+        attr: { title: overflowTags.map((t) => `#${t}`).join(", ") }
+      });
     }
     if (metaRow.childElementCount === 0) {
       metaRow.remove();
     }
-    const actions = card.createDiv({ cls: "omcp-card-actions" });
-    const primaryActions = actions.createDiv({ cls: "omcp-card-actions-primary" });
-    const secondaryActions = actions.createDiv({ cls: "omcp-card-actions-secondary" });
+    const quickActions = card.createDiv({ cls: "omcp-card-quick-actions" });
     if (task.status === "done" || task.status === "cancelled") {
-      const reopenBtn = primaryActions.createEl("button", {
-        cls: "omcp-btn-xs",
-        text: "↺ Reopen",
-        attr: { title: "Reopen task to Todo" }
-      });
-      reopenBtn.addEventListener("click", () => {
+      this.createQuickActionBtn(quickActions, "rotate-ccw", "Reopen to Todo", "", () => {
         this.handleTransition(task.id, "todo");
       });
     } else if (task.status === "in_progress") {
-      const pauseBtn = primaryActions.createEl("button", {
-        cls: "omcp-btn-xs",
-        text: "⏸ Pause",
-        attr: { title: "Pause task" }
-      });
-      pauseBtn.addEventListener("click", () => {
+      this.createQuickActionBtn(quickActions, "pause", "Pause task", "", () => {
         this.handleTransition(task.id, "todo");
       });
-      const doneBtn = primaryActions.createEl("button", {
-        cls: "omcp-btn-xs omcp-btn-success",
-        text: "✓ Done",
-        attr: { title: "Mark task done" }
-      });
-      doneBtn.addEventListener("click", () => {
+      this.createQuickActionBtn(quickActions, "check", "Mark done", "omcp-icon-btn-success", () => {
         this.handleTransition(task.id, "done");
       });
     } else {
-      const startBtn = primaryActions.createEl("button", {
-        cls: "omcp-btn-xs",
-        text: "▶ Start",
-        attr: { title: "Start task timer" }
-      });
-      startBtn.addEventListener("click", () => {
+      this.createQuickActionBtn(quickActions, "play", "Start task timer", "", () => {
         this.handleTransition(task.id, "in_progress");
       });
-      const doneBtn = primaryActions.createEl("button", {
-        cls: "omcp-btn-xs omcp-btn-success",
-        text: "✓ Done",
-        attr: { title: "Mark task done" }
-      });
-      doneBtn.addEventListener("click", () => {
+      this.createQuickActionBtn(quickActions, "check", "Mark done", "omcp-icon-btn-success", () => {
         this.handleTransition(task.id, "done");
       });
     }
     if (task.status !== "cancelled") {
-      const logBtn = secondaryActions.createEl("button", {
-        cls: "omcp-btn-xs",
-        text: "+15m",
-        attr: { title: "Log +15m to task" }
-      });
-      logBtn.addEventListener("click", () => {
+      this.createQuickActionBtn(quickActions, "clock", "Log +15m", "", () => {
         this.handleLogTime(task.id, 900);
       });
     }
-    const editBtn = secondaryActions.createEl("button", {
-      cls: "omcp-btn-xs",
-      text: "Edit",
-      attr: { title: "Edit task" }
+    this.createQuickActionBtn(quickActions, "pencil", "Edit task", "", () => {
+      this.openTaskModal(task);
     });
-    editBtn.addEventListener("click", () => this.openTaskModal(task));
-    const delBtn = secondaryActions.createEl("button", {
-      cls: "omcp-btn-xs omcp-btn-danger",
-      text: "✕",
-      attr: { title: "Delete task" }
-    });
-    delBtn.addEventListener("click", () => {
+    this.createQuickActionBtn(quickActions, "trash-2", "Delete task", "omcp-icon-btn-danger", () => {
       this.handleDelete(task.id);
     });
   }
-  async handleQuickAdd(title, inputEl) {
+  async handleQuickAdd(title, status, inputEl, onDone) {
     try {
       const client = await this.plugin.ensureClient();
       await client.createTask({
         title,
-        status: "todo",
+        status,
         priority: this.filter.priority || "medium",
         space: this.filter.spaceId || undefined,
         project: this.filter.projectId || undefined
       });
       inputEl.value = "";
+      this.activeQuickAddStatus = null;
       await this.plugin.refreshAllViews();
     } catch (err) {
       new import_obsidian5.Notice(`Quick add failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       inputEl.disabled = false;
+      onDone?.();
     }
   }
   async handleTransition(taskId, status) {

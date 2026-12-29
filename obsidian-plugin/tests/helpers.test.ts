@@ -6,8 +6,10 @@ import {
   formatDurationSecs,
   formatDueLabel,
   formatWorkspaceBanner,
+  partitionVisibleTags,
   resolveBinaryCandidates,
   slugifyFilename,
+  sortKanbanTasks,
   type ProjectDto,
   type SpaceDto,
   type TaskDto,
@@ -324,5 +326,101 @@ describe("helpers", () => {
       expect(emojiRegex.test(sample.cardTag)).toBe(false);
       expect(emojiRegex.test(sample.cardSubtitle)).toBe(false);
     }
+  });
+
+  test("sortKanbanTasks sorts active columns by priority, due date, then updated_at_ms without mutating input", () => {
+    const mkTask = (overrides: Partial<TaskDto>): TaskDto => ({
+      id: "t",
+      title: "Task",
+      status: "todo",
+      priority: "medium",
+      tags: [],
+      active_ms: 0,
+      active_secs: 0,
+      intervals: [],
+      blocked_by: [],
+      created_at_ms: 100,
+      updated_at_ms: 100,
+      deleted: false,
+      ...overrides,
+    });
+
+    const tasks: TaskDto[] = [
+      mkTask({ id: "low", title: "Low", priority: "low", updated_at_ms: 900 }),
+      mkTask({ id: "med-nodue-new", title: "Med new", priority: "medium", updated_at_ms: 500 }),
+      mkTask({ id: "med-nodue-old", title: "Med old", priority: "medium", updated_at_ms: 200 }),
+      mkTask({ id: "med-due-late", title: "Med due late", priority: "medium", due_at_ms: 2000, updated_at_ms: 100 }),
+      mkTask({ id: "med-due-soon", title: "Med due soon", priority: "medium", due_at_ms: 1000, updated_at_ms: 100 }),
+      mkTask({ id: "high", title: "High", priority: "high", updated_at_ms: 100 }),
+      mkTask({ id: "urgent", title: "Urgent", priority: "urgent", updated_at_ms: 50 }),
+    ];
+    const originalOrder = tasks.map((t) => t.id);
+
+    const sorted = sortKanbanTasks(tasks, "todo");
+    expect(tasks.map((t) => t.id)).toEqual(originalOrder);
+    expect(sorted.map((t) => t.id)).toEqual([
+      "urgent",
+      "high",
+      "med-due-soon",
+      "med-due-late",
+      "med-nodue-new",
+      "med-nodue-old",
+      "low",
+    ]);
+  });
+
+  test("sortKanbanTasks sorts done and cancelled columns by completion/updated time desc then title asc", () => {
+    const mkDone = (overrides: Partial<TaskDto>): TaskDto => ({
+      id: "d",
+      title: "Done",
+      status: "done",
+      priority: "low",
+      tags: [],
+      active_ms: 0,
+      active_secs: 0,
+      intervals: [],
+      blocked_by: [],
+      created_at_ms: 100,
+      updated_at_ms: 100,
+      deleted: false,
+      ...overrides,
+    });
+
+    const tasks: TaskDto[] = [
+      mkDone({ id: "old", title: "Old", completed_at_ms: 100, updated_at_ms: 500 }),
+      mkDone({ id: "tie-b", title: "Beta", completed_at_ms: 300, updated_at_ms: 300 }),
+      mkDone({ id: "tie-a", title: "Alpha", completed_at_ms: 300, updated_at_ms: 300 }),
+      mkDone({ id: "fallback", title: "Fallback", updated_at_ms: 400 }),
+    ];
+
+    expect(sortKanbanTasks(tasks, "done").map((t) => t.id)).toEqual([
+      "fallback",
+      "tie-a",
+      "tie-b",
+      "old",
+    ]);
+    expect(sortKanbanTasks(tasks, "cancelled").map((t) => t.id)).toEqual([
+      "fallback",
+      "tie-a",
+      "tie-b",
+      "old",
+    ]);
+  });
+
+  test("partitionVisibleTags splits visible tags and overflow cleanly", () => {
+    expect(partitionVisibleTags([])).toEqual({ visible: [], overflow: [] });
+    expect(partitionVisibleTags(["a", "b"])).toEqual({ visible: ["a", "b"], overflow: [] });
+    expect(partitionVisibleTags(["a", "b", "c"])).toEqual({
+      visible: ["a", "b", "c"],
+      overflow: [],
+    });
+    expect(partitionVisibleTags(["a", "b", "c", "d", "e"], 3)).toEqual({
+      visible: ["a", "b", "c"],
+      overflow: ["d", "e"],
+    });
+    expect(partitionVisibleTags(["a", "b"], 0)).toEqual({
+      visible: [],
+      overflow: ["a", "b"],
+    });
   });
 });
