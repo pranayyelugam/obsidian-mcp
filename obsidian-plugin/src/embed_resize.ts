@@ -1,18 +1,8 @@
-import { Notice, type App, type TFile } from "obsidian";
-import {
-  embedTargetsMatch,
-  snapResizeWidth,
-  updateEmbedWidthInMarkdown,
-} from "./embed_resize_utils";
+import { Notice } from "obsidian";
+import { snapResizeWidth } from "./embed_resize_utils";
 
 export interface EmbedResizeControllerOptions {
   isEnabled: () => boolean;
-  persistResize: (
-    file: TFile,
-    oldSnippet: string,
-    newSnippet: string,
-    updatedContent: string,
-  ) => Promise<void>;
 }
 
 interface SavedInlineStyles {
@@ -24,6 +14,8 @@ interface SavedInlineStyles {
   heightPriority: string;
 }
 
+type RectBounds = Pick<DOMRect, "left" | "top" | "right" | "bottom" | "width" | "height">;
+
 interface DragSession {
   pointerId: number;
   embedEl: HTMLElement;
@@ -33,8 +25,12 @@ interface DragSession {
   currentWidth: number;
   parentContainerWidth: number;
   maxWidth: number;
-  savedVisualStyles: SavedInlineStyles;
-  savedEmbedStyles: SavedInlineStyles | null;
+  startRectLeft: number;
+  startRectTop: number;
+  startRectHeight: number;
+  aspectRatio: number;
+  dragStartVisualStyles: SavedInlineStyles;
+  dragStartEmbedStyles: SavedInlineStyles | null;
 }
 
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|avif)(?:$|[?#])/i;
@@ -69,12 +65,6 @@ function restoreInlineStyles(el: HTMLElement, saved: SavedInlineStyles): void {
   } else {
     el.style.removeProperty("height");
   }
-}
-
-function clearInlineWidthOverrides(el: HTMLElement): void {
-  el.style.removeProperty("width");
-  el.style.removeProperty("max-width");
-  el.style.removeProperty("height");
 }
 
 function isExcalidrawEmbed(embedEl: HTMLElement): boolean {
@@ -138,57 +128,14 @@ function findVisualElement(embedEl: HTMLElement): HTMLElement {
   );
 }
 
-function extractPathFromUrl(rawSrc: string): string | null {
-  const trimmed = rawSrc.trim();
-  if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("blob:")) {
-    return null;
-  }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
-    try {
-      const url = new URL(trimmed);
-      return url.pathname.replace(/^\/+/, "") || null;
-    } catch {
-      return trimmed.split(/[?#]/)[0] || null;
-    }
-  }
-  return trimmed.split(/[?#]/)[0] || null;
-}
-
-function resolveDomSrc(embedEl: HTMLElement, visualEl: HTMLElement): string | null {
-  const embedSrc = embedEl.getAttribute("src")?.trim();
-  if (embedSrc) {
-    return embedSrc;
-  }
-  const visualFileSource = visualEl.getAttribute("filesource")?.trim();
-  if (visualFileSource) {
-    return visualFileSource;
-  }
-  const embedFileSource = embedEl.getAttribute("filesource")?.trim();
-  if (embedFileSource) {
-    return embedFileSource;
-  }
-  const imgEl =
-    visualEl instanceof HTMLImageElement
-      ? visualEl
-      : embedEl.querySelector<HTMLImageElement>("img");
-  if (imgEl) {
-    const rawAttr = imgEl.getAttribute("src") || imgEl.src || "";
-    const parsed = extractPathFromUrl(rawAttr);
-    if (parsed) {
-      return parsed;
-    }
-  }
-  const alt = visualEl.getAttribute("alt")?.trim() || embedEl.getAttribute("alt")?.trim();
-  return alt || null;
-}
-
 /**
- * Non-invasive floating drag-to-resize controller for embedded Excalidraw drawings
+ * Ephemeral, purely visual drag-to-resize controller for embedded Excalidraw drawings
  * and images inside Markdown notes (Reading View and Live Preview).
+ * Never modifies Markdown files or syncs resize edits remotely.
  */
 export class EmbedResizeController {
-  private readonly app: App;
   private readonly opts: EmbedResizeControllerOptions;
+  private readonly originalStyles = new WeakMap<HTMLElement, SavedInlineStyles>();
 
   private handleEl: HTMLDivElement | null = null;
   private badgeEl: HTMLDivElement | null = null;
@@ -196,13 +143,21 @@ export class EmbedResizeController {
   private hoveredVisual: HTMLElement | null = null;
   private dragSession: DragSession | null = null;
   private hoverRafId: number | null = null;
+  private dragRafId: number | null = null;
+  private pendingDragMove: { clientX: number; altKey: boolean } | null = null;
   private lastPointerTarget: EventTarget | null = null;
-  private committing = false;
   private started = false;
 
-  constructor(app: App, opts: EmbedResizeControllerOptions) {
-    this.app = app;
+  constructor(opts: EmbedResizeControllerOptions) {
     this.opts = opts;
+  }
+
+  setEnabled(enabled: boolean): void {
+    if (enabled) {
+      this.start();
+    } else {
+      this.destroy();
+    }
   }
 
   start(): void {
@@ -246,11 +201,16 @@ export class EmbedResizeController {
       cancelAnimationFrame(this.hoverRafId);
       this.hoverRafId = null;
     }
+    if (this.dragRafId !== null) {
+      cancelAnimationFrame(this.dragRafId);
+      this.dragRafId = null;
+    }
+    this.pendingDragMove = null;
 
     if (this.dragSession) {
-      restoreInlineStyles(this.dragSession.visualEl, this.dragSession.savedVisualStyles);
-      if (this.dragSession.savedEmbedStyles) {
-        restoreInlineStyles(this.dragSession.embedEl, this.dragSession.savedEmbedStyles);
+      restoreInlineStyles(this.dragSession.visualEl, this.dragSession.dragStartVisualStyles);
+      if (this.dragSession.dragStartEmbedStyles) {
+        restoreInlineStyles(this.dragSession.embedEl, this.dragSession.dragStartEmbedStyles);
       }
       this.dragSession = null;
     }
@@ -281,19 +241,35 @@ export class EmbedResizeController {
 
   private onDocumentPointerMove = (ev: PointerEvent): void => {
     if (this.dragSession) {
-      this.updateDrag(ev);
+      this.pendingDragMove = { clientX: ev.clientX, altKey: ev.altKey };
+      if (this.dragRafId === null) {
+        this.dragRafId = requestAnimationFrame(() => {
+          this.dragRafId = null;
+          const move = this.pendingDragMove;
+          this.pendingDragMove = null;
+          if (move && this.dragSession) {
+            this.applyDragFrame(move.clientX, move.altKey);
+          }
+        });
+      }
       return;
     }
+
     this.lastPointerTarget = ev.target;
     if (this.hoverRafId === null) {
       this.hoverRafId = requestAnimationFrame(() => {
         this.hoverRafId = null;
-        this.evaluateHoverTarget(this.lastPointerTarget);
+        const target = this.lastPointerTarget;
+        this.lastPointerTarget = null;
+        this.evaluateHoverTarget(target);
       });
     }
   };
 
   private onDocumentScroll = (): void => {
+    if (!this.hoveredEmbed && !this.dragSession) {
+      return;
+    }
     if (!this.dragSession) {
       this.hideHandle();
     }
@@ -307,7 +283,7 @@ export class EmbedResizeController {
   };
 
   private onHandlePointerDown = (ev: PointerEvent): void => {
-    if (ev.button !== 0 || !this.opts.isEnabled() || this.committing) {
+    if (ev.button !== 0 || !this.opts.isEnabled()) {
       return;
     }
     if (!this.hoveredEmbed || !this.hoveredVisual || !this.handleEl) {
@@ -332,8 +308,8 @@ export class EmbedResizeController {
       ? Math.round(paneContainer.getBoundingClientRect().width)
       : Math.round(visualRect.width);
 
-    const savedVisualStyles = captureInlineStyles(this.hoveredVisual);
-    const savedEmbedStyles =
+    const dragStartVisualStyles = captureInlineStyles(this.hoveredVisual);
+    const dragStartEmbedStyles =
       this.hoveredEmbed !== this.hoveredVisual ? captureInlineStyles(this.hoveredEmbed) : null;
 
     this.dragSession = {
@@ -345,8 +321,12 @@ export class EmbedResizeController {
       currentWidth: Math.round(visualRect.width),
       parentContainerWidth,
       maxWidth: Math.max(parentContainerWidth, 1600),
-      savedVisualStyles,
-      savedEmbedStyles,
+      startRectLeft: visualRect.left,
+      startRectTop: visualRect.top,
+      startRectHeight: visualRect.height,
+      aspectRatio: visualRect.width > 0 ? visualRect.height / visualRect.width : 0,
+      dragStartVisualStyles,
+      dragStartEmbedStyles,
     };
 
     document.body.classList.add("omcp-embed-resizing-active");
@@ -358,23 +338,39 @@ export class EmbedResizeController {
     if (!this.dragSession || ev.pointerId !== this.dragSession.pointerId) {
       return;
     }
+    if (this.dragRafId !== null) {
+      cancelAnimationFrame(this.dragRafId);
+      this.dragRafId = null;
+    }
+    if (this.pendingDragMove) {
+      const move = this.pendingDragMove;
+      this.pendingDragMove = null;
+      this.applyDragFrame(move.clientX, move.altKey);
+    }
+
     const session = this.dragSession;
     this.finishDragVisualState(session);
 
-    const finalWidth = session.currentWidth;
-    if (Math.abs(finalWidth - session.startWidth) >= 4) {
-      void this.commitResize(
-        session.embedEl,
-        session.visualEl,
-        finalWidth,
-        false,
-        session.savedVisualStyles,
-        session.savedEmbedStyles,
-      );
+    if (Math.abs(session.currentWidth - session.startWidth) >= 4) {
+      if (!this.originalStyles.has(session.visualEl)) {
+        this.originalStyles.set(session.visualEl, session.dragStartVisualStyles);
+      }
+      if (
+        session.embedEl !== session.visualEl &&
+        session.dragStartEmbedStyles &&
+        !this.originalStyles.has(session.embedEl)
+      ) {
+        this.originalStyles.set(session.embedEl, session.dragStartEmbedStyles);
+      }
+      requestAnimationFrame(() => {
+        if (!this.dragSession && session.visualEl.isConnected && this.hoveredVisual === session.visualEl) {
+          this.positionHandle(session.visualEl.getBoundingClientRect());
+        }
+      });
     } else {
-      restoreInlineStyles(session.visualEl, session.savedVisualStyles);
-      if (session.savedEmbedStyles) {
-        restoreInlineStyles(session.embedEl, session.savedEmbedStyles);
+      restoreInlineStyles(session.visualEl, session.dragStartVisualStyles);
+      if (session.dragStartEmbedStyles) {
+        restoreInlineStyles(session.embedEl, session.dragStartEmbedStyles);
       }
     }
   };
@@ -389,13 +385,28 @@ export class EmbedResizeController {
   private onHandleDoubleClick = (ev: MouseEvent): void => {
     ev.preventDefault();
     ev.stopPropagation();
-    if (!this.opts.isEnabled() || this.committing) {
+    if (!this.opts.isEnabled()) {
       return;
     }
     if (!this.hoveredEmbed || !this.hoveredVisual) {
       return;
     }
-    void this.commitResize(this.hoveredEmbed, this.hoveredVisual, null, true);
+
+    const savedVisual = this.originalStyles.get(this.hoveredVisual);
+    if (savedVisual) {
+      restoreInlineStyles(this.hoveredVisual, savedVisual);
+      this.originalStyles.delete(this.hoveredVisual);
+    }
+    if (this.hoveredEmbed !== this.hoveredVisual) {
+      const savedEmbed = this.originalStyles.get(this.hoveredEmbed);
+      if (savedEmbed) {
+        restoreInlineStyles(this.hoveredEmbed, savedEmbed);
+        this.originalStyles.delete(this.hoveredEmbed);
+      }
+    }
+
+    this.positionHandle(this.hoveredVisual.getBoundingClientRect());
+    new Notice("Reset embed size");
   };
 
   private cancelDrag(): void {
@@ -403,10 +414,15 @@ export class EmbedResizeController {
     if (!session) {
       return;
     }
+    if (this.dragRafId !== null) {
+      cancelAnimationFrame(this.dragRafId);
+      this.dragRafId = null;
+    }
+    this.pendingDragMove = null;
     this.finishDragVisualState(session);
-    restoreInlineStyles(session.visualEl, session.savedVisualStyles);
-    if (session.savedEmbedStyles) {
-      restoreInlineStyles(session.embedEl, session.savedEmbedStyles);
+    restoreInlineStyles(session.visualEl, session.dragStartVisualStyles);
+    if (session.dragStartEmbedStyles) {
+      restoreInlineStyles(session.embedEl, session.dragStartEmbedStyles);
     }
   }
 
@@ -428,14 +444,17 @@ export class EmbedResizeController {
     document.body.classList.remove("omcp-embed-resizing-active");
   }
 
-  private updateDrag(ev: PointerEvent): void {
+  private applyDragFrame(clientX: number, altKey: boolean): void {
     const session = this.dragSession;
     if (!session) {
       return;
     }
-    const rawWidth = session.startWidth + (ev.clientX - session.startX);
-    const step = ev.altKey ? 1 : 10;
+    const rawWidth = session.startWidth + (clientX - session.startX);
+    const step = altKey ? 1 : 10;
     const nextWidth = snapResizeWidth(rawWidth, 120, session.maxWidth, step);
+    if (nextWidth === session.currentWidth) {
+      return;
+    }
     session.currentWidth = nextWidth;
 
     session.visualEl.style.setProperty("width", `${nextWidth}px`, "important");
@@ -449,7 +468,23 @@ export class EmbedResizeController {
       session.embedEl.style.setProperty("width", `${nextWidth}px`, "important");
     }
 
-    const rect = session.visualEl.getBoundingClientRect();
+    const effectiveWidth =
+      session.parentContainerWidth > 0
+        ? Math.min(nextWidth, session.parentContainerWidth)
+        : nextWidth;
+    const effectiveHeight =
+      session.aspectRatio > 0
+        ? effectiveWidth * session.aspectRatio
+        : session.startRectHeight;
+    const rect: RectBounds = {
+      left: session.startRectLeft,
+      top: session.startRectTop,
+      right: session.startRectLeft + effectiveWidth,
+      bottom: session.startRectTop + effectiveHeight,
+      width: effectiveWidth,
+      height: effectiveHeight,
+    };
+
     this.positionHandle(rect);
     this.updateBadge(nextWidth, rect, session.parentContainerWidth);
   }
@@ -465,6 +500,9 @@ export class EmbedResizeController {
     }
     if (this.handleEl && (target === this.handleEl || this.handleEl.contains(target))) {
       if (this.hoveredVisual && this.hoveredVisual.isConnected) {
+        if (this.handleEl.classList.contains("is-visible")) {
+          return;
+        }
         this.positionHandle(this.hoveredVisual.getBoundingClientRect());
         return;
       }
@@ -485,6 +523,14 @@ export class EmbedResizeController {
     }
 
     const visualEl = findVisualElement(embedEl);
+    if (
+      visualEl === this.hoveredVisual &&
+      embedEl === this.hoveredEmbed &&
+      this.handleEl?.classList.contains("is-visible")
+    ) {
+      return;
+    }
+
     const rect = visualEl.getBoundingClientRect();
     if (rect.width < 48 || rect.height < 36) {
       this.hideHandle();
@@ -515,7 +561,7 @@ export class EmbedResizeController {
     return null;
   }
 
-  private positionHandle(rect: DOMRect): void {
+  private positionHandle(rect: RectBounds): void {
     if (!this.handleEl) {
       return;
     }
@@ -548,7 +594,7 @@ export class EmbedResizeController {
     this.handleEl.classList.add("is-visible");
   }
 
-  private updateBadge(widthPx: number, rect: DOMRect, parentContainerWidth: number): void {
+  private updateBadge(widthPx: number, rect: RectBounds, parentContainerWidth: number): void {
     if (!this.badgeEl) {
       return;
     }
@@ -570,113 +616,6 @@ export class EmbedResizeController {
     if (!this.dragSession) {
       this.hoveredEmbed = null;
       this.hoveredVisual = null;
-    }
-  }
-
-  private resolveLeafAndFile(embedEl: HTMLElement): {
-    file: TFile | null;
-    containerEl: HTMLElement | null;
-  } {
-    let matchedFile: TFile | null = null;
-    let matchedContainer: HTMLElement | null = null;
-
-    this.app.workspace.iterateAllLeaves((leaf) => {
-      if (matchedFile && matchedContainer) {
-        return;
-      }
-      const container = leaf.view?.containerEl;
-      if (container && container.contains(embedEl)) {
-        const viewWithFile = leaf.view as { file?: TFile | null } | undefined;
-        matchedFile = viewWithFile?.file ?? null;
-        matchedContainer =
-          (embedEl.closest(VIEW_CONTAINER_SELECTOR) as HTMLElement | null) ?? container;
-      }
-    });
-
-    if (!matchedFile) {
-      matchedFile = this.app.workspace.getActiveFile();
-    }
-    if (!matchedContainer) {
-      matchedContainer = embedEl.closest(VIEW_CONTAINER_SELECTOR) as HTMLElement | null;
-    }
-
-    return { file: matchedFile, containerEl: matchedContainer };
-  }
-
-  private computeOccurrenceIndex(
-    containerEl: HTMLElement | null,
-    embedEl: HTMLElement,
-    domSrc: string,
-  ): number {
-    if (!containerEl) {
-      return 0;
-    }
-    const candidates = Array.from(
-      containerEl.querySelectorAll<HTMLElement>(".internal-embed, .excalidraw-svg, img"),
-    );
-    let idx = 0;
-    for (const cand of candidates) {
-      if (!isResizableEmbedElement(cand)) {
-        continue;
-      }
-      const candVisual = findVisualElement(cand);
-      const candSrc = resolveDomSrc(cand, candVisual);
-      if (!candSrc || !embedTargetsMatch(candSrc, domSrc)) {
-        continue;
-      }
-      if (cand === embedEl || cand.contains(embedEl)) {
-        return idx;
-      }
-      idx += 1;
-    }
-    return 0;
-  }
-
-  private async commitResize(
-    embedEl: HTMLElement,
-    visualEl: HTMLElement,
-    newWidthPx: number | null,
-    isReset: boolean,
-    savedVisualStyles?: SavedInlineStyles,
-    savedEmbedStyles?: SavedInlineStyles | null,
-  ): Promise<void> {
-    this.committing = true;
-    let persisted = false;
-    try {
-      const { file, containerEl } = this.resolveLeafAndFile(embedEl);
-      if (!file) {
-        return;
-      }
-      const domSrc = resolveDomSrc(embedEl, visualEl);
-      if (!domSrc) {
-        return;
-      }
-      const occurrenceIndex = this.computeOccurrenceIndex(containerEl, embedEl, domSrc);
-      const content = await this.app.vault.read(file);
-      const res = updateEmbedWidthInMarkdown(content, domSrc, occurrenceIndex, newWidthPx);
-      if (!res) {
-        return;
-      }
-      if (res.oldSnippet !== res.newSnippet) {
-        await this.opts.persistResize(file, res.oldSnippet, res.newSnippet, res.updated);
-        persisted = true;
-        if (isReset) {
-          new Notice("Reset embed width to default");
-        }
-      }
-    } finally {
-      if (isReset) {
-        clearInlineWidthOverrides(visualEl);
-        if (embedEl !== visualEl) {
-          clearInlineWidthOverrides(embedEl);
-        }
-      } else if (!persisted && savedVisualStyles) {
-        restoreInlineStyles(visualEl, savedVisualStyles);
-        if (savedEmbedStyles) {
-          restoreInlineStyles(embedEl, savedEmbedStyles);
-        }
-      }
-      this.committing = false;
     }
   }
 }

@@ -13,6 +13,17 @@ export const VIEW_TYPE_GRAPH = "obsidian-mcp-graph";
 type GraphMode = "hubs" | "neighborhood" | "orphans" | "unresolved";
 const SVG_NS = "http://www.w3.org/2000/svg";
 
+interface EdgeSvgBinding {
+  edge: GraphEdgeInput;
+  el: SVGLineElement;
+}
+
+interface NodeSvgBinding {
+  node: GraphLayoutNode;
+  g: SVGGElement;
+  labelEl: SVGTextElement;
+}
+
 export class GraphExplorerView extends ItemView {
   private readonly plugin: ObsidianMcpPlugin;
   private mode: GraphMode = "hubs";
@@ -23,12 +34,18 @@ export class GraphExplorerView extends ItemView {
   private graphData: QueryGraphOutput | null = null;
   private layoutNodes: GraphLayoutNode[] = [];
   private layoutEdges: GraphEdgeInput[] = [];
+  private topHubIds = new Set<string>();
+  private adjacency = new Map<string, Set<string>>();
+  private edgeBindings: EdgeSvgBinding[] = [];
+  private nodeBindings: NodeSvgBinding[] = [];
   private baseViewBox = { x: -320, y: -210, width: 640, height: 420 };
   private pan = { x: 0, y: 0, scale: 1 };
   private hoveredId: string | null = null;
   private selectedId: string | null = null;
   private errorMessage: string | null = null;
   private isLoading = false;
+  private panRafId: number | null = null;
+  private filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: ObsidianMcpPlugin) {
     super(leaf);
@@ -67,6 +84,16 @@ export class GraphExplorerView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    if (this.panRafId !== null) {
+      window.cancelAnimationFrame(this.panRafId);
+      this.panRafId = null;
+    }
+    if (this.filterDebounceTimer !== null) {
+      clearTimeout(this.filterDebounceTimer);
+      this.filterDebounceTimer = null;
+    }
+    this.edgeBindings = [];
+    this.nodeBindings = [];
     this.contentEl.empty();
   }
 
@@ -110,6 +137,8 @@ export class GraphExplorerView extends ItemView {
   private rebuildLayout(): void {
     this.layoutNodes = [];
     this.layoutEdges = [];
+    this.topHubIds.clear();
+    this.adjacency.clear();
     this.pan = { x: 0, y: 0, scale: 1 };
 
     if (!this.graphData) return;
@@ -152,9 +181,43 @@ export class GraphExplorerView extends ItemView {
     this.layoutNodes = res.nodes;
     this.layoutEdges = res.edges;
     this.baseViewBox = res.viewBox;
+
+    this.topHubIds = new Set(
+      [...this.layoutNodes]
+        .sort((a, b) => (b.total_degree ?? 0) - (a.total_degree ?? 0))
+        .slice(0, 8)
+        .map((n) => n.id),
+    );
+
+    for (const e of this.layoutEdges) {
+      let fromSet = this.adjacency.get(e.from);
+      if (!fromSet) {
+        fromSet = new Set<string>();
+        this.adjacency.set(e.from, fromSet);
+      }
+      fromSet.add(e.to);
+
+      let toSet = this.adjacency.get(e.to);
+      if (!toSet) {
+        toSet = new Set<string>();
+        this.adjacency.set(e.to, toSet);
+      }
+      toSet.add(e.from);
+    }
   }
 
   private render(): void {
+    if (this.panRafId !== null) {
+      window.cancelAnimationFrame(this.panRafId);
+      this.panRafId = null;
+    }
+    if (this.filterDebounceTimer !== null) {
+      clearTimeout(this.filterDebounceTimer);
+      this.filterDebounceTimer = null;
+    }
+    this.edgeBindings = [];
+    this.nodeBindings = [];
+
     const root = this.contentEl;
     root.empty();
     root.addClass("omcp-root", "omcp-graph-root");
@@ -255,7 +318,13 @@ export class GraphExplorerView extends ItemView {
       this.renderListMode(body);
       filterInput.addEventListener("input", () => {
         this.filterText = filterInput.value;
-        this.renderListMode(body);
+        if (this.filterDebounceTimer !== null) {
+          clearTimeout(this.filterDebounceTimer);
+        }
+        this.filterDebounceTimer = setTimeout(() => {
+          this.filterDebounceTimer = null;
+          this.renderListMode(body);
+        }, 100);
       });
       zoomInBtn.disabled = true;
       zoomOutBtn.disabled = true;
@@ -270,34 +339,40 @@ export class GraphExplorerView extends ItemView {
     svg.setAttribute("class", "omcp-graph-svg");
     canvasWrap.appendChild(svg);
 
-    const drawAll = () => {
-      this.drawSvg(svg);
-      this.renderNodeSidebar(sidebar);
-    };
+    this.buildSvgScene(svg, sidebar);
+    this.applyViewBox(svg);
+    this.updateSvgVisualState();
+    this.renderNodeSidebar(sidebar);
 
     filterInput.addEventListener("input", () => {
       this.filterText = filterInput.value;
-      drawAll();
+      if (this.filterDebounceTimer !== null) {
+        clearTimeout(this.filterDebounceTimer);
+      }
+      this.filterDebounceTimer = setTimeout(() => {
+        this.filterDebounceTimer = null;
+        this.updateSvgVisualState();
+      }, 100);
     });
 
     zoomInBtn.addEventListener("click", () => {
       this.pan.scale = Math.min(4, this.pan.scale * 1.25);
-      this.drawSvg(svg);
+      this.applyViewBox(svg);
     });
     zoomOutBtn.addEventListener("click", () => {
       this.pan.scale = Math.max(0.25, this.pan.scale / 1.25);
-      this.drawSvg(svg);
+      this.applyViewBox(svg);
     });
     fitBtn.addEventListener("click", () => {
       this.pan = { x: 0, y: 0, scale: 1 };
-      this.drawSvg(svg);
+      this.applyViewBox(svg);
     });
 
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
       const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
       this.pan.scale = Math.max(0.25, Math.min(4, this.pan.scale * factor));
-      this.drawSvg(svg);
+      this.applyViewBox(svg);
     });
 
     let dragging = false;
@@ -315,39 +390,44 @@ export class GraphExplorerView extends ItemView {
       dragStart = { x: ev.clientX, y: ev.clientY };
       this.pan.x += dx;
       this.pan.y += dy;
-      this.drawSvg(svg);
+      if (this.panRafId === null) {
+        this.panRafId = window.requestAnimationFrame(() => {
+          this.panRafId = null;
+          this.applyViewBox(svg);
+        });
+      }
     });
     const stopDrag = () => {
+      if (!dragging) return;
       dragging = false;
+      if (this.panRafId !== null) {
+        window.cancelAnimationFrame(this.panRafId);
+        this.panRafId = null;
+        this.applyViewBox(svg);
+      }
     };
     svg.addEventListener("mouseup", stopDrag);
     svg.addEventListener("mouseleave", stopDrag);
-
-    drawAll();
   }
 
-  private drawSvg(svg: SVGSVGElement): void {
-    while (svg.firstChild) svg.removeChild(svg.firstChild);
-
+  private applyViewBox(svg: SVGSVGElement): void {
     const vw = this.baseViewBox.width / this.pan.scale;
     const vh = this.baseViewBox.height / this.pan.scale;
     const cx = this.baseViewBox.x + this.baseViewBox.width / 2 - this.pan.x;
     const cy = this.baseViewBox.y + this.baseViewBox.height / 2 - this.pan.y;
     svg.setAttribute("viewBox", `${cx - vw / 2} ${cy - vh / 2} ${vw} ${vh}`);
+  }
 
-    const q = this.filterText.trim().toLowerCase();
+  private buildSvgScene(svg: SVGSVGElement, sidebar: HTMLElement): void {
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    this.edgeBindings = [];
+    this.nodeBindings = [];
+
     const byId = new Map<string, GraphLayoutNode>(this.layoutNodes.map((n) => [n.id, n]));
-    const focus = this.hoveredId || this.selectedId;
-    const neighbors = new Set<string>();
-    if (focus) {
-      neighbors.add(focus);
-      for (const e of this.layoutEdges) {
-        if (e.from === focus) neighbors.add(e.to);
-        if (e.to === focus) neighbors.add(e.from);
-      }
-    }
-
-    const svgEl = (tag: string, attrs: Record<string, string | number>) => {
+    const svgEl = <K extends keyof SVGElementTagNameMap>(
+      tag: K,
+      attrs: Record<string, string | number>,
+    ): SVGElementTagNameMap[K] => {
       const el = document.createElementNS(SVG_NS, tag);
       for (const [k, v] of Object.entries(attrs)) {
         el.setAttribute(k, String(v));
@@ -359,35 +439,23 @@ export class GraphExplorerView extends ItemView {
       const a = byId.get(e.from);
       const b = byId.get(e.to);
       if (!a || !b) continue;
-      const highlight = Boolean(focus && (e.from === focus || e.to === focus));
-      svg.appendChild(
-        svgEl("line", {
-          x1: a.x.toFixed(1),
-          y1: a.y.toFixed(1),
-          x2: b.x.toFixed(1),
-          y2: b.y.toFixed(1),
-          class: highlight ? "omcp-edge omcp-edge-active" : "omcp-edge",
-          "stroke-opacity": focus ? (highlight ? "0.95" : "0.18") : "0.45",
-        }),
-      );
+      const line = svgEl("line", {
+        x1: a.x.toFixed(1),
+        y1: a.y.toFixed(1),
+        x2: b.x.toFixed(1),
+        y2: b.y.toFixed(1),
+        class: "omcp-edge",
+        "stroke-opacity": "0.45",
+      });
+      svg.appendChild(line);
+      this.edgeBindings.push({ edge: e, el: line });
     }
 
-    const topHubIds = new Set(
-      [...this.layoutNodes]
-        .sort((a, b) => (b.total_degree ?? 0) - (a.total_degree ?? 0))
-        .slice(0, 8)
-        .map((n) => n.id),
-    );
-
     for (const n of this.layoutNodes) {
-      const matchesFilter = !q || n.id.toLowerCase().includes(q);
-      const dimmed = Boolean((focus && !neighbors.has(n.id)) || (q && !matchesFilter));
       const radius = Math.max(6, Math.min(18, 6 + Math.sqrt(n.total_degree ?? 1) * 1.9));
-      const isCenter = n.hop === 0 || n.id === this.selectedId;
-
       const g = svgEl("g", {
-        class: isCenter ? "omcp-node omcp-node-selected" : "omcp-node",
-        opacity: dimmed ? "0.25" : "1",
+        class: "omcp-node",
+        opacity: "1",
       });
 
       const circle = svgEl("circle", {
@@ -398,48 +466,70 @@ export class GraphExplorerView extends ItemView {
       });
       g.appendChild(circle);
 
-      const showLabel =
-        n.id === this.hoveredId ||
-        n.id === this.selectedId ||
-        n.hop === 0 ||
-        topHubIds.has(n.id) ||
-        (Boolean(q) && matchesFilter);
-
-      if (showLabel) {
-        const label = svgEl("text", {
-          x: n.x.toFixed(1),
-          y: (n.y - radius - 5).toFixed(1),
-          "text-anchor": "middle",
-          class: "omcp-node-label",
-        });
-        label.textContent = n.label ?? n.id;
-        g.appendChild(label);
-      }
+      const labelEl = svgEl("text", {
+        x: n.x.toFixed(1),
+        y: (n.y - radius - 5).toFixed(1),
+        "text-anchor": "middle",
+        class: "omcp-node-label",
+      });
+      labelEl.textContent = n.label ?? n.id;
+      labelEl.style.display = "none";
+      g.appendChild(labelEl);
 
       g.addEventListener("mouseenter", () => {
         if (this.hoveredId !== n.id) {
           this.hoveredId = n.id;
-          this.drawSvg(svg);
+          this.updateSvgVisualState();
         }
       });
       g.addEventListener("mouseleave", () => {
         if (this.hoveredId === n.id) {
           this.hoveredId = null;
-          this.drawSvg(svg);
+          this.updateSvgVisualState();
         }
       });
       g.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.selectedId = n.id;
-        this.drawSvg(svg);
-        const sidebarEl = this.contentEl.querySelector<HTMLElement>(".omcp-graph-sidebar");
-        if (sidebarEl) this.renderNodeSidebar(sidebarEl);
+        this.updateSvgVisualState();
+        this.renderNodeSidebar(sidebar);
       });
       g.addEventListener("dblclick", () => {
         void this.app.workspace.openLinkText(n.id, "", false);
       });
 
       svg.appendChild(g);
+      this.nodeBindings.push({ node: n, g, labelEl });
+    }
+  }
+
+  private updateSvgVisualState(): void {
+    const q = this.filterText.trim().toLowerCase();
+    const focus = this.hoveredId || this.selectedId;
+    const neighbors = focus ? this.adjacency.get(focus) : undefined;
+
+    for (const { edge, el } of this.edgeBindings) {
+      const highlight = Boolean(focus && (edge.from === focus || edge.to === focus));
+      el.setAttribute("class", highlight ? "omcp-edge omcp-edge-active" : "omcp-edge");
+      el.setAttribute("stroke-opacity", focus ? (highlight ? "0.95" : "0.18") : "0.45");
+    }
+
+    for (const { node, g, labelEl } of this.nodeBindings) {
+      const matchesFilter = !q || node.id.toLowerCase().includes(q);
+      const inNeighborhood = !focus || node.id === focus || Boolean(neighbors?.has(node.id));
+      const dimmed = !inNeighborhood || (Boolean(q) && !matchesFilter);
+      const isSelected = node.hop === 0 || node.id === this.selectedId;
+
+      g.setAttribute("class", isSelected ? "omcp-node omcp-node-selected" : "omcp-node");
+      g.setAttribute("opacity", dimmed ? "0.25" : "1");
+
+      const showLabel =
+        node.id === this.hoveredId ||
+        node.id === this.selectedId ||
+        node.hop === 0 ||
+        this.topHubIds.has(node.id) ||
+        (Boolean(q) && matchesFilter);
+      labelEl.style.display = showLabel ? "" : "none";
     }
   }
 

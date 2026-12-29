@@ -37,6 +37,12 @@ const MAX_PROMPT_VAULT_CHARS: usize = 128;
 const MAX_SESSION_REMINDER_KEYS: usize = 4_096;
 const MAX_SUBSCRIBED_URIS: usize = 512;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubscribedNoteFingerprint {
+    pub(crate) rel_path: String,
+    pub(crate) meta: Option<(u64, i128, String)>,
+}
+
 /// MCP server handler exposing indexed Obsidian vaults via tools, resources, and prompts.
 #[derive(Clone)]
 pub struct ObsidianServer {
@@ -45,7 +51,7 @@ pub struct ObsidianServer {
     pub(crate) read_only: bool,
     pub(crate) tool_router: ToolRouter<Self>,
     pub(crate) subscribed_uris: Arc<RwLock<BTreeSet<String>>>,
-    pub(crate) subscribed_fingerprints: Arc<RwLock<BTreeMap<String, Option<String>>>>,
+    pub(crate) subscribed_fingerprints: Arc<RwLock<BTreeMap<String, SubscribedNoteFingerprint>>>,
     #[allow(deprecated)]
     pub(crate) min_log_level: Arc<RwLock<Option<LoggingLevel>>>,
     pub(crate) surfaced_contextual_reminders: Arc<RwLock<BTreeSet<(String, String, i64)>>>,
@@ -167,7 +173,7 @@ impl ObsidianServer {
     pub(crate) fn snapshot_subscribed_uri_fingerprint(
         &self,
         uri: &str,
-    ) -> Option<(String, Option<String>)> {
+    ) -> Option<SubscribedNoteFingerprint> {
         let engine = self.resolve_vault(None).ok()?;
         let rel_path = if uri == "obsidian://daily/today" {
             let today = ZonedDateTime::now().date();
@@ -187,17 +193,53 @@ impl ObsidianServer {
                 .to_string()
         };
 
-        match engine.jail().stat(&rel_path, true) {
-            Ok(st) => Some((
-                st.rel_path,
-                Some(format!(
-                    "{}:{}:{}",
-                    st.size,
-                    st.mtime_ns,
-                    st.content_hash.unwrap_or_default()
-                )),
-            )),
-            Err(err) if err.code == ErrorCode::NotFound => Some((rel_path, None)),
+        let cached_meta = {
+            let fps = self
+                .subscribed_fingerprints
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            fps.get(uri).and_then(|entry| {
+                if entry.rel_path == rel_path {
+                    entry.meta.clone()
+                } else {
+                    None
+                }
+            })
+        };
+
+        match engine.jail().stat(&rel_path, false) {
+            Ok(st_meta) => {
+                if let Some((c_size, c_mtime_ns, c_sha256)) = cached_meta
+                    && c_size == st_meta.size
+                    && c_mtime_ns == st_meta.mtime_ns
+                {
+                    return Some(SubscribedNoteFingerprint {
+                        rel_path: st_meta.rel_path,
+                        meta: Some((c_size, c_mtime_ns, c_sha256)),
+                    });
+                }
+                match engine.jail().stat(&rel_path, true) {
+                    Ok(st_full) => Some(SubscribedNoteFingerprint {
+                        rel_path: st_full.rel_path,
+                        meta: Some((
+                            st_full.size,
+                            st_full.mtime_ns,
+                            st_full.content_hash.unwrap_or_default(),
+                        )),
+                    }),
+                    Err(err) if err.code == ErrorCode::NotFound => {
+                        Some(SubscribedNoteFingerprint {
+                            rel_path,
+                            meta: None,
+                        })
+                    }
+                    Err(_) => None,
+                }
+            }
+            Err(err) if err.code == ErrorCode::NotFound => Some(SubscribedNoteFingerprint {
+                rel_path,
+                meta: None,
+            }),
             Err(_) => None,
         }
     }
@@ -604,12 +646,12 @@ impl ServerHandler for ObsidianServer {
             let snap =
                 Self::run_blocking(move || server.snapshot_subscribed_uri_fingerprint(&uri_clone))
                     .await?;
-            if let Some((_, fp_opt)) = snap {
+            if let Some(fp) = snap {
                 let mut fps = self
                     .subscribed_fingerprints
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                fps.insert(uri.clone(), fp_opt);
+                fps.insert(uri.clone(), fp);
             }
         }
 
@@ -1355,9 +1397,10 @@ pub fn spawn_staleness_watcher(
                         continue;
                     }
                 };
-                let Some((rel_path, cur_fp)) = snap else {
+                let Some(cur_fp) = snap else {
                     continue;
                 };
+                let rel_path = cur_fp.rel_path.clone();
                 let changed = {
                     let mut fps = server
                         .subscribed_fingerprints

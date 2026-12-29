@@ -243,8 +243,7 @@ struct VaultIndexState {
     vector_slab: VectorSlab,
     image_files: Vec<VaultFileEntry>,
     merkle_history: MerkleHistory,
-    store_merkle_hex: String,
-    last_refresh_stats: RefreshStats,
+    index_built: bool,
     docs_hydrated: bool,
     merkle_hydrated: bool,
     vectors_hydrated: bool,
@@ -262,8 +261,7 @@ impl VaultIndexState {
             vector_slab: VectorSlab::new(model_id, dim),
             image_files: Vec::new(),
             merkle_history: MerkleHistory::new(),
-            store_merkle_hex: String::new(),
-            last_refresh_stats: RefreshStats::default(),
+            index_built: false,
             docs_hydrated: false,
             merkle_hydrated: false,
             vectors_hydrated: false,
@@ -276,15 +274,14 @@ impl VaultIndexState {
             .map(|s| s.root_hex.clone())
             .unwrap_or_default()
     }
+}
 
-    fn vault_hash(&self) -> String {
-        let file_root = self.file_vault_hash();
-        if self.store_merkle_hex.is_empty() {
-            file_root
-        } else {
-            let combined = format!("{file_root}:{}", self.store_merkle_hex);
-            blake3::hash(combined.as_bytes()).to_hex().to_string()
-        }
+fn combine_vault_hash(file_root: &str, store_merkle_hex: &str) -> String {
+    if store_merkle_hex.is_empty() {
+        file_root.to_string()
+    } else {
+        let combined = format!("{file_root}:{store_merkle_hex}");
+        blake3::hash(combined.as_bytes()).to_hex().to_string()
     }
 }
 
@@ -332,6 +329,8 @@ pub struct VaultEngine {
     refresh_lock: Mutex<()>,
     state: RwLock<Arc<VaultIndexState>>,
     store: RwLock<VaultStore>,
+    store_merkle_hex: RwLock<String>,
+    last_refresh_stats: RwLock<RefreshStats>,
     store_fingerprint: RwLock<Option<ObspFingerprint>>,
     store_degraded: RwLock<Option<String>>,
     store_notify: Arc<tokio::sync::Notify>,
@@ -420,8 +419,8 @@ impl VaultEngine {
         let mut jail = VaultJail::open(&desc.path, PathGate::default(), read_only, false)?;
         let config = ObsidianConfig::load_from_jail(&mut jail)?;
         let opened = open_store_with_backup_fallback(&jail);
-        let mut initial_state = VaultIndexState::empty("none", 0);
-        initial_state.store_merkle_hex = if opened.store.is_empty() {
+        let initial_state = VaultIndexState::empty("none", 0);
+        let initial_store_merkle_hex = if opened.store.is_empty() {
             String::new()
         } else {
             opened.store.merkle_hex()
@@ -438,6 +437,8 @@ impl VaultEngine {
             refresh_lock: Mutex::new(()),
             state: RwLock::new(Arc::new(initial_state)),
             store: RwLock::new(opened.store),
+            store_merkle_hex: RwLock::new(initial_store_merkle_hex),
+            last_refresh_stats: RwLock::new(RefreshStats::default()),
             store_fingerprint: RwLock::new(opened.fingerprint),
             store_degraded: RwLock::new(opened.degraded),
             store_notify: Arc::new(tokio::sync::Notify::new()),
@@ -498,7 +499,7 @@ impl VaultEngine {
         let dim = embedder.dim();
         let embedder_enabled = embedder.is_enabled();
         let mut initial_state = VaultIndexState::empty(&model_id, dim);
-        initial_state.store_merkle_hex = if opened.store.is_empty() {
+        let initial_store_merkle_hex = if opened.store.is_empty() {
             String::new()
         } else {
             opened.store.merkle_hex()
@@ -544,6 +545,8 @@ impl VaultEngine {
             refresh_lock: Mutex::new(()),
             state: RwLock::new(Arc::new(initial_state)),
             store: RwLock::new(opened.store),
+            store_merkle_hex: RwLock::new(initial_store_merkle_hex),
+            last_refresh_stats: RwLock::new(RefreshStats::default()),
             store_fingerprint: RwLock::new(opened.fingerprint),
             store_degraded: RwLock::new(opened.degraded),
             store_notify: Arc::new(tokio::sync::Notify::new()),
@@ -565,13 +568,21 @@ impl VaultEngine {
     fn set_store_merkle_hex(&self, next_hex: String) -> VaultResult<()> {
         {
             let mut guard = self
-                .state
+                .store_merkle_hex
                 .write()
-                .map_err(|_| VaultError::internal("index state write lock poisoned"))?;
-            Arc::make_mut(&mut *guard).store_merkle_hex = next_hex;
+                .map_err(|_| VaultError::internal("store merkle hex write lock poisoned"))?;
+            *guard = next_hex;
         }
         self.store_notify.notify_waiters();
         Ok(())
+    }
+
+    fn set_last_refresh_stats(&self, stats: RefreshStats) {
+        let mut guard = self
+            .last_refresh_stats
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = stats;
     }
 
     /// Incrementally scans the vault through `VaultJail`, reusing unchanged files by
@@ -629,11 +640,10 @@ impl VaultEngine {
         let embedder_enabled = self.embedder.is_enabled();
         let embed_dim = self.embedder.dim();
 
-        let mut new_cached_docs = prev.cached_docs.clone();
-        let prev_was_active = new_cached_docs
+        let prev_was_active = prev
+            .cached_docs
             .get(rel_path)
             .is_some_and(|d| !d.is_generated);
-        new_cached_docs.insert(rel_path.to_string(), parsed_doc.clone());
 
         // Fast path: non-generated doc whose existing chunk count is unchanged, or brand new non-generated doc.
         let prev_doc_idx = prev.path_to_doc_idx.get(rel_path).copied();
@@ -647,13 +657,15 @@ impl VaultEngine {
         {
             return self.apply_single_doc_fast(
                 prev,
-                new_cached_docs,
                 parsed_doc,
                 prev_doc_idx,
                 embedder_enabled,
                 embed_dim,
             );
         }
+
+        let mut new_cached_docs = prev.cached_docs.clone();
+        new_cached_docs.insert(rel_path.to_string(), parsed_doc);
 
         let mut reusable_vecs = collect_reusable_vecs(&prev, model_id, embed_dim, embedder_enabled);
         let merkle_history = prev.merkle_history.clone();
@@ -663,7 +675,6 @@ impl VaultEngine {
             image_files,
             reusable_vecs: &mut reusable_vecs,
             merkle_history,
-            store_merkle_hex: prev.store_merkle_hex.clone(),
             reused_files: prev.cached_docs.len().saturating_sub(1),
             reparsed_files: 1,
             files_removed: false,
@@ -708,7 +719,6 @@ impl VaultEngine {
             image_files,
             reusable_vecs: &mut reusable_vecs,
             merkle_history: prev.merkle_history.clone(),
-            store_merkle_hex: prev.store_merkle_hex.clone(),
             reused_files,
             reparsed_files: 0,
             files_removed: removed_doc,
@@ -723,7 +733,6 @@ impl VaultEngine {
     fn apply_single_doc_fast(
         &self,
         prev: Arc<VaultIndexState>,
-        new_cached_docs: FxHashMap<String, CachedParsedDoc>,
         cdoc: CachedParsedDoc,
         prev_doc_idx: Option<usize>,
         embedder_enabled: bool,
@@ -736,16 +745,21 @@ impl VaultEngine {
         let mut slab_changed = false;
 
         if !cdoc.is_generated {
-            let mut reusable_vecs =
-                collect_reusable_vecs(&prev, model_id, embed_dim, embedder_enabled);
             let mut row_vecs: Vec<(Vec<i8>, f32)> = Vec::new();
             if embedder_enabled && embed_dim > 0 {
+                let mut doc_vecs = collect_reusable_vecs_for_hashes(
+                    &prev,
+                    &cdoc.file_merkle.embed_hashes,
+                    prev_doc_idx,
+                    model_id,
+                    embed_dim,
+                );
                 let mut missing_texts = Vec::new();
                 let mut missing_hashes = Vec::new();
                 let mut seen_missing = FxHashSet::default();
                 for (local_idx, ch) in cdoc.chunks.iter().enumerate() {
                     let eh = cdoc.file_merkle.embed_hashes[local_idx];
-                    if reusable_vecs.contains_key(&eh) {
+                    if doc_vecs.contains_key(&eh) {
                         reused_chunks += 1;
                     } else if seen_missing.insert(eh) {
                         missing_hashes.push(eh);
@@ -756,10 +770,11 @@ impl VaultEngine {
                     self.embedder.as_ref(),
                     &missing_hashes,
                     &missing_texts,
-                    &mut reusable_vecs,
+                    &mut doc_vecs,
                 )?;
+                row_vecs.reserve(cdoc.file_merkle.embed_hashes.len());
                 for eh in &cdoc.file_merkle.embed_hashes {
-                    let pair = reusable_vecs.get(eh).cloned().ok_or_else(|| {
+                    let pair = doc_vecs.get(eh).cloned().ok_or_else(|| {
                         VaultError::internal("missing quantized vector after single-doc embed")
                     })?;
                     row_vecs.push(pair);
@@ -896,10 +911,12 @@ impl VaultEngine {
             reused_chunks += total_chunks.saturating_sub(cdoc.chunks.len());
         }
 
+        next.cached_docs.insert(cdoc.rel_path.clone(), cdoc);
+
         let graph_inputs: Vec<GraphDocInput> = next
             .docs
             .iter()
-            .filter_map(|d| new_cached_docs.get(&d.rel_path))
+            .filter_map(|d| next.cached_docs.get(&d.rel_path))
             .map(|c| GraphDocInput {
                 rel_path: c.rel_path.clone(),
                 kind: c.kind,
@@ -916,7 +933,7 @@ impl VaultEngine {
         next.graph = VaultGraph::build_with_attachments(&graph_inputs, &attachment_paths);
 
         let mut merkle_files: BTreeMap<String, FileMerkleMeta> = BTreeMap::new();
-        for cdoc_entry in new_cached_docs.values() {
+        for cdoc_entry in next.cached_docs.values() {
             if !cdoc_entry.is_generated {
                 merkle_files.insert(cdoc_entry.rel_path.clone(), cdoc_entry.file_merkle.clone());
             }
@@ -931,8 +948,7 @@ impl VaultEngine {
             next.merkle_history.push(snapshot);
         }
 
-        next.cached_docs = new_cached_docs;
-        next.last_refresh_stats = RefreshStats {
+        let refresh_stats = RefreshStats {
             reused_files: next.cached_docs.len().saturating_sub(1),
             reparsed_files: 1,
             reused_chunks,
@@ -956,11 +972,14 @@ impl VaultEngine {
                 && (!vectors_hydrated_before || slab_changed || reembedded_chunks > 0),
         )?;
 
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| VaultError::internal("index state write lock poisoned"))?;
-        *guard = arc_next;
+        {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| VaultError::internal("index state write lock poisoned"))?;
+            *guard = arc_next;
+        }
+        self.set_last_refresh_stats(refresh_stats);
         Ok(())
     }
 
@@ -984,11 +1003,11 @@ impl VaultEngine {
 
         // Snapshot reusable state without holding the lock across disk reads & embedding.
         let prev = self.state_arc();
-        let mut reusable_vecs = collect_reusable_vecs(&prev, model_id, embed_dim, embedder_enabled);
 
         let mut reused_files = 0_usize;
         let mut reparsed_files = 0_usize;
-        let mut new_cached_docs: FxHashMap<String, CachedParsedDoc> = FxHashMap::default();
+        let mut reused_paths: FxHashSet<String> = FxHashSet::default();
+        let mut reparsed_docs: Vec<(String, CachedParsedDoc)> = Vec::new();
         let mut image_files: Vec<VaultFileEntry> = Vec::new();
 
         for entry in walked {
@@ -1008,7 +1027,7 @@ impl VaultEngine {
                 && cached.mtime_ns == entry.mtime_ns
             {
                 reused_files += 1;
-                new_cached_docs.insert(entry.rel_path.clone(), cached.clone());
+                reused_paths.insert(entry.rel_path);
                 continue;
             }
 
@@ -1043,21 +1062,67 @@ impl VaultEngine {
             };
 
             reparsed_files += 1;
-            new_cached_docs.insert(entry.rel_path.clone(), parsed_doc);
+            reparsed_docs.push((entry.rel_path, parsed_doc));
         }
 
-        let files_removed = prev
-            .cached_docs
-            .keys()
-            .any(|p| !new_cached_docs.contains_key(p));
         let images_changed = prev.image_files != image_files;
+        let files_removed = if reparsed_files == 0 {
+            reused_paths.len() != prev.cached_docs.len()
+        } else {
+            prev.cached_docs
+                .keys()
+                .any(|p| !reused_paths.contains(p) && !reparsed_docs.iter().any(|(rp, _)| rp == p))
+        };
+
+        let vectors_ready = !embedder_enabled
+            || embed_dim == 0
+            || (prev.vectors_hydrated
+                && prev.vector_slab.dim == embed_dim
+                && prev.vector_slab.model_id == model_id);
+
+        if prev.index_built
+            && reparsed_files == 0
+            && !files_removed
+            && !images_changed
+            && prev.docs_hydrated
+            && prev.merkle_hydrated
+            && vectors_ready
+        {
+            let reused_chunks = if embedder_enabled && embed_dim > 0 {
+                prev.chunks.len()
+            } else {
+                0
+            };
+            self.set_last_refresh_stats(RefreshStats {
+                reused_files,
+                reparsed_files: 0,
+                reused_chunks,
+                reembedded_chunks: 0,
+            });
+            return Ok(());
+        }
+
+        let mut new_cached_docs: FxHashMap<String, CachedParsedDoc> =
+            FxHashMap::with_capacity_and_hasher(
+                reused_paths.len() + reparsed_docs.len(),
+                Default::default(),
+            );
+        for path in reused_paths {
+            if let Some(cached) = prev.cached_docs.get(&path) {
+                new_cached_docs.insert(path, cached.clone());
+            }
+        }
+        for (path, doc) in reparsed_docs {
+            new_cached_docs.insert(path, doc);
+        }
+
+        let mut reusable_vecs = collect_reusable_vecs(&prev, model_id, embed_dim, embedder_enabled);
 
         self.rebuild_and_swap_state(RebuildInputs {
             new_cached_docs,
             image_files,
             reusable_vecs: &mut reusable_vecs,
             merkle_history: prev.merkle_history.clone(),
-            store_merkle_hex: prev.store_merkle_hex.clone(),
             reused_files,
             reparsed_files,
             files_removed,
@@ -1238,8 +1303,7 @@ impl VaultEngine {
             vector_slab: new_slab,
             image_files: inputs.image_files,
             merkle_history,
-            store_merkle_hex: inputs.store_merkle_hex,
-            last_refresh_stats: refresh_stats,
+            index_built: true,
             docs_hydrated: true,
             merkle_hydrated: true,
             vectors_hydrated: embedder_enabled && embed_dim > 0 || inputs.prev_vectors_hydrated,
@@ -1247,11 +1311,14 @@ impl VaultEngine {
 
         self.persist_changed_caches(&new_state, docs_changed, merkle_changed, vectors_changed)?;
 
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| VaultError::internal("index state write lock poisoned"))?;
-        *guard = new_state;
+        {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| VaultError::internal("index state write lock poisoned"))?;
+            *guard = new_state;
+        }
+        self.set_last_refresh_stats(refresh_stats);
         Ok(())
     }
 
@@ -1311,7 +1378,12 @@ impl VaultEngine {
     }
 
     pub fn vault_hash(&self) -> String {
-        self.state_arc().vault_hash()
+        let file_root = self.state_arc().file_vault_hash();
+        let store_hex = self
+            .store_merkle_hex
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        combine_vault_hash(&file_root, &store_hex)
     }
 
     /// Returns the pure content-file Merkle root hash (independent of `.obsp` store state),
@@ -1328,7 +1400,10 @@ impl VaultEngine {
     }
 
     pub fn last_refresh_stats(&self) -> RefreshStats {
-        self.state_arc().last_refresh_stats
+        *self
+            .last_refresh_stats
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn search(&self, req: &SearchRequest) -> VaultResult<SearchResponse> {
@@ -1369,9 +1444,13 @@ impl VaultEngine {
             }
         }
 
+        let store_hex = self
+            .store_merkle_hex
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         VaultStats {
             vault_name: self.descriptor.name.clone(),
-            vault_hash: state.vault_hash(),
+            vault_hash: combine_vault_hash(&state.file_vault_hash(), &store_hex),
             note_count,
             excalidraw_count,
             canvas_count,
@@ -1832,53 +1911,84 @@ impl VaultEngine {
         }
 
         let _flock = self.jail.lock_store_exclusive()?;
-        let (reconciled, committed, written_files, next_hex) = {
+        let (reconciled, committed, reloaded, written_files, next_hex) = {
             let mut store = self
                 .store
                 .write()
                 .map_err(|_| VaultError::internal("store write lock poisoned"))?;
-            let mut staged = store.clone();
-            self.reload_store_if_external_change_locked(&mut staged)?;
-            let reconciled = if staged.is_empty() {
-                0
-            } else {
-                reconcile_checkboxes_into_store(&self.jail, &mut staged)?
-            };
-            if reconciled == 0 {
-                if let Ok(fp) = self.jail.obsp_file_fingerprint()
-                    && let Ok(mut fp_guard) = self.store_fingerprint.write()
-                {
-                    *fp_guard = fp;
+            let disk_fp = self.jail.obsp_file_fingerprint()?;
+            let cached_fp = *self
+                .store_fingerprint
+                .read()
+                .map_err(|_| VaultError::internal("store fingerprint lock poisoned"))?;
+            let reloaded = if disk_fp != cached_fp {
+                *store = VaultStore::open(&self.jail)?;
+                if let Ok(mut fp_guard) = self.store_fingerprint.write() {
+                    *fp_guard = disk_fp;
                 }
-                *store = staged;
-                return Ok((0, Vec::new()));
-            }
-
-            let committed = if staged.is_dirty() {
-                staged.commit(&self.jail)?
+                true
             } else {
                 false
             };
-            let written_files = if committed && (self.enable_projections || force) {
-                sync_store_projections(&self.jail, &staged)?
+
+            let changes = if store.is_empty() {
+                BTreeMap::new()
             } else {
-                Vec::new()
+                collect_pending_checkbox_reconciliations(&self.jail, &store)
             };
-            let next_hex = if staged.is_empty() {
-                String::new()
+            if changes.is_empty() {
+                let next_hex = if reloaded {
+                    if store.is_empty() {
+                        String::new()
+                    } else {
+                        store.merkle_hex()
+                    }
+                } else {
+                    String::new()
+                };
+                (0, false, reloaded, Vec::new(), next_hex)
             } else {
-                staged.merkle_hex()
-            };
-            if let Ok(fp) = self.jail.obsp_file_fingerprint()
-                && let Ok(mut fp_guard) = self.store_fingerprint.write()
-            {
-                *fp_guard = fp;
+                let mut staged = store.clone();
+                let reconciled = apply_checkbox_reconciliations(&mut staged, changes)?;
+                if reconciled == 0 {
+                    let next_hex = if reloaded {
+                        if store.is_empty() {
+                            String::new()
+                        } else {
+                            store.merkle_hex()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    (0, false, reloaded, Vec::new(), next_hex)
+                } else {
+                    let committed = if staged.is_dirty() {
+                        staged.commit(&self.jail)?
+                    } else {
+                        false
+                    };
+                    let written_files = if committed && (self.enable_projections || force) {
+                        sync_store_projections(&self.jail, &staged)?
+                    } else {
+                        Vec::new()
+                    };
+                    let next_hex = if staged.is_empty() {
+                        String::new()
+                    } else {
+                        staged.merkle_hex()
+                    };
+                    if let Ok(fp) = self.jail.obsp_file_fingerprint()
+                        && let Ok(mut fp_guard) = self.store_fingerprint.write()
+                    {
+                        *fp_guard = fp;
+                    }
+                    *store = staged;
+                    (reconciled, committed, reloaded, written_files, next_hex)
+                }
             }
-            *store = staged;
-            (reconciled, committed, written_files, next_hex)
         };
 
-        if committed {
+        if committed || reloaded {
             self.set_store_merkle_hex(next_hex)?;
         }
 
@@ -2168,7 +2278,6 @@ impl VaultEngine {
             *fp_guard = disk_fp;
         }
         self.set_store_merkle_hex(next_hex)?;
-        self.store_notify.notify_waiters();
         Ok(true)
     }
 
@@ -2223,7 +2332,6 @@ struct RebuildInputs<'a> {
     image_files: Vec<VaultFileEntry>,
     reusable_vecs: &'a mut FxHashMap<[u8; 32], (Vec<i8>, f32)>,
     merkle_history: MerkleHistory,
-    store_merkle_hex: String,
     reused_files: usize,
     reparsed_files: usize,
     files_removed: bool,
@@ -2232,6 +2340,54 @@ struct RebuildInputs<'a> {
     prev_merkle_hydrated: bool,
     prev_vectors_hydrated: bool,
     prev_slab_len: usize,
+}
+
+fn collect_reusable_vecs_for_hashes(
+    state: &VaultIndexState,
+    embed_hashes: &[[u8; 32]],
+    prev_doc_idx: Option<usize>,
+    model_id: &str,
+    embed_dim: usize,
+) -> FxHashMap<[u8; 32], (Vec<i8>, f32)> {
+    let mut vec_map: FxHashMap<[u8; 32], (Vec<i8>, f32)> = FxHashMap::default();
+    if embed_hashes.is_empty()
+        || state.vector_slab.dim != embed_dim
+        || state.vector_slab.model_id != model_id
+    {
+        return vec_map;
+    }
+
+    let needed: FxHashSet<[u8; 32]> = embed_hashes.iter().copied().collect();
+    vec_map.reserve(needed.len());
+
+    if let Some(doc_idx) = prev_doc_idx {
+        let d = &state.docs[doc_idx];
+        for idx in d.chunk_start..d.chunk_end {
+            if let Some(&eh) = state.vector_slab.embed_hashes.get(idx)
+                && needed.contains(&eh)
+                && !vec_map.contains_key(&eh)
+                && let Some(row) = state.vector_slab.row_i8(idx)
+            {
+                vec_map.insert(eh, (row.to_vec(), state.vector_slab.scales[idx]));
+            }
+        }
+    }
+
+    if vec_map.len() < needed.len() {
+        for (idx, &eh) in state.vector_slab.embed_hashes.iter().enumerate() {
+            if needed.contains(&eh)
+                && !vec_map.contains_key(&eh)
+                && let Some(row) = state.vector_slab.row_i8(idx)
+            {
+                vec_map.insert(eh, (row.to_vec(), state.vector_slab.scales[idx]));
+                if vec_map.len() == needed.len() {
+                    break;
+                }
+            }
+        }
+    }
+
+    vec_map
 }
 
 fn collect_reusable_vecs(
@@ -2286,11 +2442,10 @@ fn reminder_is_triggerable_now(rem: &ReminderRecord, now_ms: i64) -> bool {
     }
 }
 
-fn reconcile_checkboxes_into_store(jail: &VaultJail, store: &mut VaultStore) -> VaultResult<usize> {
-    if store.is_empty() {
-        return Ok(0);
-    }
-
+fn collect_pending_checkbox_reconciliations(
+    jail: &VaultJail,
+    store: &VaultStore,
+) -> BTreeMap<String, TaskStatus> {
     let mut paths = vec!["Spaces/_dashboard.md".to_string()];
     for project in store.footer().projects.values() {
         if store.is_project_effectively_archived(&project.id) {
@@ -2337,7 +2492,13 @@ fn reconcile_checkboxes_into_store(jail: &VaultJail, store: &mut VaultStore) -> 
             }
         }
     }
+    changes
+}
 
+fn apply_checkbox_reconciliations(
+    store: &mut VaultStore,
+    changes: BTreeMap<String, TaskStatus>,
+) -> VaultResult<usize> {
     let mut count = 0usize;
     for (task_id, target_status) in changes {
         match store.transition_task(
@@ -2351,6 +2512,18 @@ fn reconcile_checkboxes_into_store(jail: &VaultJail, store: &mut VaultStore) -> 
         }
     }
     Ok(count)
+}
+
+fn reconcile_checkboxes_into_store(jail: &VaultJail, store: &mut VaultStore) -> VaultResult<usize> {
+    if store.is_empty() {
+        return Ok(0);
+    }
+
+    let changes = collect_pending_checkbox_reconciliations(jail, store);
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    apply_checkbox_reconciliations(store, changes)
 }
 
 fn write_projection_if_changed(

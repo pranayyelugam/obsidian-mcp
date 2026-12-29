@@ -375,6 +375,7 @@ function extractToolResult<T>(name: string, res: Record<string, unknown>): T {
 export abstract class BaseMcpClient {
   protected state: ClientConnectionState = "disconnected";
   protected lastError: string | null = null;
+  protected intentionalStop = false;
   private readonly notificationHandlers = new Set<(ev: McpNotificationEvent) => void>();
   private readonly stateHandlers = new Set<(state: ClientConnectionState, err?: string | null) => void>();
 
@@ -384,6 +385,10 @@ export abstract class BaseMcpClient {
 
   getLastError(): string | null {
     return this.lastError;
+  }
+
+  isIntentionalStop(): boolean {
+    return this.intentionalStop;
   }
 
   getVerifiedServerKeyId(): string | null {
@@ -409,6 +414,9 @@ export abstract class BaseMcpClient {
   }
 
   protected setState(next: ClientConnectionState, err: string | null = null): void {
+    if (this.state === next && this.lastError === err) {
+      return;
+    }
     this.state = next;
     this.lastError = err;
     for (const h of this.stateHandlers) {
@@ -926,6 +934,7 @@ export class McpStdioClient extends BaseMcpClient {
 
   private async startInternal(): Promise<void> {
     await this.stop();
+    this.intentionalStop = false;
     this.setState("connecting", null);
 
     const cp = lazyNodeRequire<{
@@ -1011,13 +1020,9 @@ export class McpStdioClient extends BaseMcpClient {
       this.sendNotification("notifications/initialized", {});
       this.setState("connected", null);
 
-      for (const uri of SUBSCRIBED_URIS) {
-        try {
-          await this.request("resources/subscribe", { uri });
-        } catch {
-          // Best-effort subscription.
-        }
-      }
+      await Promise.allSettled(
+        SUBSCRIBED_URIS.map((uri) => this.request("resources/subscribe", { uri })),
+      );
     })();
 
     try {
@@ -1040,14 +1045,18 @@ export class McpStdioClient extends BaseMcpClient {
       return;
     }
 
+    let start = 0;
     let nlIndex = this.stdoutBuf.indexOf("\n");
     while (nlIndex !== -1) {
-      const line = this.stdoutBuf.slice(0, nlIndex).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(nlIndex + 1);
+      const line = this.stdoutBuf.slice(start, nlIndex).trim();
       if (line.length > 0) {
         this.handleJsonLine(line);
       }
-      nlIndex = this.stdoutBuf.indexOf("\n");
+      start = nlIndex + 1;
+      nlIndex = this.stdoutBuf.indexOf("\n", start);
+    }
+    if (start > 0) {
+      this.stdoutBuf = this.stdoutBuf.slice(start);
     }
   }
 
@@ -1154,6 +1163,7 @@ export class McpStdioClient extends BaseMcpClient {
   }
 
   async stop(): Promise<void> {
+    this.intentionalStop = true;
     const child = this.proc;
     this.proc = null;
     this.setState("disconnected", null);
@@ -1301,6 +1311,7 @@ export interface HealthIdentityVerificationResult {
 
 export class McpHttpClient extends BaseMcpClient {
   private readonly serverUrl: string;
+  private readonly parsedServerUrl: { host: string; pathname: string };
   private readonly authToken: string;
   private readonly pinnedServerPubkey: string;
   private readonly requestTimeoutMs: number;
@@ -1317,6 +1328,11 @@ export class McpHttpClient extends BaseMcpClient {
   constructor(options: McpHttpClientOptions) {
     super();
     this.serverUrl = validateRemoteServerUrl(options.serverUrl);
+    const parsed = new URL(this.serverUrl);
+    this.parsedServerUrl = {
+      host: extractHostWithoutPort(this.serverUrl),
+      pathname: parsed.pathname,
+    };
     this.authToken = options.authToken.trim();
     this.pinnedServerPubkey = (options.pinnedServerPubkey ?? "").trim().toLowerCase();
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
@@ -1373,10 +1389,14 @@ export class McpHttpClient extends BaseMcpClient {
         );
       }
 
+      const urlInfo =
+        reqUrl === this.serverUrl
+          ? this.parsedServerUrl
+          : { pathname: new URL(reqUrl).pathname, host: extractHostWithoutPort(reqUrl) };
       const msg = buildServerProofMessage(
         method,
-        new URL(reqUrl).pathname,
-        extractHostWithoutPort(reqUrl),
+        urlInfo.pathname,
+        urlInfo.host,
         nonce,
         tsStr,
         bodyBytes,
@@ -1412,10 +1432,14 @@ export class McpHttpClient extends BaseMcpClient {
         throw new Error("Invalid Ed25519 server identity proof timestamp.");
       }
 
+      const urlInfo =
+        reqUrl === this.serverUrl
+          ? this.parsedServerUrl
+          : { pathname: new URL(reqUrl).pathname, host: extractHostWithoutPort(reqUrl) };
       const msg = buildServerProofMessage(
         method,
-        new URL(reqUrl).pathname,
-        extractHostWithoutPort(reqUrl),
+        urlInfo.pathname,
+        urlInfo.host,
         nonce,
         tsStr,
         bodyBytes,
@@ -1509,6 +1533,7 @@ export class McpHttpClient extends BaseMcpClient {
   }
 
   private async startInternal(): Promise<void> {
+    this.intentionalStop = false;
     this.stopped = false;
     this.sessionId = null;
     this.verifiedServerPubkey = null;
@@ -1588,13 +1613,9 @@ export class McpHttpClient extends BaseMcpClient {
 
       this.setState("connected", null);
 
-      for (const uri of SUBSCRIBED_URIS) {
-        try {
-          await this.rpcRequest("resources/subscribe", { uri }, false);
-        } catch {
-          // Best-effort subscription.
-        }
-      }
+      await Promise.allSettled(
+        SUBSCRIBED_URIS.map((uri) => this.rpcRequest("resources/subscribe", { uri }, false)),
+      );
 
       this.openSseLoop();
     } catch (err) {
@@ -1667,18 +1688,26 @@ export class McpHttpClient extends BaseMcpClient {
           const decoder = new TextDecoder();
           let buf = "";
 
-          while (!ac.signal.aborted && !this.stopped) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
+          try {
+            while (!ac.signal.aborted && !this.stopped) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buf += decoder.decode(value, { stream: true });
 
-            let sepIdx = buf.indexOf("\n\n");
-            while (sepIdx !== -1) {
-              const rawEvent = buf.slice(0, sepIdx);
-              buf = buf.slice(sepIdx + 2);
-              this.handleSseFrame(rawEvent);
-              sepIdx = buf.indexOf("\n\n");
+              let start = 0;
+              let sepIdx = buf.indexOf("\n\n");
+              while (sepIdx !== -1) {
+                const rawEvent = buf.slice(start, sepIdx);
+                this.handleSseFrame(rawEvent);
+                start = sepIdx + 2;
+                sepIdx = buf.indexOf("\n\n", start);
+              }
+              if (start > 0) {
+                buf = buf.slice(start);
+              }
             }
+          } finally {
+            await reader.cancel().catch(() => {});
           }
         } catch {
           // WebView CORS/network restrictions on background SSE are non-fatal;
@@ -1687,7 +1716,22 @@ export class McpHttpClient extends BaseMcpClient {
         }
         attempt += 1;
         if (attempt >= 3 || ac.signal.aborted || this.stopped) break;
-        await new Promise((r) => setTimeout(r, 1000 * attempt));
+        await new Promise<void>((resolve) => {
+          if (ac.signal.aborted || this.stopped) {
+            resolve();
+            return;
+          }
+          let timer: ReturnType<typeof setTimeout>;
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          timer = setTimeout(() => {
+            ac.signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, 1000 * attempt);
+          ac.signal.addEventListener("abort", onAbort, { once: true });
+        });
       }
     })();
   }
@@ -1841,6 +1885,7 @@ export class McpHttpClient extends BaseMcpClient {
   }
 
   async stop(): Promise<void> {
+    this.intentionalStop = true;
     this.stopped = true;
     const sid = this.sessionId;
     this.sessionId = null;

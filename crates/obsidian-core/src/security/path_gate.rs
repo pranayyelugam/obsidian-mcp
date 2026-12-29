@@ -368,6 +368,31 @@ impl PathGate {
             ));
         }
 
+        if seg.is_ascii() {
+            if seg.bytes().any(|b| b == b'/' || b == b'\\' || b.is_ascii_control()) {
+                return Err(VaultError::policy_denied(
+                    "Unicode confusable separator or control character detected",
+                ));
+            }
+            if seg == "." || seg == ".." {
+                return Err(VaultError::policy_denied(
+                    "path traversal segments are forbidden",
+                ));
+            }
+            if seg.starts_with('.') {
+                return Err(VaultError::policy_denied(
+                    "hidden or dot-prefixed path segments are forbidden",
+                ));
+            }
+            if seg.ends_with('.') || seg.ends_with(' ') {
+                return Err(VaultError::policy_denied(
+                    "trailing dots or spaces in path segments are forbidden",
+                ));
+            }
+            let lower = seg.to_ascii_lowercase();
+            return Ok((seg.to_string(), lower.clone(), lower));
+        }
+
         let nfc: String = seg.nfc().collect();
         let nfkc: String = seg.nfkc().collect();
 
@@ -411,6 +436,10 @@ impl PathGate {
     }
 
     pub fn is_secret_filename(name: &str) -> bool {
+        if name.is_ascii() {
+            let lower = name.to_ascii_lowercase();
+            return Self::is_secret_lower(&lower);
+        }
         let nfc_lower: String = name.nfc().collect::<String>().to_lowercase();
         let nfkc_lower: String = name.nfkc().collect::<String>().to_lowercase();
         Self::is_secret_lower(&nfc_lower) || Self::is_secret_lower(&nfkc_lower)

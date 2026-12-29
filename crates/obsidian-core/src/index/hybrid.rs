@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use memchr::memmem;
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
@@ -433,8 +433,18 @@ pub fn execute_search(
 
     let total_candidates = ranked.len();
     let end = offset.saturating_add(limit).min(total_candidates);
-    let query_tokens = if req.include_snippets && !trimmed_query.is_empty() {
+    let query_token_regexes: Vec<Regex> = if req.include_snippets && !trimmed_query.is_empty() {
         tokenize_text(&req.query)
+            .into_iter()
+            .filter(|tok| !tok.is_empty())
+            .filter_map(|tok| {
+                RegexBuilder::new(&regex::escape(&tok))
+                    .case_insensitive(true)
+                    .size_limit(256 * 1024)
+                    .build()
+                    .ok()
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -445,7 +455,7 @@ pub fn execute_search(
         ranked[offset..end]
             .iter()
             .map(|cand| {
-                materialize_search_hit(cand, docs, chunks, &query_tokens, req.include_snippets)
+                materialize_search_hit(cand, docs, chunks, &query_token_regexes, req.include_snippets)
             })
             .collect()
     };
@@ -660,7 +670,7 @@ fn materialize_search_hit(
     cand: &RankedCandidate,
     docs: &[IndexedDocRecord],
     chunks: &[IndexedChunkRecord],
-    query_tokens: &[String],
+    query_token_regexes: &[Regex],
     include_snippets: bool,
 ) -> SearchHit {
     let doc = &docs[cand.doc_idx];
@@ -683,10 +693,10 @@ fn materialize_search_hit(
                 bounded_snippet_start(&doc.title, MAX_SNIPPET_CHARS)
             }
         } else if let Some(chunk) = chunk_opt {
-            if query_tokens.is_empty() {
+            if query_token_regexes.is_empty() {
                 bounded_snippet_start(&chunk.raw_text, MAX_SNIPPET_CHARS)
             } else {
-                snippet_around_tokens(&chunk.raw_text, query_tokens, MAX_SNIPPET_CHARS)
+                snippet_around_tokens(&chunk.raw_text, query_token_regexes, MAX_SNIPPET_CHARS)
             }
         } else {
             String::new()
@@ -1592,7 +1602,7 @@ fn bounded_snippet_start(text: &str, max_chars: usize) -> String {
     trimmed[..end_byte].to_string()
 }
 
-fn snippet_around_tokens(text: &str, query_tokens: &[String], max_chars: usize) -> String {
+fn snippet_around_tokens(text: &str, query_regexes: &[Regex], max_chars: usize) -> String {
     if text.trim().is_empty() {
         return String::new();
     }
@@ -1600,16 +1610,8 @@ fn snippet_around_tokens(text: &str, query_tokens: &[String], max_chars: usize) 
         return text.trim().to_string();
     }
 
-    for tok in query_tokens {
-        if tok.is_empty() {
-            continue;
-        }
-        if let Ok(re) = RegexBuilder::new(&regex::escape(tok))
-            .case_insensitive(true)
-            .size_limit(256 * 1024)
-            .build()
-            && let Some(m) = re.find(text)
-        {
+    for re in query_regexes {
+        if let Some(m) = re.find(text) {
             return snippet_around_byte_range(text, m.start(), m.end(), max_chars);
         }
     }

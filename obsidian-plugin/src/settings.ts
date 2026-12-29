@@ -168,7 +168,7 @@ export class ObsidianMcpSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Drag-to-resize embeds in notes")
       .setDesc(
-        "Show a drag handle on embedded Excalidraw drawings and images in Markdown notes to resize them and persist the width.",
+        "Show a drag handle on embedded Excalidraw drawings and images in notes for temporary in-view resizing (double-click handle to reset; does not modify Markdown files).",
       )
       .addToggle((toggle) =>
         toggle
@@ -176,6 +176,7 @@ export class ObsidianMcpSettingTab extends PluginSettingTab {
           .onChange(async (value) => {
             this.plugin.settings.enableEmbedDragResize = value;
             await this.plugin.saveSettings();
+            this.plugin.syncEmbedResizeEnabled();
           }),
       );
 

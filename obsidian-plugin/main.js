@@ -48,46 +48,6 @@ var import_obsidian7 = require("obsidian");
 var import_obsidian = require("obsidian");
 
 // src/embed_resize_utils.ts
-function normalizeEmbedTarget(raw) {
-  if (!raw || typeof raw !== "string") {
-    return "";
-  }
-  let s = raw.trim();
-  const hashIdx = s.indexOf("#");
-  if (hashIdx >= 0) {
-    s = s.slice(0, hashIdx);
-  }
-  try {
-    s = decodeURIComponent(s);
-  } catch {
-    s = s.replace(/%20/gi, " ");
-  }
-  s = s.replace(/\\/g, "/");
-  s = s.replace(/^(?:\.\/|\/)+/, "");
-  return s.trim().toLowerCase();
-}
-function targetsEqualOrSuffix(a, b) {
-  if (a === b) {
-    return true;
-  }
-  return a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
-}
-function embedTargetsMatch(markdownTarget, domSrc) {
-  const a = normalizeEmbedTarget(markdownTarget);
-  const b = normalizeEmbedTarget(domSrc);
-  if (!a || !b) {
-    return false;
-  }
-  if (targetsEqualOrSuffix(a, b)) {
-    return true;
-  }
-  const aNoMd = a.endsWith(".md") ? a.slice(0, -3) : a;
-  const bNoMd = b.endsWith(".md") ? b.slice(0, -3) : b;
-  if (!aNoMd || !bNoMd) {
-    return false;
-  }
-  return targetsEqualOrSuffix(aNoMd, bNoMd);
-}
 function snapResizeWidth(rawPx, minPx = 120, maxPx = 2000, step = 10) {
   const effectiveMax = Math.max(minPx, maxPx);
   if (!Number.isFinite(rawPx)) {
@@ -96,352 +56,6 @@ function snapResizeWidth(rawPx, minPx = 120, maxPx = 2000, step = 10) {
   const safeStep = step > 0 ? step : 1;
   const rounded = Math.round(rawPx / safeStep) * safeStep;
   return Math.min(effectiveMax, Math.max(minPx, rounded));
-}
-function isWidthDimensionSegment(segment) {
-  const s = segment.trim();
-  return /^\d+(?:x\d+)?$/i.test(s) || /^\d+%$/.test(s);
-}
-function isEscaped(text, index) {
-  let backslashes = 0;
-  let i = index - 1;
-  while (i >= 0 && text[i] === "\\") {
-    backslashes += 1;
-    i -= 1;
-  }
-  return backslashes % 2 === 1;
-}
-function matchFenceLine(text, lineStart) {
-  let i = lineStart;
-  while (i < text.length && (text[i] === " " || text[i] === "\t")) {
-    i += 1;
-  }
-  const ch = text[i];
-  if (ch !== "`" && ch !== "~") {
-    return null;
-  }
-  let len = 0;
-  while (i + len < text.length && text[i + len] === ch) {
-    len += 1;
-  }
-  if (len < 3) {
-    return null;
-  }
-  let lineEnd = text.indexOf(`
-`, i + len);
-  if (lineEnd < 0) {
-    lineEnd = text.length;
-  }
-  const info = text.slice(i + len, lineEnd);
-  const hasBacktickInInfo = ch === "`" && info.includes("`");
-  return { char: ch, len, lineEnd, hasBacktickInInfo };
-}
-function isClosingFenceLine(text, lineStart, fenceChar, minLen) {
-  let i = lineStart;
-  while (i < text.length && (text[i] === " " || text[i] === "\t")) {
-    i += 1;
-  }
-  let len = 0;
-  while (i + len < text.length && text[i + len] === fenceChar) {
-    len += 1;
-  }
-  if (len < minLen) {
-    return null;
-  }
-  let j = i + len;
-  while (j < text.length && (text[j] === " " || text[j] === "\t" || text[j] === "\r")) {
-    j += 1;
-  }
-  if (j === text.length || text[j] === `
-`) {
-    return j < text.length ? j + 1 : j;
-  }
-  return null;
-}
-function findInlineCodeSpanEnd(text, start, tickLen) {
-  let i = start + tickLen;
-  while (i < text.length) {
-    if (text[i] === `
-`) {
-      let next = i + 1;
-      while (next < text.length && (text[next] === " " || text[next] === "\t" || text[next] === "\r")) {
-        next += 1;
-      }
-      if (next < text.length && text[next] === `
-`) {
-        return null;
-      }
-    }
-    if (text[i] === "`") {
-      let runLen = 0;
-      while (i + runLen < text.length && text[i + runLen] === "`") {
-        runLen += 1;
-      }
-      if (runLen === tickLen) {
-        return i + runLen;
-      }
-      i += runLen;
-      continue;
-    }
-    i += 1;
-  }
-  return null;
-}
-function parseMarkdownImageAt(text, start) {
-  let i = start + 2;
-  let bracketDepth = 1;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === "\\" && i + 1 < text.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === `
-`) {
-      return null;
-    }
-    if (ch === "[") {
-      bracketDepth += 1;
-    } else if (ch === "]") {
-      bracketDepth -= 1;
-      if (bracketDepth === 0) {
-        break;
-      }
-    }
-    i += 1;
-  }
-  if (bracketDepth !== 0 || i >= text.length || text[i + 1] !== "(") {
-    return null;
-  }
-  const alt = text.slice(start + 2, i);
-  const openParen = i + 1;
-  let j = openParen + 1;
-  while (j < text.length && (text[j] === " " || text[j] === "\t")) {
-    j += 1;
-  }
-  if (j >= text.length || text[j] === `
-`) {
-    return null;
-  }
-  let destPath = "";
-  if (text[j] === "<") {
-    j += 1;
-    const destStart = j;
-    while (j < text.length && text[j] !== ">" && text[j] !== `
-`) {
-      if (text[j] === "\\" && j + 1 < text.length) {
-        j += 2;
-        continue;
-      }
-      j += 1;
-    }
-    if (j >= text.length || text[j] !== ">") {
-      return null;
-    }
-    destPath = text.slice(destStart, j);
-    j += 1;
-  } else {
-    const destStart = j;
-    let parenDepth2 = 0;
-    while (j < text.length) {
-      const ch = text[j];
-      if (ch === "\\" && j + 1 < text.length) {
-        j += 2;
-        continue;
-      }
-      if (ch === " " || ch === "\t" || ch === `
-` || ch === "\r") {
-        break;
-      }
-      if (ch === "(") {
-        parenDepth2 += 1;
-      } else if (ch === ")") {
-        if (parenDepth2 === 0) {
-          break;
-        }
-        parenDepth2 -= 1;
-      }
-      j += 1;
-    }
-    destPath = text.slice(destStart, j);
-    if (!destPath) {
-      return null;
-    }
-  }
-  let parenDepth = 1;
-  let quote = null;
-  while (j < text.length) {
-    const ch = text[j];
-    if (ch === "\\" && j + 1 < text.length) {
-      j += 2;
-      continue;
-    }
-    if (ch === `
-`) {
-      return null;
-    }
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      }
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === "(") {
-      parenDepth += 1;
-    } else if (ch === ")") {
-      parenDepth -= 1;
-      if (parenDepth === 0) {
-        const rawParenInner = text.slice(openParen + 1, j);
-        return {
-          end: j + 1,
-          alt,
-          destPath,
-          rawParenInner
-        };
-      }
-    }
-    j += 1;
-  }
-  return null;
-}
-function scanEmbedMatches(markdown, domSrc) {
-  const matches = [];
-  let i = 0;
-  let atLineStart = true;
-  while (i < markdown.length) {
-    if (atLineStart) {
-      const fence = matchFenceLine(markdown, i);
-      if (fence && !fence.hasBacktickInInfo) {
-        let scan = fence.lineEnd < markdown.length ? fence.lineEnd + 1 : markdown.length;
-        while (scan < markdown.length) {
-          const closedEnd = isClosingFenceLine(markdown, scan, fence.char, fence.len);
-          if (closedEnd !== null) {
-            scan = closedEnd;
-            break;
-          }
-          const nl = markdown.indexOf(`
-`, scan);
-          scan = nl < 0 ? markdown.length : nl + 1;
-        }
-        i = scan;
-        atLineStart = true;
-        continue;
-      }
-    }
-    const ch = markdown[i];
-    if (ch === `
-`) {
-      atLineStart = true;
-      i += 1;
-      continue;
-    }
-    atLineStart = false;
-    if (ch === "`") {
-      let tickLen = 0;
-      while (i + tickLen < markdown.length && markdown[i + tickLen] === "`") {
-        tickLen += 1;
-      }
-      const spanEnd = findInlineCodeSpanEnd(markdown, i, tickLen);
-      if (spanEnd !== null) {
-        i = spanEnd;
-        atLineStart = i > 0 && markdown[i - 1] === `
-`;
-        continue;
-      }
-      i += tickLen;
-      continue;
-    }
-    if (ch === "!" && !isEscaped(markdown, i)) {
-      if (markdown.startsWith("![[", i)) {
-        const lineEnd = markdown.indexOf(`
-`, i + 3);
-        const searchLimit = lineEnd < 0 ? markdown.length : lineEnd;
-        const closeIdx = markdown.indexOf("]]", i + 3);
-        if (closeIdx >= 0 && closeIdx < searchLimit) {
-          const inner = markdown.slice(i + 3, closeIdx);
-          const pipeIdx = inner.indexOf("|");
-          const rawTarget = pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner;
-          if (rawTarget.trim() && embedTargetsMatch(rawTarget, domSrc)) {
-            matches.push({
-              kind: "wikilink",
-              start: i,
-              end: closeIdx + 2,
-              oldSnippet: markdown.slice(i, closeIdx + 2),
-              target: rawTarget,
-              innerOrAlt: inner
-            });
-          }
-          i = closeIdx + 2;
-          continue;
-        }
-      } else if (markdown[i + 1] === "[") {
-        const parsed = parseMarkdownImageAt(markdown, i);
-        if (parsed) {
-          if (embedTargetsMatch(parsed.destPath, domSrc)) {
-            matches.push({
-              kind: "markdown",
-              start: i,
-              end: parsed.end,
-              oldSnippet: markdown.slice(i, parsed.end),
-              target: parsed.destPath,
-              innerOrAlt: parsed.alt,
-              rawParenInner: parsed.rawParenInner
-            });
-          }
-          i = parsed.end;
-          continue;
-        }
-      }
-    }
-    i += 1;
-  }
-  return matches;
-}
-function buildUpdatedWidthParts(parts, newWidthPx) {
-  const next = [...parts];
-  if (next.length > 0 && isWidthDimensionSegment(next[next.length - 1])) {
-    next.pop();
-  }
-  if (newWidthPx !== null) {
-    next.push(String(Math.round(newWidthPx)));
-  }
-  return next;
-}
-function updateEmbedWidthInMarkdown(markdown, domSrc, occurrenceIndex, newWidthPx) {
-  const matches = scanEmbedMatches(markdown, domSrc);
-  if (matches.length === 0) {
-    return null;
-  }
-  let chosen = occurrenceIndex >= 0 && occurrenceIndex < matches.length ? matches[occurrenceIndex] : undefined;
-  if (!chosen && matches.length === 1) {
-    chosen = matches[0];
-  }
-  if (!chosen) {
-    return null;
-  }
-  let newSnippet;
-  if (chosen.kind === "wikilink") {
-    const parts = chosen.innerOrAlt.split("|");
-    const pathAndSubpath = parts[0];
-    const rest = buildUpdatedWidthParts(parts.slice(1), newWidthPx);
-    newSnippet = `![[${[pathAndSubpath, ...rest].join("|")}]]`;
-  } else {
-    const altParts = chosen.innerOrAlt.split("|");
-    const updatedAlt = buildUpdatedWidthParts(altParts, newWidthPx).join("|");
-    newSnippet = `![${updatedAlt}](${chosen.rawParenInner ?? ""})`;
-  }
-  if (newSnippet === chosen.oldSnippet) {
-    return {
-      updated: markdown,
-      oldSnippet: chosen.oldSnippet,
-      newSnippet
-    };
-  }
-  const updated = markdown.slice(0, chosen.start) + newSnippet + markdown.slice(chosen.end);
-  return {
-    updated,
-    oldSnippet: chosen.oldSnippet,
-    newSnippet
-  };
 }
 
 // src/embed_resize.ts
@@ -474,11 +88,6 @@ function restoreInlineStyles(el, saved) {
   } else {
     el.style.removeProperty("height");
   }
-}
-function clearInlineWidthOverrides(el) {
-  el.style.removeProperty("width");
-  el.style.removeProperty("max-width");
-  el.style.removeProperty("height");
 }
 function isExcalidrawEmbed(embedEl) {
   const srcAttr = (embedEl.getAttribute("src") ?? "").toLowerCase();
@@ -525,61 +134,29 @@ function isResizableEmbedElement(embedEl) {
 function findVisualElement(embedEl) {
   return embedEl.querySelector("img.excalidraw-embedded-img") ?? embedEl.querySelector(".excalidraw-svg svg") ?? embedEl.querySelector(".excalidraw-svg") ?? embedEl.querySelector("img") ?? embedEl;
 }
-function extractPathFromUrl(rawSrc) {
-  const trimmed = rawSrc.trim();
-  if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("blob:")) {
-    return null;
-  }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
-    try {
-      const url = new URL(trimmed);
-      return url.pathname.replace(/^\/+/, "") || null;
-    } catch {
-      return trimmed.split(/[?#]/)[0] || null;
-    }
-  }
-  return trimmed.split(/[?#]/)[0] || null;
-}
-function resolveDomSrc(embedEl, visualEl) {
-  const embedSrc = embedEl.getAttribute("src")?.trim();
-  if (embedSrc) {
-    return embedSrc;
-  }
-  const visualFileSource = visualEl.getAttribute("filesource")?.trim();
-  if (visualFileSource) {
-    return visualFileSource;
-  }
-  const embedFileSource = embedEl.getAttribute("filesource")?.trim();
-  if (embedFileSource) {
-    return embedFileSource;
-  }
-  const imgEl = visualEl instanceof HTMLImageElement ? visualEl : embedEl.querySelector("img");
-  if (imgEl) {
-    const rawAttr = imgEl.getAttribute("src") || imgEl.src || "";
-    const parsed = extractPathFromUrl(rawAttr);
-    if (parsed) {
-      return parsed;
-    }
-  }
-  const alt = visualEl.getAttribute("alt")?.trim() || embedEl.getAttribute("alt")?.trim();
-  return alt || null;
-}
 
 class EmbedResizeController {
-  app;
   opts;
+  originalStyles = new WeakMap;
   handleEl = null;
   badgeEl = null;
   hoveredEmbed = null;
   hoveredVisual = null;
   dragSession = null;
   hoverRafId = null;
+  dragRafId = null;
+  pendingDragMove = null;
   lastPointerTarget = null;
-  committing = false;
   started = false;
-  constructor(app, opts) {
-    this.app = app;
+  constructor(opts) {
     this.opts = opts;
+  }
+  setEnabled(enabled) {
+    if (enabled) {
+      this.start();
+    } else {
+      this.destroy();
+    }
   }
   start() {
     if (this.started) {
@@ -615,10 +192,15 @@ class EmbedResizeController {
       cancelAnimationFrame(this.hoverRafId);
       this.hoverRafId = null;
     }
+    if (this.dragRafId !== null) {
+      cancelAnimationFrame(this.dragRafId);
+      this.dragRafId = null;
+    }
+    this.pendingDragMove = null;
     if (this.dragSession) {
-      restoreInlineStyles(this.dragSession.visualEl, this.dragSession.savedVisualStyles);
-      if (this.dragSession.savedEmbedStyles) {
-        restoreInlineStyles(this.dragSession.embedEl, this.dragSession.savedEmbedStyles);
+      restoreInlineStyles(this.dragSession.visualEl, this.dragSession.dragStartVisualStyles);
+      if (this.dragSession.dragStartEmbedStyles) {
+        restoreInlineStyles(this.dragSession.embedEl, this.dragSession.dragStartEmbedStyles);
       }
       this.dragSession = null;
     }
@@ -644,18 +226,33 @@ class EmbedResizeController {
   }
   onDocumentPointerMove = (ev) => {
     if (this.dragSession) {
-      this.updateDrag(ev);
+      this.pendingDragMove = { clientX: ev.clientX, altKey: ev.altKey };
+      if (this.dragRafId === null) {
+        this.dragRafId = requestAnimationFrame(() => {
+          this.dragRafId = null;
+          const move = this.pendingDragMove;
+          this.pendingDragMove = null;
+          if (move && this.dragSession) {
+            this.applyDragFrame(move.clientX, move.altKey);
+          }
+        });
+      }
       return;
     }
     this.lastPointerTarget = ev.target;
     if (this.hoverRafId === null) {
       this.hoverRafId = requestAnimationFrame(() => {
         this.hoverRafId = null;
-        this.evaluateHoverTarget(this.lastPointerTarget);
+        const target = this.lastPointerTarget;
+        this.lastPointerTarget = null;
+        this.evaluateHoverTarget(target);
       });
     }
   };
   onDocumentScroll = () => {
+    if (!this.hoveredEmbed && !this.dragSession) {
+      return;
+    }
     if (!this.dragSession) {
       this.hideHandle();
     }
@@ -667,7 +264,7 @@ class EmbedResizeController {
     this.hideHandle();
   };
   onHandlePointerDown = (ev) => {
-    if (ev.button !== 0 || !this.opts.isEnabled() || this.committing) {
+    if (ev.button !== 0 || !this.opts.isEnabled()) {
       return;
     }
     if (!this.hoveredEmbed || !this.hoveredVisual || !this.handleEl) {
@@ -681,8 +278,8 @@ class EmbedResizeController {
     const visualRect = this.hoveredVisual.getBoundingClientRect();
     const paneContainer = this.hoveredEmbed.closest(".markdown-preview-sizer, .cm-content, .markdown-preview-view, .markdown-source-view") ?? this.hoveredVisual.parentElement;
     const parentContainerWidth = paneContainer ? Math.round(paneContainer.getBoundingClientRect().width) : Math.round(visualRect.width);
-    const savedVisualStyles = captureInlineStyles(this.hoveredVisual);
-    const savedEmbedStyles = this.hoveredEmbed !== this.hoveredVisual ? captureInlineStyles(this.hoveredEmbed) : null;
+    const dragStartVisualStyles = captureInlineStyles(this.hoveredVisual);
+    const dragStartEmbedStyles = this.hoveredEmbed !== this.hoveredVisual ? captureInlineStyles(this.hoveredEmbed) : null;
     this.dragSession = {
       pointerId: ev.pointerId,
       embedEl: this.hoveredEmbed,
@@ -692,8 +289,12 @@ class EmbedResizeController {
       currentWidth: Math.round(visualRect.width),
       parentContainerWidth,
       maxWidth: Math.max(parentContainerWidth, 1600),
-      savedVisualStyles,
-      savedEmbedStyles
+      startRectLeft: visualRect.left,
+      startRectTop: visualRect.top,
+      startRectHeight: visualRect.height,
+      aspectRatio: visualRect.width > 0 ? visualRect.height / visualRect.width : 0,
+      dragStartVisualStyles,
+      dragStartEmbedStyles
     };
     document.body.classList.add("omcp-embed-resizing-active");
     this.handleEl.classList.add("is-dragging", "is-visible");
@@ -703,15 +304,33 @@ class EmbedResizeController {
     if (!this.dragSession || ev.pointerId !== this.dragSession.pointerId) {
       return;
     }
+    if (this.dragRafId !== null) {
+      cancelAnimationFrame(this.dragRafId);
+      this.dragRafId = null;
+    }
+    if (this.pendingDragMove) {
+      const move = this.pendingDragMove;
+      this.pendingDragMove = null;
+      this.applyDragFrame(move.clientX, move.altKey);
+    }
     const session = this.dragSession;
     this.finishDragVisualState(session);
-    const finalWidth = session.currentWidth;
-    if (Math.abs(finalWidth - session.startWidth) >= 4) {
-      this.commitResize(session.embedEl, session.visualEl, finalWidth, false, session.savedVisualStyles, session.savedEmbedStyles);
+    if (Math.abs(session.currentWidth - session.startWidth) >= 4) {
+      if (!this.originalStyles.has(session.visualEl)) {
+        this.originalStyles.set(session.visualEl, session.dragStartVisualStyles);
+      }
+      if (session.embedEl !== session.visualEl && session.dragStartEmbedStyles && !this.originalStyles.has(session.embedEl)) {
+        this.originalStyles.set(session.embedEl, session.dragStartEmbedStyles);
+      }
+      requestAnimationFrame(() => {
+        if (!this.dragSession && session.visualEl.isConnected && this.hoveredVisual === session.visualEl) {
+          this.positionHandle(session.visualEl.getBoundingClientRect());
+        }
+      });
     } else {
-      restoreInlineStyles(session.visualEl, session.savedVisualStyles);
-      if (session.savedEmbedStyles) {
-        restoreInlineStyles(session.embedEl, session.savedEmbedStyles);
+      restoreInlineStyles(session.visualEl, session.dragStartVisualStyles);
+      if (session.dragStartEmbedStyles) {
+        restoreInlineStyles(session.embedEl, session.dragStartEmbedStyles);
       }
     }
   };
@@ -724,23 +343,41 @@ class EmbedResizeController {
   onHandleDoubleClick = (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
-    if (!this.opts.isEnabled() || this.committing) {
+    if (!this.opts.isEnabled()) {
       return;
     }
     if (!this.hoveredEmbed || !this.hoveredVisual) {
       return;
     }
-    this.commitResize(this.hoveredEmbed, this.hoveredVisual, null, true);
+    const savedVisual = this.originalStyles.get(this.hoveredVisual);
+    if (savedVisual) {
+      restoreInlineStyles(this.hoveredVisual, savedVisual);
+      this.originalStyles.delete(this.hoveredVisual);
+    }
+    if (this.hoveredEmbed !== this.hoveredVisual) {
+      const savedEmbed = this.originalStyles.get(this.hoveredEmbed);
+      if (savedEmbed) {
+        restoreInlineStyles(this.hoveredEmbed, savedEmbed);
+        this.originalStyles.delete(this.hoveredEmbed);
+      }
+    }
+    this.positionHandle(this.hoveredVisual.getBoundingClientRect());
+    new import_obsidian.Notice("Reset embed size");
   };
   cancelDrag() {
     const session = this.dragSession;
     if (!session) {
       return;
     }
+    if (this.dragRafId !== null) {
+      cancelAnimationFrame(this.dragRafId);
+      this.dragRafId = null;
+    }
+    this.pendingDragMove = null;
     this.finishDragVisualState(session);
-    restoreInlineStyles(session.visualEl, session.savedVisualStyles);
-    if (session.savedEmbedStyles) {
-      restoreInlineStyles(session.embedEl, session.savedEmbedStyles);
+    restoreInlineStyles(session.visualEl, session.dragStartVisualStyles);
+    if (session.dragStartEmbedStyles) {
+      restoreInlineStyles(session.embedEl, session.dragStartEmbedStyles);
     }
   }
   finishDragVisualState(session) {
@@ -758,14 +395,17 @@ class EmbedResizeController {
     }
     document.body.classList.remove("omcp-embed-resizing-active");
   }
-  updateDrag(ev) {
+  applyDragFrame(clientX, altKey) {
     const session = this.dragSession;
     if (!session) {
       return;
     }
-    const rawWidth = session.startWidth + (ev.clientX - session.startX);
-    const step = ev.altKey ? 1 : 10;
+    const rawWidth = session.startWidth + (clientX - session.startX);
+    const step = altKey ? 1 : 10;
     const nextWidth = snapResizeWidth(rawWidth, 120, session.maxWidth, step);
+    if (nextWidth === session.currentWidth) {
+      return;
+    }
     session.currentWidth = nextWidth;
     session.visualEl.style.setProperty("width", `${nextWidth}px`, "important");
     session.visualEl.style.setProperty("max-width", "100%", "important");
@@ -773,7 +413,16 @@ class EmbedResizeController {
     if (session.embedEl !== session.visualEl && (session.embedEl.style.width || session.embedEl.hasAttribute("width"))) {
       session.embedEl.style.setProperty("width", `${nextWidth}px`, "important");
     }
-    const rect = session.visualEl.getBoundingClientRect();
+    const effectiveWidth = session.parentContainerWidth > 0 ? Math.min(nextWidth, session.parentContainerWidth) : nextWidth;
+    const effectiveHeight = session.aspectRatio > 0 ? effectiveWidth * session.aspectRatio : session.startRectHeight;
+    const rect = {
+      left: session.startRectLeft,
+      top: session.startRectTop,
+      right: session.startRectLeft + effectiveWidth,
+      bottom: session.startRectTop + effectiveHeight,
+      width: effectiveWidth,
+      height: effectiveHeight
+    };
     this.positionHandle(rect);
     this.updateBadge(nextWidth, rect, session.parentContainerWidth);
   }
@@ -788,6 +437,9 @@ class EmbedResizeController {
     }
     if (this.handleEl && (target === this.handleEl || this.handleEl.contains(target))) {
       if (this.hoveredVisual && this.hoveredVisual.isConnected) {
+        if (this.handleEl.classList.contains("is-visible")) {
+          return;
+        }
         this.positionHandle(this.hoveredVisual.getBoundingClientRect());
         return;
       }
@@ -805,6 +457,9 @@ class EmbedResizeController {
       return;
     }
     const visualEl = findVisualElement(embedEl);
+    if (visualEl === this.hoveredVisual && embedEl === this.hoveredEmbed && this.handleEl?.classList.contains("is-visible")) {
+      return;
+    }
     const rect = visualEl.getBoundingClientRect();
     if (rect.width < 48 || rect.height < 36) {
       this.hideHandle();
@@ -867,90 +522,6 @@ class EmbedResizeController {
     if (!this.dragSession) {
       this.hoveredEmbed = null;
       this.hoveredVisual = null;
-    }
-  }
-  resolveLeafAndFile(embedEl) {
-    let matchedFile = null;
-    let matchedContainer = null;
-    this.app.workspace.iterateAllLeaves((leaf) => {
-      if (matchedFile && matchedContainer) {
-        return;
-      }
-      const container = leaf.view?.containerEl;
-      if (container && container.contains(embedEl)) {
-        const viewWithFile = leaf.view;
-        matchedFile = viewWithFile?.file ?? null;
-        matchedContainer = embedEl.closest(VIEW_CONTAINER_SELECTOR) ?? container;
-      }
-    });
-    if (!matchedFile) {
-      matchedFile = this.app.workspace.getActiveFile();
-    }
-    if (!matchedContainer) {
-      matchedContainer = embedEl.closest(VIEW_CONTAINER_SELECTOR);
-    }
-    return { file: matchedFile, containerEl: matchedContainer };
-  }
-  computeOccurrenceIndex(containerEl, embedEl, domSrc) {
-    if (!containerEl) {
-      return 0;
-    }
-    const candidates = Array.from(containerEl.querySelectorAll(".internal-embed, .excalidraw-svg, img"));
-    let idx = 0;
-    for (const cand of candidates) {
-      if (!isResizableEmbedElement(cand)) {
-        continue;
-      }
-      const candVisual = findVisualElement(cand);
-      const candSrc = resolveDomSrc(cand, candVisual);
-      if (!candSrc || !embedTargetsMatch(candSrc, domSrc)) {
-        continue;
-      }
-      if (cand === embedEl || cand.contains(embedEl)) {
-        return idx;
-      }
-      idx += 1;
-    }
-    return 0;
-  }
-  async commitResize(embedEl, visualEl, newWidthPx, isReset, savedVisualStyles, savedEmbedStyles) {
-    this.committing = true;
-    let persisted = false;
-    try {
-      const { file, containerEl } = this.resolveLeafAndFile(embedEl);
-      if (!file) {
-        return;
-      }
-      const domSrc = resolveDomSrc(embedEl, visualEl);
-      if (!domSrc) {
-        return;
-      }
-      const occurrenceIndex = this.computeOccurrenceIndex(containerEl, embedEl, domSrc);
-      const content = await this.app.vault.read(file);
-      const res = updateEmbedWidthInMarkdown(content, domSrc, occurrenceIndex, newWidthPx);
-      if (!res) {
-        return;
-      }
-      if (res.oldSnippet !== res.newSnippet) {
-        await this.opts.persistResize(file, res.oldSnippet, res.newSnippet, res.updated);
-        persisted = true;
-        if (isReset) {
-          new import_obsidian.Notice("Reset embed width to default");
-        }
-      }
-    } finally {
-      if (isReset) {
-        clearInlineWidthOverrides(visualEl);
-        if (embedEl !== visualEl) {
-          clearInlineWidthOverrides(embedEl);
-        }
-      } else if (!persisted && savedVisualStyles) {
-        restoreInlineStyles(visualEl, savedVisualStyles);
-        if (savedEmbedStyles) {
-          restoreInlineStyles(embedEl, savedEmbedStyles);
-        }
-      }
-      this.committing = false;
     }
   }
 }
@@ -1452,22 +1023,6 @@ function collectTaskTagsWithCounts(tasks) {
     if (b.count !== a.count)
       return b.count - a.count;
     return a.tag.localeCompare(b.tag);
-  });
-}
-function filterTasksByTags(tasks, selectedTags, mode, untaggedOnly = false) {
-  if (untaggedOnly) {
-    return tasks.filter((t) => normalizeTaskTags(t.tags).length === 0);
-  }
-  const normalizedSelected = normalizeTaskTags(selectedTags);
-  if (normalizedSelected.length === 0) {
-    return tasks;
-  }
-  return tasks.filter((t) => {
-    const taskTags = new Set(normalizeTaskTags(t.tags));
-    if (mode === "all") {
-      return normalizedSelected.every((tag) => taskTags.has(tag));
-    }
-    return normalizedSelected.some((tag) => taskTags.has(tag));
   });
 }
 function computeTagTransition(currentTags, fromTag, toTag) {
@@ -2290,32 +1845,24 @@ var SHA256_K = new Uint32Array([
 function rotr(x, n) {
   return x >>> n | x << 32 - n;
 }
-function sha256Hex(bytes) {
-  const len = bytes.length;
-  const totalLen = Math.ceil((len + 9) / 64) * 64;
-  const padded = new Uint8Array(totalLen);
-  padded.set(bytes);
-  padded[len] = 128;
-  const view = new DataView(padded.buffer);
-  const bitLen = len * 8;
-  view.setUint32(totalLen - 8, Math.floor(bitLen / 4294967296), false);
-  view.setUint32(totalLen - 4, bitLen >>> 0, false);
-  let h0 = 1779033703;
-  let h1 = 3144134277;
-  let h2 = 1013904242;
-  let h3 = 2773480762;
-  let h4 = 1359893119;
-  let h5 = 2600822924;
-  let h6 = 528734635;
-  let h7 = 1541459225;
-  const w = new Int32Array(64);
-  for (let offset = 0;offset < totalLen; offset += 64) {
+function processSha256Blocks(view, byteLength, state, w) {
+  let h0 = state[0];
+  let h1 = state[1];
+  let h2 = state[2];
+  let h3 = state[3];
+  let h4 = state[4];
+  let h5 = state[5];
+  let h6 = state[6];
+  let h7 = state[7];
+  for (let offset = 0;offset < byteLength; offset += 64) {
     for (let i = 0;i < 16; i++) {
       w[i] = view.getInt32(offset + i * 4, false);
     }
     for (let i = 16;i < 64; i++) {
-      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ w[i - 15] >>> 3;
-      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ w[i - 2] >>> 10;
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
+      const s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ w15 >>> 3;
+      const s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ w2 >>> 10;
       w[i] = w[i - 16] + s0 + w[i - 7] + s1 | 0;
     }
     let a = h0;
@@ -2351,7 +1898,50 @@ function sha256Hex(bytes) {
     h6 = h6 + g | 0;
     h7 = h7 + h | 0;
   }
-  return [h0, h1, h2, h3, h4, h5, h6, h7].map((word) => (word >>> 0).toString(16).padStart(8, "0")).join("");
+  state[0] = h0;
+  state[1] = h1;
+  state[2] = h2;
+  state[3] = h3;
+  state[4] = h4;
+  state[5] = h5;
+  state[6] = h6;
+  state[7] = h7;
+}
+function sha256Hex(bytes) {
+  const len = bytes.length;
+  const fullBlockEnd = len & ~63;
+  const rem = len - fullBlockEnd;
+  const tailLen = rem + 9 <= 64 ? 64 : 128;
+  const tail = new Uint8Array(tailLen);
+  if (rem > 0) {
+    tail.set(bytes.subarray(fullBlockEnd));
+  }
+  tail[rem] = 128;
+  const tailView = new DataView(tail.buffer);
+  const bitLen = len * 8;
+  tailView.setUint32(tailLen - 8, Math.floor(bitLen / 4294967296), false);
+  tailView.setUint32(tailLen - 4, bitLen >>> 0, false);
+  const state = new Int32Array([
+    1779033703,
+    3144134277,
+    1013904242,
+    2773480762,
+    1359893119,
+    2600822924,
+    528734635,
+    1541459225
+  ]);
+  const w = new Int32Array(64);
+  if (fullBlockEnd > 0) {
+    const srcView = new DataView(bytes.buffer, bytes.byteOffset, fullBlockEnd);
+    processSha256Blocks(srcView, fullBlockEnd, state, w);
+  }
+  processSha256Blocks(tailView, tailLen, state, w);
+  let hex = "";
+  for (let i = 0;i < 8; i++) {
+    hex += (state[i] >>> 0).toString(16).padStart(8, "0");
+  }
+  return hex;
 }
 var TEXT_EXTENSIONS = [".md", ".canvas", ".base", ".excalidraw"];
 var MEDIA_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf"];
@@ -2468,7 +2058,7 @@ function createObsidianMirrorFs(adapter, manifestPath) {
       if (lastSlash > 0) {
         await ensureDirHierarchy(manifestPath.slice(0, lastSlash));
       }
-      await rawAdapter.write(manifestPath, JSON.stringify(manifest, null, 2));
+      await rawAdapter.write(manifestPath, JSON.stringify(manifest));
     }
   };
 }
@@ -2542,6 +2132,22 @@ async function ensureParentDirs(fs, relPath, createdDirs, inFlightDirs) {
     await pending;
   }
 }
+async function runBoundedPool(items, concurrency, worker) {
+  if (items.length === 0) {
+    return;
+  }
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) {
+        break;
+      }
+      await worker(items[idx]);
+    }
+  }));
+}
 async function pullVaultMirror(client, fs, options) {
   const startMs = Date.now();
   const nowMs = options.nowMs ?? Date.now();
@@ -2610,21 +2216,27 @@ async function pullVaultMirror(client, fs, options) {
   }
   if (!usedDelta) {
     mode = "tree";
-    const remoteTree = await fetchFullRemoteTree(client, options.includeMedia);
-    try {
-      const c = await client.vaultChanges();
-      newFileMerkleHash = c.changes?.current_hash ?? "";
-    } catch {
-      newFileMerkleHash = "";
-    }
+    const [remoteTree, changesRes] = await Promise.all([
+      fetchFullRemoteTree(client, options.includeMedia),
+      client.vaultChanges().catch(() => null)
+    ]);
+    newFileMerkleHash = changesRes?.changes?.current_hash ?? "";
+    const maybeUnchanged = [];
     for (const [relPath, entry] of remoteTree.entries()) {
       const prev = hasOwn(nextFiles, relPath) ? nextFiles[relPath] : undefined;
-      if (!options.forceFull && prev && prev.remoteMtimeMs >= 0 && prev.remoteSize === entry.size && prev.remoteMtimeMs === entry.mtime_ms && await fs.exists(relPath)) {
-        unchanged += 1;
+      if (!options.forceFull && prev && prev.remoteMtimeMs >= 0 && prev.remoteSize === entry.size && prev.remoteMtimeMs === entry.mtime_ms) {
+        maybeUnchanged.push({ relPath, size: entry.size, mtimeMs: entry.mtime_ms });
       } else {
         toPull.push({ relPath, size: entry.size, mtimeMs: entry.mtime_ms });
       }
     }
+    await runBoundedPool(maybeUnchanged, 16, async (item) => {
+      if (await fs.exists(item.relPath)) {
+        unchanged += 1;
+      } else {
+        toPull.push(item);
+      }
+    });
     for (const relPath of Object.keys(nextFiles)) {
       if (!remoteTree.has(relPath)) {
         toDelete.push(relPath);
@@ -2638,81 +2250,69 @@ async function pullVaultMirror(client, fs, options) {
   const errors = [];
   let pulled = 0;
   let adopted = 0;
-  let nextIdx = 0;
   let done = 0;
   const total = toPull.length;
-  const runWorker = async () => {
-    while (true) {
-      const idx = nextIdx++;
-      if (idx >= toPull.length) {
-        break;
+  await runBoundedPool(toPull, concurrency, async (item) => {
+    try {
+      const res = await client.readVaultFileResource(item.relPath);
+      if (res.bytes.byteLength > MAX_MIRROR_FILE_BYTES) {
+        throw new Error(`File exceeds max mirror size (${MAX_MIRROR_FILE_BYTES} bytes)`);
       }
-      const item = toPull[idx];
-      try {
-        const res = await client.readVaultFileResource(item.relPath);
-        if (res.bytes.byteLength > MAX_MIRROR_FILE_BYTES) {
-          throw new Error(`File exceeds max mirror size (${MAX_MIRROR_FILE_BYTES} bytes)`);
-        }
-        const remoteSha = sha256Hex(res.bytes);
-        const prev = hasOwn(nextFiles, item.relPath) ? nextFiles[item.relPath] : undefined;
-        if (await fs.exists(item.relPath)) {
-          const localBytes = await fs.readBinary(item.relPath);
-          const localSha = sha256Hex(localBytes);
-          if (localSha === remoteSha) {
-            adopted += 1;
-          } else if (prev && localSha === prev.sha256) {
-            await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
-            await fs.writeBinary(item.relPath, res.bytes);
-            pulled += 1;
-          } else {
-            let suffixIdx = 0;
-            let backupPath = buildConflictCopyPath(item.relPath, nowMs, suffixIdx);
-            while (await fs.exists(backupPath)) {
-              suffixIdx += 1;
-              backupPath = buildConflictCopyPath(item.relPath, nowMs, suffixIdx);
-            }
-            await ensureParentDirs(fs, backupPath, createdDirs, inFlightDirs);
-            await fs.writeBinary(backupPath, localBytes);
-            await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
-            await fs.writeBinary(item.relPath, res.bytes);
-            pulled += 1;
-            conflicts.push({
-              path: item.relPath,
-              backupPath,
-              reason: "preserved-local-edit"
-            });
-          }
-        } else {
+      const remoteSha = sha256Hex(res.bytes);
+      const prev = hasOwn(nextFiles, item.relPath) ? nextFiles[item.relPath] : undefined;
+      if (await fs.exists(item.relPath)) {
+        const localBytes = await fs.readBinary(item.relPath);
+        const localSha = sha256Hex(localBytes);
+        if (localSha === remoteSha) {
+          adopted += 1;
+        } else if (prev && localSha === prev.sha256) {
           await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
           await fs.writeBinary(item.relPath, res.bytes);
           pulled += 1;
+        } else {
+          let suffixIdx = 0;
+          let backupPath = buildConflictCopyPath(item.relPath, nowMs, suffixIdx);
+          while (await fs.exists(backupPath)) {
+            suffixIdx += 1;
+            backupPath = buildConflictCopyPath(item.relPath, nowMs, suffixIdx);
+          }
+          await ensureParentDirs(fs, backupPath, createdDirs, inFlightDirs);
+          await fs.writeBinary(backupPath, localBytes);
+          await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
+          await fs.writeBinary(item.relPath, res.bytes);
+          pulled += 1;
+          conflicts.push({
+            path: item.relPath,
+            backupPath,
+            reason: "preserved-local-edit"
+          });
         }
-        nextFiles[item.relPath] = {
-          sha256: remoteSha,
-          remoteSize: item.size >= 0 ? item.size : res.bytes.byteLength,
-          remoteMtimeMs: item.mtimeMs,
-          syncedAtMs: nowMs
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        errors.push({ path: item.relPath, message });
-      } finally {
-        done += 1;
-        options.onProgress?.(done, total);
+      } else {
+        await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
+        await fs.writeBinary(item.relPath, res.bytes);
+        pulled += 1;
       }
+      nextFiles[item.relPath] = {
+        sha256: remoteSha,
+        remoteSize: item.size >= 0 ? item.size : res.bytes.byteLength,
+        remoteMtimeMs: item.mtimeMs,
+        syncedAtMs: nowMs
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      errors.push({ path: item.relPath, message });
+    } finally {
+      done += 1;
+      options.onProgress?.(done, total);
     }
-  };
-  if (toPull.length > 0) {
-    const workerCount = Math.min(concurrency, toPull.length);
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-  }
+  });
   let deleted = 0;
   if (options.deleteRemovedFiles) {
-    for (const relPath of toDelete) {
+    await runBoundedPool(toDelete, 8, async (relPath) => {
       try {
         const prev = hasOwn(nextFiles, relPath) ? nextFiles[relPath] : undefined;
         if (!prev) {
-          continue;
+          return;
         }
         if (await fs.exists(relPath)) {
           const localSha = sha256Hex(await fs.readBinary(relPath));
@@ -2734,7 +2334,7 @@ async function pullVaultMirror(client, fs, options) {
         const message = err instanceof Error ? err.message : String(err);
         errors.push({ path: relPath, message });
       }
-    }
+    });
   }
   const canAdvanceHashes = errors.length === 0;
   const updatedManifest = {
@@ -2762,23 +2362,6 @@ async function pullVaultMirror(client, fs, options) {
     fileMerkleHash: newFileMerkleHash,
     durationMs: Date.now() - startMs
   };
-}
-async function recordMirroredLocalWrite(fs, relPath, bytes, newVaultHash) {
-  const manifest = await fs.readManifest();
-  if (!manifest) {
-    return;
-  }
-  const nowMs = Date.now();
-  manifest.files[relPath] = {
-    sha256: sha256Hex(bytes),
-    remoteSize: bytes.byteLength,
-    remoteMtimeMs: nowMs,
-    syncedAtMs: nowMs
-  };
-  if (newVaultHash && newVaultHash.trim().length > 0) {
-    manifest.lastVaultHash = newVaultHash.trim();
-  }
-  await fs.writeManifest(manifest);
 }
 
 // src/crypto.ts
@@ -3088,6 +2671,8 @@ function leBytesToBigInt(bytes) {
   }
   return res;
 }
+var PUBKEY_POINT_CACHE_MAX = 16;
+var pubkeyPointCache = new Map;
 function verifyEd25519(publicKeyBytes, message, signatureBytes) {
   try {
     if (!(publicKeyBytes instanceof Uint8Array) || !(message instanceof Uint8Array) || !(signatureBytes instanceof Uint8Array)) {
@@ -3102,9 +2687,24 @@ function verifyEd25519(publicKeyBytes, message, signatureBytes) {
     if (S >= L) {
       return false;
     }
-    const A = decompressPoint(publicKeyBytes);
-    if (!A)
-      return false;
+    const pubkeyHex = bytesToHex(publicKeyBytes);
+    let A = pubkeyPointCache.get(pubkeyHex);
+    if (A) {
+      pubkeyPointCache.delete(pubkeyHex);
+      pubkeyPointCache.set(pubkeyHex, A);
+    } else {
+      const decompressed = decompressPoint(publicKeyBytes);
+      if (!decompressed)
+        return false;
+      A = decompressed;
+      if (pubkeyPointCache.size >= PUBKEY_POINT_CACHE_MAX) {
+        const oldestKey = pubkeyPointCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          pubkeyPointCache.delete(oldestKey);
+        }
+      }
+      pubkeyPointCache.set(pubkeyHex, A);
+    }
     const R = decompressPoint(rBytes);
     if (!R)
       return false;
@@ -3211,6 +2811,7 @@ function extractToolResult(name, res) {
 class BaseMcpClient {
   state = "disconnected";
   lastError = null;
+  intentionalStop = false;
   notificationHandlers = new Set;
   stateHandlers = new Set;
   getState() {
@@ -3218,6 +2819,9 @@ class BaseMcpClient {
   }
   getLastError() {
     return this.lastError;
+  }
+  isIntentionalStop() {
+    return this.intentionalStop;
   }
   getVerifiedServerKeyId() {
     return null;
@@ -3237,6 +2841,9 @@ class BaseMcpClient {
     return () => this.stateHandlers.delete(handler);
   }
   setState(next, err = null) {
+    if (this.state === next && this.lastError === err) {
+      return;
+    }
     this.state = next;
     this.lastError = err;
     for (const h of this.stateHandlers) {
@@ -3566,6 +3173,7 @@ class McpStdioClient extends BaseMcpClient {
   }
   async startInternal() {
     await this.stop();
+    this.intentionalStop = false;
     this.setState("connecting", null);
     const cp = lazyNodeRequire("child_process");
     const fsMod = lazyNodeRequire("fs");
@@ -3629,11 +3237,7 @@ class McpStdioClient extends BaseMcpClient {
       });
       this.sendNotification("notifications/initialized", {});
       this.setState("connected", null);
-      for (const uri of SUBSCRIBED_URIS) {
-        try {
-          await this.request("resources/subscribe", { uri });
-        } catch {}
-      }
+      await Promise.allSettled(SUBSCRIBED_URIS.map((uri) => this.request("resources/subscribe", { uri })));
     })();
     try {
       await Promise.race([initFlow, spawnFailed]);
@@ -3653,16 +3257,20 @@ class McpStdioClient extends BaseMcpClient {
       this.setState("error", "MCP response exceeded 16 MiB buffer limit");
       return;
     }
+    let start = 0;
     let nlIndex = this.stdoutBuf.indexOf(`
 `);
     while (nlIndex !== -1) {
-      const line = this.stdoutBuf.slice(0, nlIndex).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(nlIndex + 1);
+      const line = this.stdoutBuf.slice(start, nlIndex).trim();
       if (line.length > 0) {
         this.handleJsonLine(line);
       }
+      start = nlIndex + 1;
       nlIndex = this.stdoutBuf.indexOf(`
-`);
+`, start);
+    }
+    if (start > 0) {
+      this.stdoutBuf = this.stdoutBuf.slice(start);
     }
   }
   handleJsonLine(line) {
@@ -3753,6 +3361,7 @@ class McpStdioClient extends BaseMcpClient {
     return this.request("resources/read", { uri });
   }
   async stop() {
+    this.intentionalStop = true;
     const child = this.proc;
     this.proc = null;
     this.setState("disconnected", null);
@@ -3832,6 +3441,7 @@ var PROOF_ENCODER = new TextEncoder;
 
 class McpHttpClient extends BaseMcpClient {
   serverUrl;
+  parsedServerUrl;
   authToken;
   pinnedServerPubkey;
   requestTimeoutMs;
@@ -3847,6 +3457,11 @@ class McpHttpClient extends BaseMcpClient {
   constructor(options) {
     super();
     this.serverUrl = validateRemoteServerUrl(options.serverUrl);
+    const parsed = new URL(this.serverUrl);
+    this.parsedServerUrl = {
+      host: extractHostWithoutPort(this.serverUrl),
+      pathname: parsed.pathname
+    };
     this.authToken = options.authToken.trim();
     this.pinnedServerPubkey = (options.pinnedServerPubkey ?? "").trim().toLowerCase();
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30000;
@@ -3881,7 +3496,8 @@ class McpHttpClient extends BaseMcpClient {
       if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > MAX_SERVER_PROOF_SKEW_SECS) {
         throw new Error("SERVER IDENTITY MISMATCH: server Ed25519 proof timestamp outside +/-120s window.");
       }
-      const msg = buildServerProofMessage(method, new URL(reqUrl).pathname, extractHostWithoutPort(reqUrl), nonce, tsStr, bodyBytes);
+      const urlInfo = reqUrl === this.serverUrl ? this.parsedServerUrl : { pathname: new URL(reqUrl).pathname, host: extractHostWithoutPort(reqUrl) };
+      const msg = buildServerProofMessage(method, urlInfo.pathname, urlInfo.host, nonce, tsStr, bodyBytes);
       let validSig = false;
       try {
         validSig = verifyEd25519(hexToBytes(pubkeyLower), msg, hexToBytes(proofHex));
@@ -3907,7 +3523,8 @@ class McpHttpClient extends BaseMcpClient {
       if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > MAX_SERVER_PROOF_SKEW_SECS) {
         throw new Error("Invalid Ed25519 server identity proof timestamp.");
       }
-      const msg = buildServerProofMessage(method, new URL(reqUrl).pathname, extractHostWithoutPort(reqUrl), nonce, tsStr, bodyBytes);
+      const urlInfo = reqUrl === this.serverUrl ? this.parsedServerUrl : { pathname: new URL(reqUrl).pathname, host: extractHostWithoutPort(reqUrl) };
+      const msg = buildServerProofMessage(method, urlInfo.pathname, urlInfo.host, nonce, tsStr, bodyBytes);
       let validSig = false;
       try {
         validSig = verifyEd25519(hexToBytes(pubkeyLower), msg, hexToBytes(proofHex));
@@ -3979,6 +3596,7 @@ class McpHttpClient extends BaseMcpClient {
     return this.startPromise;
   }
   async startInternal() {
+    this.intentionalStop = false;
     this.stopped = false;
     this.sessionId = null;
     this.verifiedServerPubkey = null;
@@ -4050,11 +3668,7 @@ class McpHttpClient extends BaseMcpClient {
         })
       });
       this.setState("connected", null);
-      for (const uri of SUBSCRIBED_URIS) {
-        try {
-          await this.rpcRequest("resources/subscribe", { uri }, false);
-        } catch {}
-      }
+      await Promise.allSettled(SUBSCRIBED_URIS.map((uri) => this.rpcRequest("resources/subscribe", { uri }, false)));
       this.openSseLoop();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -4114,22 +3728,30 @@ class McpHttpClient extends BaseMcpClient {
           const reader = resp.body.getReader();
           const decoder = new TextDecoder;
           let buf = "";
-          while (!ac.signal.aborted && !this.stopped) {
-            const { done, value } = await reader.read();
-            if (done)
-              break;
-            buf += decoder.decode(value, { stream: true });
-            let sepIdx = buf.indexOf(`
+          try {
+            while (!ac.signal.aborted && !this.stopped) {
+              const { done, value } = await reader.read();
+              if (done)
+                break;
+              buf += decoder.decode(value, { stream: true });
+              let start = 0;
+              let sepIdx = buf.indexOf(`
 
 `);
-            while (sepIdx !== -1) {
-              const rawEvent = buf.slice(0, sepIdx);
-              buf = buf.slice(sepIdx + 2);
-              this.handleSseFrame(rawEvent);
-              sepIdx = buf.indexOf(`
+              while (sepIdx !== -1) {
+                const rawEvent = buf.slice(start, sepIdx);
+                this.handleSseFrame(rawEvent);
+                start = sepIdx + 2;
+                sepIdx = buf.indexOf(`
 
-`);
+`, start);
+              }
+              if (start > 0) {
+                buf = buf.slice(start);
+              }
             }
+          } finally {
+            await reader.cancel().catch(() => {});
           }
         } catch {
           if (ac.signal.aborted || this.stopped)
@@ -4138,7 +3760,22 @@ class McpHttpClient extends BaseMcpClient {
         attempt += 1;
         if (attempt >= 3 || ac.signal.aborted || this.stopped)
           break;
-        await new Promise((r) => setTimeout(r, 1000 * attempt));
+        await new Promise((resolve) => {
+          if (ac.signal.aborted || this.stopped) {
+            resolve();
+            return;
+          }
+          let timer;
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          timer = setTimeout(() => {
+            ac.signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, 1000 * attempt);
+          ac.signal.addEventListener("abort", onAbort, { once: true });
+        });
       }
     })();
   }
@@ -4269,6 +3906,7 @@ class McpHttpClient extends BaseMcpClient {
     return this.rpcRequest("resources/read", { uri });
   }
   async stop() {
+    this.intentionalStop = true;
     this.stopped = true;
     const sid = this.sessionId;
     this.sessionId = null;
@@ -4367,9 +4005,10 @@ class ObsidianMcpSettingTab extends import_obsidian3.PluginSettingTab {
       this.plugin.settings.refreshOnExternalChange = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian3.Setting(containerEl).setName("Drag-to-resize embeds in notes").setDesc("Show a drag handle on embedded Excalidraw drawings and images in Markdown notes to resize them and persist the width.").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableEmbedDragResize).onChange(async (value) => {
+    new import_obsidian3.Setting(containerEl).setName("Drag-to-resize embeds in notes").setDesc("Show a drag handle on embedded Excalidraw drawings and images in notes for temporary in-view resizing (double-click handle to reset; does not modify Markdown files).").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableEmbedDragResize).onChange(async (value) => {
       this.plugin.settings.enableEmbedDragResize = value;
       await this.plugin.saveSettings();
+      this.plugin.syncEmbedResizeEnabled();
     }));
     if (import_obsidian3.Platform.isDesktopApp) {
       const detailsEl = containerEl.createEl("details", { cls: "omcp-remote-details" });
@@ -4513,6 +4152,8 @@ class WorkspaceDashboardView extends import_obsidian4.ItemView {
   searchTotal = 0;
   searchUsedSemantic = false;
   searchDebounce = null;
+  searchRequestSeq = 0;
+  activeTimerBindings = [];
   selectedProjectId = "";
   projectBrief = null;
   expandedScratchpads = new Map;
@@ -4545,6 +4186,9 @@ class WorkspaceDashboardView extends import_obsidian4.ItemView {
       clearTimeout(this.searchDebounce);
       this.searchDebounce = null;
     }
+    this.searchRequestSeq++;
+    this.activeTimerBindings = [];
+    this.expandedScratchpads.clear();
     this.contentEl.empty();
   }
   async refresh() {
@@ -4552,15 +4196,28 @@ class WorkspaceDashboardView extends import_obsidian4.ItemView {
       return;
     this.isLoading = true;
     this.errorMessage = null;
+    this.expandedScratchpads.clear();
     try {
       const client = await this.plugin.ensureClient();
-      const [overviewRes, storeRes, briefingRes, spacesRes, projectsRes, remindersRes] = await Promise.all([
+      const preselectedProjectId = this.selectedProjectId;
+      const preselectedProject = preselectedProjectId ? this.projects.find((p) => p.id === preselectedProjectId) : undefined;
+      const preselectedBriefPromise = preselectedProjectId ? client.projectBrief({ project: preselectedProjectId, space: preselectedProject?.space_id }).catch(() => null) : Promise.resolve(null);
+      const [
+        overviewRes,
+        storeRes,
+        briefingRes,
+        spacesRes,
+        projectsRes,
+        remindersRes,
+        preselectedBriefRes
+      ] = await Promise.all([
         client.vaultStats(),
         client.storeStats(),
         client.dailyBriefing(),
         client.listSpaces(false),
         client.listProjects({ include_archived: false }),
-        client.listReminders(100)
+        client.listReminders(100),
+        preselectedBriefPromise
       ]);
       this.vaultStats = overviewRes.stats ?? null;
       if (this.vaultStats?.vault_name) {
@@ -4577,12 +4234,18 @@ class WorkspaceDashboardView extends import_obsidian4.ItemView {
       if (this.selectedProjectId) {
         const match = this.projects.find((p) => p.id === this.selectedProjectId);
         if (match) {
-          const briefRes = await client.projectBrief({ project: match.id, space: match.space_id });
-          this.projectBrief = briefRes.brief ?? null;
+          if (preselectedProjectId === match.id && preselectedBriefRes) {
+            this.projectBrief = preselectedBriefRes.brief ?? null;
+          } else {
+            const briefRes = await client.projectBrief({ project: match.id, space: match.space_id });
+            this.projectBrief = briefRes.brief ?? null;
+          }
         } else {
           this.selectedProjectId = "";
           this.projectBrief = null;
         }
+      } else {
+        this.projectBrief = null;
       }
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
@@ -4592,19 +4255,21 @@ class WorkspaceDashboardView extends import_obsidian4.ItemView {
     }
   }
   tickActiveTimers() {
+    if (this.activeTab !== "today" || this.activeTimerBindings.length === 0) {
+      return;
+    }
     const now = Date.now();
-    const els = this.contentEl.querySelectorAll("[data-dash-timer-task-id]");
-    els.forEach((el) => {
-      const taskId = el.getAttribute("data-dash-timer-task-id");
-      if (!taskId)
-        return;
-      const task = this.briefing?.in_progress_tasks.find((t) => t.id === taskId);
-      if (!task)
-        return;
+    for (const { task, el } of this.activeTimerBindings) {
       el.textContent = `⏱ ${formatDurationSecs(effectiveActiveSecs(task, now))}`;
-    });
+    }
   }
   render() {
+    if (this.searchDebounce) {
+      clearTimeout(this.searchDebounce);
+      this.searchDebounce = null;
+    }
+    this.searchRequestSeq++;
+    this.activeTimerBindings = [];
     const root = this.contentEl;
     root.empty();
     root.addClass("omcp-root", "omcp-dashboard-root");
@@ -4700,6 +4365,7 @@ class WorkspaceDashboardView extends import_obsidian4.ItemView {
     }
   }
   renderTodayTab(container) {
+    this.activeTimerBindings = [];
     const grid = container.createDiv({ cls: "omcp-two-col" });
     const left = grid.createDiv({ cls: "omcp-panel" });
     const right = grid.createDiv({ cls: "omcp-panel" });
@@ -4719,6 +4385,7 @@ class WorkspaceDashboardView extends import_obsidian4.ItemView {
           text: `⏱ ${formatDurationSecs(effectiveActiveSecs(task, nowMs))}`
         });
         timer.setAttr("data-dash-timer-task-id", task.id);
+        this.activeTimerBindings.push({ task, el: timer });
         const acts = row.createDiv({ cls: "omcp-row-actions" });
         const pauseBtn = acts.createEl("button", { cls: "omcp-btn-xs", text: "Pause" });
         pauseBtn.addEventListener("click", () => {
@@ -4833,6 +4500,7 @@ class WorkspaceDashboardView extends import_obsidian4.ItemView {
     searchBtn.addEventListener("click", () => triggerSearch(true));
   }
   async executeSearch(resultsEl) {
+    const reqSeq = ++this.searchRequestSeq;
     if (!this.searchQuery.trim() && !this.searchFolder) {
       this.searchHits = [];
       this.searchTotal = 0;
@@ -4847,11 +4515,17 @@ class WorkspaceDashboardView extends import_obsidian4.ItemView {
         folder: this.searchFolder || undefined,
         limit: 30
       });
+      if (reqSeq !== this.searchRequestSeq) {
+        return;
+      }
       this.searchHits = res.hits;
       this.searchTotal = res.total_candidates;
       this.searchUsedSemantic = res.used_semantic;
       this.renderSearchResults(resultsEl);
     } catch (err) {
+      if (reqSeq !== this.searchRequestSeq) {
+        return;
+      }
       resultsEl.empty();
       resultsEl.createDiv({
         cls: "omcp-error-banner",
@@ -5204,12 +4878,18 @@ class GraphExplorerView extends import_obsidian5.ItemView {
   graphData = null;
   layoutNodes = [];
   layoutEdges = [];
+  topHubIds = new Set;
+  adjacency = new Map;
+  edgeBindings = [];
+  nodeBindings = [];
   baseViewBox = { x: -320, y: -210, width: 640, height: 420 };
   pan = { x: 0, y: 0, scale: 1 };
   hoveredId = null;
   selectedId = null;
   errorMessage = null;
   isLoading = false;
+  panRafId = null;
+  filterDebounceTimer = null;
   constructor(leaf, plugin) {
     super(leaf);
     this.plugin = plugin;
@@ -5241,6 +4921,16 @@ class GraphExplorerView extends import_obsidian5.ItemView {
     await this.refresh();
   }
   async onClose() {
+    if (this.panRafId !== null) {
+      window.cancelAnimationFrame(this.panRafId);
+      this.panRafId = null;
+    }
+    if (this.filterDebounceTimer !== null) {
+      clearTimeout(this.filterDebounceTimer);
+      this.filterDebounceTimer = null;
+    }
+    this.edgeBindings = [];
+    this.nodeBindings = [];
     this.contentEl.empty();
   }
   async refresh() {
@@ -5282,6 +4972,8 @@ class GraphExplorerView extends import_obsidian5.ItemView {
   rebuildLayout() {
     this.layoutNodes = [];
     this.layoutEdges = [];
+    this.topHubIds.clear();
+    this.adjacency.clear();
     this.pan = { x: 0, y: 0, scale: 1 };
     if (!this.graphData)
       return;
@@ -5320,8 +5012,33 @@ class GraphExplorerView extends import_obsidian5.ItemView {
     this.layoutNodes = res.nodes;
     this.layoutEdges = res.edges;
     this.baseViewBox = res.viewBox;
+    this.topHubIds = new Set([...this.layoutNodes].sort((a, b) => (b.total_degree ?? 0) - (a.total_degree ?? 0)).slice(0, 8).map((n) => n.id));
+    for (const e of this.layoutEdges) {
+      let fromSet = this.adjacency.get(e.from);
+      if (!fromSet) {
+        fromSet = new Set;
+        this.adjacency.set(e.from, fromSet);
+      }
+      fromSet.add(e.to);
+      let toSet = this.adjacency.get(e.to);
+      if (!toSet) {
+        toSet = new Set;
+        this.adjacency.set(e.to, toSet);
+      }
+      toSet.add(e.from);
+    }
   }
   render() {
+    if (this.panRafId !== null) {
+      window.cancelAnimationFrame(this.panRafId);
+      this.panRafId = null;
+    }
+    if (this.filterDebounceTimer !== null) {
+      clearTimeout(this.filterDebounceTimer);
+      this.filterDebounceTimer = null;
+    }
+    this.edgeBindings = [];
+    this.nodeBindings = [];
     const root = this.contentEl;
     root.empty();
     root.addClass("omcp-root", "omcp-graph-root");
@@ -5410,7 +5127,13 @@ class GraphExplorerView extends import_obsidian5.ItemView {
       this.renderListMode(body);
       filterInput.addEventListener("input", () => {
         this.filterText = filterInput.value;
-        this.renderListMode(body);
+        if (this.filterDebounceTimer !== null) {
+          clearTimeout(this.filterDebounceTimer);
+        }
+        this.filterDebounceTimer = setTimeout(() => {
+          this.filterDebounceTimer = null;
+          this.renderListMode(body);
+        }, 100);
       });
       zoomInBtn.disabled = true;
       zoomOutBtn.disabled = true;
@@ -5422,31 +5145,37 @@ class GraphExplorerView extends import_obsidian5.ItemView {
     const svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("class", "omcp-graph-svg");
     canvasWrap.appendChild(svg);
-    const drawAll = () => {
-      this.drawSvg(svg);
-      this.renderNodeSidebar(sidebar);
-    };
+    this.buildSvgScene(svg, sidebar);
+    this.applyViewBox(svg);
+    this.updateSvgVisualState();
+    this.renderNodeSidebar(sidebar);
     filterInput.addEventListener("input", () => {
       this.filterText = filterInput.value;
-      drawAll();
+      if (this.filterDebounceTimer !== null) {
+        clearTimeout(this.filterDebounceTimer);
+      }
+      this.filterDebounceTimer = setTimeout(() => {
+        this.filterDebounceTimer = null;
+        this.updateSvgVisualState();
+      }, 100);
     });
     zoomInBtn.addEventListener("click", () => {
       this.pan.scale = Math.min(4, this.pan.scale * 1.25);
-      this.drawSvg(svg);
+      this.applyViewBox(svg);
     });
     zoomOutBtn.addEventListener("click", () => {
       this.pan.scale = Math.max(0.25, this.pan.scale / 1.25);
-      this.drawSvg(svg);
+      this.applyViewBox(svg);
     });
     fitBtn.addEventListener("click", () => {
       this.pan = { x: 0, y: 0, scale: 1 };
-      this.drawSvg(svg);
+      this.applyViewBox(svg);
     });
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
       const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
       this.pan.scale = Math.max(0.25, Math.min(4, this.pan.scale * factor));
-      this.drawSvg(svg);
+      this.applyViewBox(svg);
     });
     let dragging = false;
     let dragStart = { x: 0, y: 0 };
@@ -5464,36 +5193,39 @@ class GraphExplorerView extends import_obsidian5.ItemView {
       dragStart = { x: ev.clientX, y: ev.clientY };
       this.pan.x += dx;
       this.pan.y += dy;
-      this.drawSvg(svg);
+      if (this.panRafId === null) {
+        this.panRafId = window.requestAnimationFrame(() => {
+          this.panRafId = null;
+          this.applyViewBox(svg);
+        });
+      }
     });
     const stopDrag = () => {
+      if (!dragging)
+        return;
       dragging = false;
+      if (this.panRafId !== null) {
+        window.cancelAnimationFrame(this.panRafId);
+        this.panRafId = null;
+        this.applyViewBox(svg);
+      }
     };
     svg.addEventListener("mouseup", stopDrag);
     svg.addEventListener("mouseleave", stopDrag);
-    drawAll();
   }
-  drawSvg(svg) {
-    while (svg.firstChild)
-      svg.removeChild(svg.firstChild);
+  applyViewBox(svg) {
     const vw = this.baseViewBox.width / this.pan.scale;
     const vh = this.baseViewBox.height / this.pan.scale;
     const cx = this.baseViewBox.x + this.baseViewBox.width / 2 - this.pan.x;
     const cy = this.baseViewBox.y + this.baseViewBox.height / 2 - this.pan.y;
     svg.setAttribute("viewBox", `${cx - vw / 2} ${cy - vh / 2} ${vw} ${vh}`);
-    const q = this.filterText.trim().toLowerCase();
+  }
+  buildSvgScene(svg, sidebar) {
+    while (svg.firstChild)
+      svg.removeChild(svg.firstChild);
+    this.edgeBindings = [];
+    this.nodeBindings = [];
     const byId = new Map(this.layoutNodes.map((n) => [n.id, n]));
-    const focus = this.hoveredId || this.selectedId;
-    const neighbors = new Set;
-    if (focus) {
-      neighbors.add(focus);
-      for (const e of this.layoutEdges) {
-        if (e.from === focus)
-          neighbors.add(e.to);
-        if (e.to === focus)
-          neighbors.add(e.from);
-      }
-    }
     const svgEl = (tag, attrs) => {
       const el = document.createElementNS(SVG_NS, tag);
       for (const [k, v] of Object.entries(attrs)) {
@@ -5506,25 +5238,22 @@ class GraphExplorerView extends import_obsidian5.ItemView {
       const b = byId.get(e.to);
       if (!a || !b)
         continue;
-      const highlight = Boolean(focus && (e.from === focus || e.to === focus));
-      svg.appendChild(svgEl("line", {
+      const line = svgEl("line", {
         x1: a.x.toFixed(1),
         y1: a.y.toFixed(1),
         x2: b.x.toFixed(1),
         y2: b.y.toFixed(1),
-        class: highlight ? "omcp-edge omcp-edge-active" : "omcp-edge",
-        "stroke-opacity": focus ? highlight ? "0.95" : "0.18" : "0.45"
-      }));
+        class: "omcp-edge",
+        "stroke-opacity": "0.45"
+      });
+      svg.appendChild(line);
+      this.edgeBindings.push({ edge: e, el: line });
     }
-    const topHubIds = new Set([...this.layoutNodes].sort((a, b) => (b.total_degree ?? 0) - (a.total_degree ?? 0)).slice(0, 8).map((n) => n.id));
     for (const n of this.layoutNodes) {
-      const matchesFilter = !q || n.id.toLowerCase().includes(q);
-      const dimmed = Boolean(focus && !neighbors.has(n.id) || q && !matchesFilter);
       const radius = Math.max(6, Math.min(18, 6 + Math.sqrt(n.total_degree ?? 1) * 1.9));
-      const isCenter = n.hop === 0 || n.id === this.selectedId;
       const g = svgEl("g", {
-        class: isCenter ? "omcp-node omcp-node-selected" : "omcp-node",
-        opacity: dimmed ? "0.25" : "1"
+        class: "omcp-node",
+        opacity: "1"
       });
       const circle = svgEl("circle", {
         cx: n.x.toFixed(1),
@@ -5533,41 +5262,58 @@ class GraphExplorerView extends import_obsidian5.ItemView {
         class: n.hop === 0 ? "omcp-node-circle omcp-node-center" : "omcp-node-circle"
       });
       g.appendChild(circle);
-      const showLabel = n.id === this.hoveredId || n.id === this.selectedId || n.hop === 0 || topHubIds.has(n.id) || Boolean(q) && matchesFilter;
-      if (showLabel) {
-        const label = svgEl("text", {
-          x: n.x.toFixed(1),
-          y: (n.y - radius - 5).toFixed(1),
-          "text-anchor": "middle",
-          class: "omcp-node-label"
-        });
-        label.textContent = n.label ?? n.id;
-        g.appendChild(label);
-      }
+      const labelEl = svgEl("text", {
+        x: n.x.toFixed(1),
+        y: (n.y - radius - 5).toFixed(1),
+        "text-anchor": "middle",
+        class: "omcp-node-label"
+      });
+      labelEl.textContent = n.label ?? n.id;
+      labelEl.style.display = "none";
+      g.appendChild(labelEl);
       g.addEventListener("mouseenter", () => {
         if (this.hoveredId !== n.id) {
           this.hoveredId = n.id;
-          this.drawSvg(svg);
+          this.updateSvgVisualState();
         }
       });
       g.addEventListener("mouseleave", () => {
         if (this.hoveredId === n.id) {
           this.hoveredId = null;
-          this.drawSvg(svg);
+          this.updateSvgVisualState();
         }
       });
       g.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.selectedId = n.id;
-        this.drawSvg(svg);
-        const sidebarEl = this.contentEl.querySelector(".omcp-graph-sidebar");
-        if (sidebarEl)
-          this.renderNodeSidebar(sidebarEl);
+        this.updateSvgVisualState();
+        this.renderNodeSidebar(sidebar);
       });
       g.addEventListener("dblclick", () => {
         this.app.workspace.openLinkText(n.id, "", false);
       });
       svg.appendChild(g);
+      this.nodeBindings.push({ node: n, g, labelEl });
+    }
+  }
+  updateSvgVisualState() {
+    const q = this.filterText.trim().toLowerCase();
+    const focus = this.hoveredId || this.selectedId;
+    const neighbors = focus ? this.adjacency.get(focus) : undefined;
+    for (const { edge, el } of this.edgeBindings) {
+      const highlight = Boolean(focus && (edge.from === focus || edge.to === focus));
+      el.setAttribute("class", highlight ? "omcp-edge omcp-edge-active" : "omcp-edge");
+      el.setAttribute("stroke-opacity", focus ? highlight ? "0.95" : "0.18" : "0.45");
+    }
+    for (const { node, g, labelEl } of this.nodeBindings) {
+      const matchesFilter = !q || node.id.toLowerCase().includes(q);
+      const inNeighborhood = !focus || node.id === focus || Boolean(neighbors?.has(node.id));
+      const dimmed = !inNeighborhood || Boolean(q) && !matchesFilter;
+      const isSelected = node.hop === 0 || node.id === this.selectedId;
+      g.setAttribute("class", isSelected ? "omcp-node omcp-node-selected" : "omcp-node");
+      g.setAttribute("opacity", dimmed ? "0.25" : "1");
+      const showLabel = node.id === this.hoveredId || node.id === this.selectedId || node.hop === 0 || this.topHubIds.has(node.id) || Boolean(q) && matchesFilter;
+      labelEl.style.display = showLabel ? "" : "none";
     }
   }
   renderNodeSidebar(sidebar) {
@@ -5693,6 +5439,9 @@ class KanbanBoardView extends import_obsidian6.ItemView {
   spaces = [];
   projects = [];
   tasks = [];
+  taskIndex = new Map;
+  activeTimerBindings = [];
+  searchDebounceTimer = null;
   draggedTaskId = null;
   draggedSourceTag = null;
   isLoading = false;
@@ -5732,6 +5481,11 @@ class KanbanBoardView extends import_obsidian6.ItemView {
     await this.refresh();
   }
   async onClose() {
+    if (this.searchDebounceTimer !== null) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = null;
+    }
+    this.activeTimerBindings = [];
     this.contentEl.empty();
   }
   async refresh() {
@@ -5750,12 +5504,25 @@ class KanbanBoardView extends import_obsidian6.ItemView {
       this.spaces = spacesRes.spaces ?? [];
       this.projects = projectsRes.projects ?? [];
       this.tasks = tasksRes.tasks ?? [];
+      this.rebuildTaskIndex();
       this.normalizeFilters();
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       this.isLoading = false;
       this.render();
+    }
+  }
+  rebuildTaskIndex() {
+    this.taskIndex.clear();
+    for (const t of this.tasks) {
+      const normalizedTags = normalizeTaskTags(t.tags);
+      const haystack = `${t.title} ${t.description ?? ""} ${t.note_ref ?? ""} ${t.tags.join(" ")}`.toLowerCase();
+      this.taskIndex.set(t.id, {
+        haystack,
+        normalizedTags,
+        normalizedTagSet: new Set(normalizedTags)
+      });
     }
   }
   normalizeFilters() {
@@ -5805,18 +5572,13 @@ class KanbanBoardView extends import_obsidian6.ItemView {
     this.render();
   }
   tickActiveTimers() {
+    if (this.activeTimerBindings.length === 0) {
+      return;
+    }
     const now = Date.now();
-    const els = this.contentEl.querySelectorAll("[data-timer-task-id]");
-    els.forEach((el) => {
-      const taskId = el.getAttribute("data-timer-task-id");
-      if (!taskId)
-        return;
-      const task = this.tasks.find((t) => t.id === taskId);
-      if (!task)
-        return;
-      const textEl = el.querySelector(".omcp-timer-text") ?? el;
+    for (const { task, textEl } of this.activeTimerBindings) {
       textEl.textContent = formatDurationSecs(effectiveActiveSecs(task, now));
-    });
+    }
   }
   spaceProjectScopedTasks() {
     return this.tasks.filter((t) => {
@@ -5833,7 +5595,10 @@ class KanbanBoardView extends import_obsidian6.ItemView {
   }
   filteredTasks() {
     const q = this.filter.search.trim().toLowerCase();
-    const base = this.tasks.filter((t) => {
+    const selectedTags = this.filter.tags;
+    const hasTagFilter = !this.filter.untaggedOnly && selectedTags.length > 0;
+    const matchAll = this.filter.tagMatch === "all";
+    return this.tasks.filter((t) => {
       if (t.deleted)
         return false;
       if (!this.filter.showCancelled && t.status === "cancelled")
@@ -5844,14 +5609,37 @@ class KanbanBoardView extends import_obsidian6.ItemView {
         return false;
       if (this.filter.priority && t.priority !== this.filter.priority)
         return false;
+      const indexed = this.taskIndex.get(t.id);
       if (q) {
-        const hay = `${t.title} ${t.description ?? ""} ${t.note_ref ?? ""} ${t.tags.join(" ")}`.toLowerCase();
+        const hay = indexed ? indexed.haystack : `${t.title} ${t.description ?? ""} ${t.note_ref ?? ""} ${t.tags.join(" ")}`.toLowerCase();
         if (!hay.includes(q))
           return false;
       }
+      if (this.filter.untaggedOnly) {
+        const tagCount = indexed ? indexed.normalizedTags.length : normalizeTaskTags(t.tags).length;
+        if (tagCount !== 0)
+          return false;
+      } else if (hasTagFilter) {
+        const tagSet = indexed ? indexed.normalizedTagSet : new Set(normalizeTaskTags(t.tags));
+        if (matchAll) {
+          for (const tag of selectedTags) {
+            if (!tagSet.has(tag))
+              return false;
+          }
+        } else {
+          let anyMatch = false;
+          for (const tag of selectedTags) {
+            if (tagSet.has(tag)) {
+              anyMatch = true;
+              break;
+            }
+          }
+          if (!anyMatch)
+            return false;
+        }
+      }
       return true;
     });
-    return filterTasksByTags(base, this.filter.tags, this.filter.tagMatch, this.filter.untaggedOnly);
   }
   captureScrollState(boardEl) {
     const board = boardEl ?? this.contentEl.querySelector(".omcp-board");
@@ -5873,19 +5661,31 @@ class KanbanBoardView extends import_obsidian6.ItemView {
   }
   restoreScrollState(boardEl, state) {
     boardEl.scrollLeft = state.boardScrollLeft;
+    if (state.columnScrollTops.size === 0)
+      return;
+    const colByKey = new Map;
+    boardEl.querySelectorAll(".omcp-col[data-col-key]").forEach((col) => {
+      const colKey = col.getAttribute("data-col-key");
+      if (colKey) {
+        colByKey.set(colKey, col);
+      }
+    });
     for (const [colKey, scrollTop] of state.columnScrollTops) {
-      const cols = boardEl.querySelectorAll(".omcp-col[data-col-key]");
-      cols.forEach((col) => {
-        if (col.getAttribute("data-col-key") === colKey) {
-          const listEl = col.querySelector(".omcp-col-list");
-          if (listEl) {
-            listEl.scrollTop = scrollTop;
-          }
-        }
-      });
+      const col = colByKey.get(colKey);
+      if (!col)
+        continue;
+      const listEl = col.querySelector(".omcp-col-list");
+      if (listEl) {
+        listEl.scrollTop = scrollTop;
+      }
     }
   }
   render() {
+    if (this.searchDebounceTimer !== null) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = null;
+    }
+    this.activeTimerBindings = [];
     const root = this.contentEl;
     const savedScroll = this.captureScrollState();
     root.empty();
@@ -6104,16 +5904,23 @@ class KanbanBoardView extends import_obsidian6.ItemView {
     compactBtn.addEventListener("click", () => setDensity("compact"));
     searchInput.addEventListener("input", () => {
       this.filter.search = searchInput.value;
-      countBadge.textContent = this.formatTaskCountText(this.filteredTasks().length);
-      clearBtn.toggleClass("is-hidden", !this.hasActiveFilters());
-      this.renderColumns(boardEl, spaceById, projectLabels);
+      if (this.searchDebounceTimer !== null) {
+        clearTimeout(this.searchDebounceTimer);
+      }
+      this.searchDebounceTimer = setTimeout(() => {
+        this.searchDebounceTimer = null;
+        const visible = this.filteredTasks();
+        countBadge.textContent = this.formatTaskCountText(visible.length);
+        clearBtn.toggleClass("is-hidden", !this.hasActiveFilters());
+        this.renderColumns(boardEl, spaceById, projectLabels, visible);
+      }, 120);
     });
-    this.renderColumns(boardEl, spaceById, projectLabels, savedScroll);
+    this.renderColumns(boardEl, spaceById, projectLabels, visibleTasks, savedScroll);
   }
   renderTagBar(root) {
     const scopedTasks = this.spaceProjectScopedTasks();
     const tagCounts = collectTaskTagsWithCounts(scopedTasks);
-    const untaggedCount = scopedTasks.filter((t) => normalizeTaskTags(t.tags).length === 0).length;
+    const untaggedCount = scopedTasks.filter((t) => (this.taskIndex.get(t.id)?.normalizedTags.length ?? normalizeTaskTags(t.tags).length) === 0).length;
     const countByTag = new Map(tagCounts.map((item) => [item.tag, item.count]));
     const displayTags = [...tagCounts];
     for (const activeTag of this.filter.tags) {
@@ -6195,10 +6002,10 @@ class KanbanBoardView extends import_obsidian6.ItemView {
       });
     }
   }
-  renderColumns(boardEl, spaceById, projectLabels, preservedScroll) {
+  renderColumns(boardEl, spaceById, projectLabels, visible, preservedScroll) {
     const scrollState = preservedScroll ?? this.captureScrollState(boardEl);
+    this.activeTimerBindings = [];
     boardEl.empty();
-    const visible = this.filteredTasks();
     const nowMs = Date.now();
     if (this.groupBy === "tag") {
       this.renderTagColumns(boardEl, visible, spaceById, projectLabels, nowMs);
@@ -6265,24 +6072,48 @@ class KanbanBoardView extends import_obsidian6.ItemView {
   }
   renderTagColumns(boardEl, visible, spaceById, projectLabels, nowMs) {
     const sortTagGroup = (tasks) => {
-      const active = sortKanbanTasks(tasks.filter((t) => t.status !== "done" && t.status !== "cancelled"), "todo");
-      const completed = sortKanbanTasks(tasks.filter((t) => t.status === "done" || t.status === "cancelled"), "done");
-      return [...active, ...completed];
+      const active = [];
+      const completed = [];
+      for (const t of tasks) {
+        if (t.status === "done" || t.status === "cancelled") {
+          completed.push(t);
+        } else {
+          active.push(t);
+        }
+      }
+      return [...sortKanbanTasks(active, "todo"), ...sortKanbanTasks(completed, "done")];
     };
-    const visibleTagCounts = collectTaskTagsWithCounts(visible);
+    const tasksByTag = new Map;
+    const untaggedTasks = [];
+    for (const t of visible) {
+      const tags = this.taskIndex.get(t.id)?.normalizedTags ?? normalizeTaskTags(t.tags);
+      if (tags.length === 0) {
+        untaggedTasks.push(t);
+      } else {
+        for (const tag of tags) {
+          let bucket = tasksByTag.get(tag);
+          if (!bucket) {
+            bucket = [];
+            tasksByTag.set(tag, bucket);
+          }
+          bucket.push(t);
+        }
+      }
+    }
     let tagNames;
     if (this.filter.untaggedOnly) {
       tagNames = [];
     } else if (this.filter.tags.length > 0) {
-      const countsMap = new Map(visibleTagCounts.map((item) => [item.tag, item.count]));
       tagNames = [...this.filter.tags].sort((a, b) => {
-        const diff = (countsMap.get(b) ?? 0) - (countsMap.get(a) ?? 0);
+        const diff = (tasksByTag.get(b)?.length ?? 0) - (tasksByTag.get(a)?.length ?? 0);
         return diff !== 0 ? diff : a.localeCompare(b);
       });
     } else {
-      tagNames = visibleTagCounts.map((item) => item.tag);
+      tagNames = Array.from(tasksByTag.keys()).sort((a, b) => {
+        const diff = (tasksByTag.get(b)?.length ?? 0) - (tasksByTag.get(a)?.length ?? 0);
+        return diff !== 0 ? diff : a.localeCompare(b);
+      });
     }
-    const untaggedTasks = visible.filter((t) => normalizeTaskTags(t.tags).length === 0);
     const includeUntagged = this.filter.untaggedOnly || this.filter.tags.length === 0 && (untaggedTasks.length > 0 || tagNames.length === 0);
     const tagColumns = tagNames.map((tag) => ({
       key: `tag:${tag}`,
@@ -6290,7 +6121,7 @@ class KanbanBoardView extends import_obsidian6.ItemView {
       label: `#${tag}`,
       icon: "tag",
       cls: "omcp-col-tag",
-      tasks: sortTagGroup(visible.filter((t) => normalizeTaskTags(t.tags).includes(tag)))
+      tasks: sortTagGroup(tasksByTag.get(tag) ?? [])
     }));
     if (includeUntagged) {
       tagColumns.push({
@@ -6519,7 +6350,13 @@ class KanbanBoardView extends import_obsidian6.ItemView {
         const clockIcon = timerEl.createSpan({ cls: "omcp-timer-icon" });
         import_obsidian6.setIcon(clockIcon, "clock");
       }
-      timerEl.createSpan({ cls: "omcp-timer-text", text: formatDurationSecs(activeSecs) });
+      const textEl = timerEl.createSpan({
+        cls: "omcp-timer-text",
+        text: formatDurationSecs(activeSecs)
+      });
+      if (task.status === "in_progress") {
+        this.activeTimerBindings.push({ task, textEl });
+      }
     }
     card.createDiv({
       cls: "omcp-card-title",
@@ -6570,7 +6407,8 @@ class KanbanBoardView extends import_obsidian6.ItemView {
         this.app.workspace.openLinkText(task.note_ref, "", false);
       });
     }
-    const { visible: visibleTags, overflow: overflowTags } = partitionVisibleTags(normalizeTaskTags(task.tags), 3);
+    const taskTags = this.taskIndex.get(task.id)?.normalizedTags ?? normalizeTaskTags(task.tags);
+    const { visible: visibleTags, overflow: overflowTags } = partitionVisibleTags(taskTags, 3);
     for (const tag of visibleTags) {
       const isTagActive = !this.filter.untaggedOnly && this.filter.tags.includes(tag);
       const tagBtn = metaRow.createEl("button", {
@@ -6759,8 +6597,15 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
   connectedVaultName = null;
   refreshDebounceTimer = null;
   mirrorDebounceTimer = null;
+  reconnectTimer = null;
+  workspaceIndicatorsRafId = null;
+  lastStatusBarInputKey = null;
+  lastStatusBarRenderKey = null;
+  lastSidebarCardSig = null;
+  lastBodyModeSig = null;
   mirrorInProgress = false;
   reconnectAttempts = 0;
+  reconnecting = false;
   unloading = false;
   embedResizeController = null;
   async onload() {
@@ -6873,13 +6718,12 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
       this.refreshMirrorSummaryCache();
       this.updateWorkspaceIndicators();
     });
-    this.registerEvent(this.app.workspace.on("layout-change", () => this.updateWorkspaceIndicators()));
-    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.updateWorkspaceIndicators()));
-    this.embedResizeController = new EmbedResizeController(this.app, {
-      isEnabled: () => this.settings.enableEmbedDragResize,
-      persistResize: (file, oldSnippet, newSnippet, updatedContent) => this.persistEmbedResize(file, oldSnippet, newSnippet, updatedContent)
+    this.registerEvent(this.app.workspace.on("layout-change", () => this.scheduleWorkspaceIndicatorsUpdate()));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.scheduleWorkspaceIndicatorsUpdate()));
+    this.embedResizeController = new EmbedResizeController({
+      isEnabled: () => this.settings.enableEmbedDragResize
     });
-    this.embedResizeController.start();
+    this.syncEmbedResizeEnabled();
     this.ensureClient().then(() => this.syncActiveTimerStatus()).then(() => {
       if (this.shouldAutoPullMirror()) {
         this.pullOfflineMirror({ quiet: true });
@@ -6890,7 +6734,16 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
   }
   onunload() {
     this.unloading = true;
+    this.clearReconnectTimer();
+    if (this.workspaceIndicatorsRafId !== null) {
+      cancelAnimationFrame(this.workspaceIndicatorsRafId);
+      this.workspaceIndicatorsRafId = null;
+    }
     document.body.classList.remove("omcp-mode-remote", "omcp-mode-local", "omcp-mode-offline");
+    this.lastBodyModeSig = null;
+    this.lastSidebarCardSig = null;
+    this.lastStatusBarInputKey = null;
+    this.lastStatusBarRenderKey = null;
     if (this.sidebarCardEl) {
       this.sidebarCardEl.remove();
       this.sidebarCardEl = null;
@@ -6925,7 +6778,10 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
   async saveSettings() {
     await this.saveData(this.settings);
     this.updateStatusBar();
-    this.updateWorkspaceIndicators();
+    this.scheduleWorkspaceIndicatorsUpdate();
+  }
+  syncEmbedResizeEnabled() {
+    this.embedResizeController?.setEnabled(this.settings.enableEmbedDragResize);
   }
   getVaultBasePath() {
     const adapter = this.app.vault.adapter;
@@ -7057,14 +6913,26 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
     this.updateWorkspaceIndicators();
   }
   async reconnectClient() {
+    this.reconnecting = true;
+    this.clearReconnectTimer();
     this.connectedVaultName = null;
-    if (this.client) {
-      await this.client.stop();
-      this.client = null;
+    try {
+      if (this.client) {
+        await this.client.stop();
+        this.client = null;
+      }
+      this.reconnectAttempts = 0;
+      this.updateStatusBar();
+      return await this.ensureClient();
+    } finally {
+      this.reconnecting = false;
     }
-    this.reconnectAttempts = 0;
-    this.updateStatusBar();
-    return this.ensureClient();
+  }
+  clearReconnectTimer() {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
   }
   createClient() {
     const useRemote = !import_obsidian7.Platform.isDesktopApp || this.settings.connectionMode === "remote";
@@ -7080,12 +6948,14 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
     });
     client.onStateChange((state) => {
       this.updateStatusBar();
-      this.updateWorkspaceIndicators();
-      if (state === "disconnected" && !this.unloading && this.reconnectAttempts < 3) {
+      this.scheduleWorkspaceIndicatorsUpdate();
+      if (state === "disconnected" && !this.unloading && !this.reconnecting && !client.isIntentionalStop() && this.reconnectAttempts < 3) {
         this.reconnectAttempts += 1;
         const delayMs = 800 * this.reconnectAttempts;
-        setTimeout(() => {
-          if (!this.unloading && this.client === client && client.getState() === "disconnected") {
+        this.clearReconnectTimer();
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (!this.unloading && !this.reconnecting && this.client === client && client.getState() === "disconnected") {
             client.start().then(() => this.syncActiveTimerStatus()).catch(() => {});
           }
         }, delayMs);
@@ -7142,18 +7012,20 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
     }, 300);
   }
   async refreshAllViews() {
-    await this.syncActiveTimerStatus();
     const leaves = [
       ...this.app.workspace.getLeavesOfType(VIEW_TYPE_KANBAN),
       ...this.app.workspace.getLeavesOfType(VIEW_TYPE_DASHBOARD),
       ...this.app.workspace.getLeavesOfType(VIEW_TYPE_GRAPH)
     ];
-    await Promise.all(leaves.map(async (leaf) => {
-      const view = leaf.view;
-      if (view instanceof KanbanBoardView || view instanceof WorkspaceDashboardView || view instanceof GraphExplorerView) {
-        await view.refresh();
-      }
-    }));
+    await Promise.all([
+      this.syncActiveTimerStatus(),
+      ...leaves.map(async (leaf) => {
+        const view = leaf.view;
+        if (view instanceof KanbanBoardView || view instanceof WorkspaceDashboardView || view instanceof GraphExplorerView) {
+          await view.refresh();
+        }
+      })
+    ]);
   }
   async syncActiveTimerStatus() {
     if (!this.client || this.client.getState() !== "connected") {
@@ -7181,23 +7053,57 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
     if (!this.statusBarEl)
       return;
     const state = this.client?.getState() ?? "disconnected";
+    const hasRunningTimer = !this.mirrorInProgress && state === "connected" && this.activeTask !== null;
+    const mode = this.isRemoteMode() ? "remote" : "local";
+    const vaultName = this.connectedVaultName ?? (mode === "local" ? this.app.vault.getName() : "");
+    const keyId = this.client?.getVerifiedServerKeyId() ?? "";
+    const pinned = this.client?.isServerIdentityPinned() ? "1" : "0";
+    if (!hasRunningTimer) {
+      const inputKey = `${mode}|${this.settings.remoteUrl}|${state}|${vaultName}|${keyId}|${pinned}|${this.mirrorInProgress ? "1" : "0"}`;
+      if (this.lastStatusBarInputKey === inputKey) {
+        return;
+      }
+      this.lastStatusBarInputKey = inputKey;
+    } else {
+      this.lastStatusBarInputKey = null;
+    }
     const summary = this.getConnectionSummary();
+    let text;
     if (this.mirrorInProgress) {
-      this.statusBarEl.setText("⬇ Syncing offline mirror...");
+      text = "⬇ Syncing offline mirror...";
     } else if (state === "connected" && this.activeTask) {
       const secs = effectiveActiveSecs(this.activeTask, Date.now());
       const suffix = summary.mode === "remote" ? `Remote (${summary.shortHost})` : "Local";
-      this.statusBarEl.setText(`⏱ ${this.activeTask.title} (${formatDurationSecs(secs)}) · ${suffix}`);
+      text = `⏱ ${this.activeTask.title} (${formatDurationSecs(secs)}) · ${suffix}`;
     } else {
-      this.statusBarEl.setText(summary.statusBarText);
+      text = summary.statusBarText;
     }
+    const renderKey = `${text}|${summary.tooltip}|${summary.mode}`;
+    if (this.lastStatusBarRenderKey === renderKey) {
+      return;
+    }
+    this.lastStatusBarRenderKey = renderKey;
+    this.statusBarEl.setText(text);
     this.statusBarEl.setAttr("title", summary.tooltip);
     this.statusBarEl.toggleClass("omcp-statusbar-remote", summary.mode === "remote");
     this.statusBarEl.toggleClass("omcp-statusbar-local", summary.mode === "local");
   }
+  scheduleWorkspaceIndicatorsUpdate() {
+    if (this.unloading || this.workspaceIndicatorsRafId !== null) {
+      return;
+    }
+    this.workspaceIndicatorsRafId = requestAnimationFrame(() => {
+      this.workspaceIndicatorsRafId = null;
+      this.updateWorkspaceIndicators();
+    });
+  }
   updateWorkspaceIndicators() {
     if (this.unloading)
       return;
+    if (this.workspaceIndicatorsRafId !== null) {
+      cancelAnimationFrame(this.workspaceIndicatorsRafId);
+      this.workspaceIndicatorsRafId = null;
+    }
     const mode = this.isRemoteMode() ? "remote" : "local";
     const state = this.client?.getState() ?? "disconnected";
     const info = formatWorkspaceBanner({
@@ -7210,15 +7116,20 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
       serverKeyId: this.client?.getVerifiedServerKeyId(),
       serverIdentityPinned: this.client?.isServerIdentityPinned()
     });
-    document.body.classList.toggle("omcp-mode-remote", mode === "remote");
-    document.body.classList.toggle("omcp-mode-local", mode === "local");
-    document.body.classList.toggle("omcp-mode-offline", info.variant === "remote-offline");
+    const bodyModeSig = `${mode}|${info.variant === "remote-offline" ? 1 : 0}`;
+    if (this.lastBodyModeSig !== bodyModeSig) {
+      this.lastBodyModeSig = bodyModeSig;
+      document.body.classList.toggle("omcp-mode-remote", mode === "remote");
+      document.body.classList.toggle("omcp-mode-local", mode === "local");
+      document.body.classList.toggle("omcp-mode-offline", info.variant === "remote-offline");
+    }
     if (info.showBanner) {
       const fileExplorer = document.querySelector('.workspace-leaf-content[data-type="file-explorer"]');
       if (fileExplorer) {
         if (!this.sidebarCardEl) {
           this.sidebarCardEl = document.createElement("section");
           this.sidebarCardEl.className = "omcp-sidebar-card";
+          this.lastSidebarCardSig = null;
         }
         const navFiles = fileExplorer.querySelector(".nav-files-container");
         if (navFiles?.parentElement === fileExplorer) {
@@ -7228,56 +7139,62 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
         } else if (this.sidebarCardEl.parentElement !== fileExplorer) {
           fileExplorer.append(this.sidebarCardEl);
         }
-        this.sidebarCardEl.classList.remove("omcp-card-remote-verified", "omcp-card-remote-mirrored", "omcp-card-remote-metadata-only", "omcp-card-remote-offline");
-        this.sidebarCardEl.classList.add(`omcp-card-${info.variant}`);
-        const mainEl = document.createElement("div");
-        mainEl.setAttribute("role", "button");
-        mainEl.tabIndex = 0;
-        mainEl.className = "omcp-sidebar-card-main";
-        mainEl.title = info.tooltip;
-        mainEl.addEventListener("click", () => {
-          this.activateDashboard();
-        });
-        mainEl.addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter" || ev.key === " ") {
-            ev.preventDefault();
+        const cardSig = `${info.variant}|${info.cardHost}|${info.cardTag}|${info.cardSubtitle}|${info.tooltip}|${this.mirrorInProgress ? 1 : 0}`;
+        if (this.lastSidebarCardSig !== cardSig) {
+          this.lastSidebarCardSig = cardSig;
+          this.sidebarCardEl.classList.remove("omcp-card-remote-verified", "omcp-card-remote-mirrored", "omcp-card-remote-metadata-only", "omcp-card-remote-offline");
+          this.sidebarCardEl.classList.add(`omcp-card-${info.variant}`);
+          const mainEl = document.createElement("div");
+          mainEl.setAttribute("role", "button");
+          mainEl.tabIndex = 0;
+          mainEl.className = "omcp-sidebar-card-main";
+          mainEl.title = info.tooltip;
+          mainEl.addEventListener("click", () => {
             this.activateDashboard();
-          }
-        });
-        const row1 = document.createElement("div");
-        row1.className = "omcp-sidebar-card-row1";
-        const dotEl = document.createElement("span");
-        dotEl.className = "omcp-dot";
-        const hostEl = document.createElement("span");
-        hostEl.className = "omcp-sidebar-card-host";
-        hostEl.textContent = info.cardHost;
-        const tagEl = document.createElement("span");
-        tagEl.className = "omcp-sidebar-card-tag";
-        tagEl.textContent = info.cardTag;
-        row1.append(dotEl, hostEl, tagEl);
-        const subEl = document.createElement("div");
-        subEl.className = "omcp-sidebar-card-sub";
-        subEl.textContent = info.cardSubtitle;
-        mainEl.append(row1, subEl);
-        const syncBtn = document.createElement("button");
-        syncBtn.type = "button";
-        syncBtn.className = "omcp-sidebar-card-sync clickable-icon";
-        syncBtn.setAttribute("aria-label", "Pull offline mirror");
-        syncBtn.title = "Pull offline mirror";
-        syncBtn.disabled = this.mirrorInProgress;
-        syncBtn.classList.toggle("is-syncing", this.mirrorInProgress);
-        import_obsidian7.setIcon(syncBtn, "refresh-cw");
-        syncBtn.addEventListener("click", () => {
-          this.pullOfflineMirror({ quiet: false });
-        });
-        this.sidebarCardEl.replaceChildren(mainEl, syncBtn);
+          });
+          mainEl.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              this.activateDashboard();
+            }
+          });
+          const row1 = document.createElement("div");
+          row1.className = "omcp-sidebar-card-row1";
+          const dotEl = document.createElement("span");
+          dotEl.className = "omcp-dot";
+          const hostEl = document.createElement("span");
+          hostEl.className = "omcp-sidebar-card-host";
+          hostEl.textContent = info.cardHost;
+          const tagEl = document.createElement("span");
+          tagEl.className = "omcp-sidebar-card-tag";
+          tagEl.textContent = info.cardTag;
+          row1.append(dotEl, hostEl, tagEl);
+          const subEl = document.createElement("div");
+          subEl.className = "omcp-sidebar-card-sub";
+          subEl.textContent = info.cardSubtitle;
+          mainEl.append(row1, subEl);
+          const syncBtn = document.createElement("button");
+          syncBtn.type = "button";
+          syncBtn.className = "omcp-sidebar-card-sync clickable-icon";
+          syncBtn.setAttribute("aria-label", "Pull offline mirror");
+          syncBtn.title = "Pull offline mirror";
+          syncBtn.disabled = this.mirrorInProgress;
+          syncBtn.classList.toggle("is-syncing", this.mirrorInProgress);
+          import_obsidian7.setIcon(syncBtn, "refresh-cw");
+          syncBtn.addEventListener("click", () => {
+            this.pullOfflineMirror({ quiet: false });
+          });
+          this.sidebarCardEl.replaceChildren(mainEl, syncBtn);
+        }
       } else if (this.sidebarCardEl) {
         this.sidebarCardEl.remove();
         this.sidebarCardEl = null;
+        this.lastSidebarCardSig = null;
       }
     } else if (this.sidebarCardEl) {
       this.sidebarCardEl.remove();
       this.sidebarCardEl = null;
+      this.lastSidebarCardSig = null;
     }
     this.app.workspace.iterateAllLeaves((leaf) => {
       const viewType = leaf.view?.getViewType?.() ?? "";
@@ -7312,11 +7229,17 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
         textEl.textContent = info.leafPillText;
         pill.replaceChildren(dotEl, textEl);
       }
-      pill.title = info.tooltip;
-      pill.classList.toggle("omcp-leaf-badge-verified", info.variant === "remote-verified");
-      pill.classList.toggle("omcp-leaf-badge-remote", info.variant === "remote-mirrored" || info.variant === "remote-metadata-only");
-      pill.classList.toggle("omcp-leaf-badge-offline", info.variant === "remote-offline");
-      pill.classList.toggle("omcp-leaf-badge-local", mode === "local");
+      if (pill.dataset.omcpTooltip !== info.tooltip) {
+        pill.dataset.omcpTooltip = info.tooltip;
+        pill.title = info.tooltip;
+      }
+      if (pill.dataset.omcpVariant !== info.variant) {
+        pill.dataset.omcpVariant = info.variant;
+        pill.classList.toggle("omcp-leaf-badge-verified", info.variant === "remote-verified");
+        pill.classList.toggle("omcp-leaf-badge-remote", info.variant === "remote-mirrored" || info.variant === "remote-metadata-only");
+        pill.classList.toggle("omcp-leaf-badge-offline", info.variant === "remote-offline");
+        pill.classList.toggle("omcp-leaf-badge-local", mode === "local");
+      }
     });
   }
   async activateLeaf(viewType) {
@@ -7412,27 +7335,6 @@ class ObsidianMcpPlugin extends import_obsidian7.Plugin {
       await this.refreshAllViews();
     } catch (err) {
       new import_obsidian7.Notice(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-  async persistEmbedResize(file, oldSnippet, newSnippet, updatedContent) {
-    await this.app.vault.modify(file, updatedContent);
-    if (!this.isRemoteMode()) {
-      return;
-    }
-    try {
-      const client = await this.ensureClient();
-      const editRes = await client.editNoteReplace({
-        path: file.path,
-        old_string: oldSnippet,
-        new_string: newSnippet
-      });
-      if (this.settings.offlineMirrorEnabled) {
-        const mirrorFs = createObsidianMirrorFs(this.app.vault.adapter, this.getMirrorManifestPath());
-        await recordMirroredLocalWrite(mirrorFs, file.path, new TextEncoder().encode(updatedContent), editRes.vault_hash);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      new import_obsidian7.Notice(`Resized locally, but could not sync to remote hub: ${msg}`, 6000);
     }
   }
 }

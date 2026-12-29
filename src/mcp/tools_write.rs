@@ -351,6 +351,7 @@ impl ObsidianServer {
         let mut results = Vec::with_capacity(total);
         let mut succeeded = 0_usize;
         let mut failed = 0_usize;
+        let mut changed_paths: Vec<String> = Vec::new();
 
         for (idx, item) in params.edits.into_iter().enumerate() {
             Self::notify_progress_if_requested(
@@ -367,6 +368,9 @@ impl ObsidianServer {
             match outcome {
                 Ok(dto) => {
                     succeeded += 1;
+                    if !changed_paths.contains(&dto.rel_path) {
+                        changed_paths.push(dto.rel_path.clone());
+                    }
                     results.push(dto);
                 }
                 Err(err) => {
@@ -392,6 +396,21 @@ impl ObsidianServer {
             }
         }
 
+        let eng_idx = Arc::clone(&engine);
+        let vault_hash_res = Self::run_blocking(move || -> VaultResult<String> {
+            if changed_paths.len() == 1 {
+                upsert_or_refresh(&eng_idx, &changed_paths[0])?;
+            } else if changed_paths.len() > 1 {
+                let _ = eng_idx.refresh_if_changed()?;
+            }
+            Ok(eng_idx.vault_hash())
+        })
+        .await?;
+        let vault_hash = match vault_hash_res {
+            Ok(hash) => hash,
+            Err(err) => return Self::err_result(err),
+        };
+
         Self::notify_progress_if_requested(
             &context,
             results.len() as f64,
@@ -400,8 +419,6 @@ impl ObsidianServer {
         )
         .await;
 
-        let eng_hash = Arc::clone(&engine);
-        let vault_hash = Self::run_blocking(move || eng_hash.vault_hash()).await?;
         let output = BatchEditNotesOutput {
             vault_hash,
             total_edits: total,
@@ -1736,10 +1753,6 @@ impl ObsidianServer {
         };
 
         let res = Self::run_blocking(move || -> VaultResult<(ManageTasksOutput, String)> {
-            if engine.enable_projections() {
-                let _ = engine.reconcile_projection_checkboxes();
-            }
-
             let now_ms = now_epoch_ms();
 
             match params.action {
@@ -1990,10 +2003,6 @@ impl ObsidianServer {
         };
 
         let res = Self::run_blocking(move || -> VaultResult<(ManageRemindersOutput, String)> {
-            if engine.enable_projections() {
-                let _ = engine.reconcile_projection_checkboxes();
-            }
-
             let now_ms = now_epoch_ms();
 
             match params.action {
@@ -2377,7 +2386,6 @@ fn run_batch_edit_item(
         expected_hash: trimmed_non_empty(item.expected_hash.as_deref()),
     };
     let outcome = apply_single_note_edit(engine, &spec)?;
-    upsert_or_refresh(engine, &outcome.rel_path)?;
     Ok(BatchEditNoteResultDto {
         index,
         rel_path: outcome.rel_path,

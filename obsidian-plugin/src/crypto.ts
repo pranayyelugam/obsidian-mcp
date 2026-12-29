@@ -301,6 +301,9 @@ function leBytesToBigInt(bytes: Uint8Array): bigint {
   return res;
 }
 
+const PUBKEY_POINT_CACHE_MAX = 16;
+const pubkeyPointCache = new Map<string, ExtPoint>();
+
 /** Strict RFC 8032 Ed25519 signature verification without Node built-ins. */
 export function verifyEd25519(
   publicKeyBytes: Uint8Array,
@@ -327,8 +330,23 @@ export function verifyEd25519(
       return false;
     }
 
-    const A = decompressPoint(publicKeyBytes);
-    if (!A) return false;
+    const pubkeyHex = bytesToHex(publicKeyBytes);
+    let A = pubkeyPointCache.get(pubkeyHex);
+    if (A) {
+      pubkeyPointCache.delete(pubkeyHex);
+      pubkeyPointCache.set(pubkeyHex, A);
+    } else {
+      const decompressed = decompressPoint(publicKeyBytes);
+      if (!decompressed) return false;
+      A = decompressed;
+      if (pubkeyPointCache.size >= PUBKEY_POINT_CACHE_MAX) {
+        const oldestKey = pubkeyPointCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          pubkeyPointCache.delete(oldestKey);
+        }
+      }
+      pubkeyPointCache.set(pubkeyHex, A);
+    }
 
     const R = decompressPoint(rBytes);
     if (!R) return false;

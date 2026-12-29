@@ -480,14 +480,35 @@ impl Bm25Index {
 
         let n_docs = self.num_docs.max(1) as f32;
         let mut scores: FxHashMap<u32, f32> = FxHashMap::default();
-        let mut exact_matched: FxHashSet<(u32, String)> = FxHashSet::default();
+        let mut stem_ids: FxHashMap<String, usize> = FxHashMap::default();
+        let mut exact_matched: FxHashSet<(u32, usize)> = FxHashSet::default();
 
         for (term, q_weight) in &query_terms {
             let Some(posting_list) = self.postings.get(term) else {
                 continue;
             };
             let is_stem = term.starts_with(STEM_PREFIX);
-            let stem_root = term.strip_prefix(STEM_PREFIX).unwrap_or("");
+            let stem_id = if is_stem {
+                let stem_root = term.strip_prefix(STEM_PREFIX).unwrap_or("");
+                if let Some(&id) = stem_ids.get(stem_root) {
+                    Some(id)
+                } else {
+                    let id = stem_ids.len();
+                    stem_ids.insert(stem_root.to_string(), id);
+                    Some(id)
+                }
+            } else {
+                stem_english_token(term).map(|s| {
+                    if let Some(&id) = stem_ids.get(&s) {
+                        id
+                    } else {
+                        let id = stem_ids.len();
+                        stem_ids.insert(s, id);
+                        id
+                    }
+                })
+            };
+
             let df = self
                 .doc_freq
                 .get(term)
@@ -502,7 +523,10 @@ impl Bm25Index {
                 {
                     continue;
                 }
-                if is_stem && exact_matched.contains(&(chunk_id, stem_root.to_string())) {
+                if is_stem
+                    && let Some(sid) = stem_id
+                    && exact_matched.contains(&(chunk_id, sid))
+                {
                     continue;
                 }
 
@@ -510,8 +534,10 @@ impl Bm25Index {
                 if denom > 0.0 {
                     let contrib = q_weight * idf * ((pseudo_tf * (BM25_K1 + 1.0)) / denom);
                     *scores.entry(chunk_id).or_insert(0.0) += contrib;
-                    if !is_stem && let Some(s) = stem_english_token(term) {
-                        exact_matched.insert((chunk_id, s));
+                    if !is_stem
+                        && let Some(sid) = stem_id
+                    {
+                        exact_matched.insert((chunk_id, sid));
                     }
                 }
             }

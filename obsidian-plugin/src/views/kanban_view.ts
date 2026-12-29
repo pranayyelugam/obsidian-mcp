@@ -4,7 +4,6 @@ import {
   collectTaskTagsWithCounts,
   computeTagTransition,
   effectiveActiveSecs,
-  filterTasksByTags,
   formatDurationSecs,
   formatDueLabel,
   formatNoteRefLabel,
@@ -103,6 +102,12 @@ export class KanbanBoardView extends ItemView {
   private spaces: SpaceDto[] = [];
   private projects: ProjectDto[] = [];
   private tasks: TaskDto[] = [];
+  private taskIndex = new Map<
+    string,
+    { haystack: string; normalizedTags: string[]; normalizedTagSet: Set<string> }
+  >();
+  private activeTimerBindings: Array<{ task: TaskDto; textEl: HTMLElement }> = [];
+  private searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private draggedTaskId: string | null = null;
   private draggedSourceTag: string | null = null;
   private isLoading = false;
@@ -153,6 +158,11 @@ export class KanbanBoardView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    if (this.searchDebounceTimer !== null) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = null;
+    }
+    this.activeTimerBindings = [];
     this.contentEl.empty();
   }
 
@@ -172,12 +182,26 @@ export class KanbanBoardView extends ItemView {
       this.spaces = spacesRes.spaces ?? [];
       this.projects = projectsRes.projects ?? [];
       this.tasks = tasksRes.tasks ?? [];
+      this.rebuildTaskIndex();
       this.normalizeFilters();
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       this.isLoading = false;
       this.render();
+    }
+  }
+
+  private rebuildTaskIndex(): void {
+    this.taskIndex.clear();
+    for (const t of this.tasks) {
+      const normalizedTags = normalizeTaskTags(t.tags);
+      const haystack = `${t.title} ${t.description ?? ""} ${t.note_ref ?? ""} ${t.tags.join(" ")}`.toLowerCase();
+      this.taskIndex.set(t.id, {
+        haystack,
+        normalizedTags,
+        normalizedTagSet: new Set(normalizedTags),
+      });
     }
   }
 
@@ -246,16 +270,13 @@ export class KanbanBoardView extends ItemView {
   }
 
   private tickActiveTimers(): void {
+    if (this.activeTimerBindings.length === 0) {
+      return;
+    }
     const now = Date.now();
-    const els = this.contentEl.querySelectorAll<HTMLElement>("[data-timer-task-id]");
-    els.forEach((el) => {
-      const taskId = el.getAttribute("data-timer-task-id");
-      if (!taskId) return;
-      const task = this.tasks.find((t) => t.id === taskId);
-      if (!task) return;
-      const textEl = el.querySelector<HTMLElement>(".omcp-timer-text") ?? el;
+    for (const { task, textEl } of this.activeTimerBindings) {
       textEl.textContent = formatDurationSecs(effectiveActiveSecs(task, now));
-    });
+    }
   }
 
   private spaceProjectScopedTasks(): TaskDto[] {
@@ -270,24 +291,48 @@ export class KanbanBoardView extends ItemView {
 
   private filteredTasks(): TaskDto[] {
     const q = this.filter.search.trim().toLowerCase();
-    const base = this.tasks.filter((t) => {
+    const selectedTags = this.filter.tags;
+    const hasTagFilter = !this.filter.untaggedOnly && selectedTags.length > 0;
+    const matchAll = this.filter.tagMatch === "all";
+
+    return this.tasks.filter((t) => {
       if (t.deleted) return false;
       if (!this.filter.showCancelled && t.status === "cancelled") return false;
       if (this.filter.spaceId && t.space_id !== this.filter.spaceId) return false;
       if (this.filter.projectId && t.project_id !== this.filter.projectId) return false;
       if (this.filter.priority && t.priority !== this.filter.priority) return false;
+
+      const indexed = this.taskIndex.get(t.id);
       if (q) {
-        const hay = `${t.title} ${t.description ?? ""} ${t.note_ref ?? ""} ${t.tags.join(" ")}`.toLowerCase();
+        const hay = indexed
+          ? indexed.haystack
+          : `${t.title} ${t.description ?? ""} ${t.note_ref ?? ""} ${t.tags.join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
+
+      if (this.filter.untaggedOnly) {
+        const tagCount = indexed ? indexed.normalizedTags.length : normalizeTaskTags(t.tags).length;
+        if (tagCount !== 0) return false;
+      } else if (hasTagFilter) {
+        const tagSet = indexed ? indexed.normalizedTagSet : new Set(normalizeTaskTags(t.tags));
+        if (matchAll) {
+          for (const tag of selectedTags) {
+            if (!tagSet.has(tag)) return false;
+          }
+        } else {
+          let anyMatch = false;
+          for (const tag of selectedTags) {
+            if (tagSet.has(tag)) {
+              anyMatch = true;
+              break;
+            }
+          }
+          if (!anyMatch) return false;
+        }
+      }
+
       return true;
     });
-    return filterTasksByTags(
-      base,
-      this.filter.tags,
-      this.filter.tagMatch,
-      this.filter.untaggedOnly,
-    );
   }
 
   private captureScrollState(boardEl?: HTMLElement | null): BoardScrollState {
@@ -311,20 +356,30 @@ export class KanbanBoardView extends ItemView {
 
   private restoreScrollState(boardEl: HTMLElement, state: BoardScrollState): void {
     boardEl.scrollLeft = state.boardScrollLeft;
+    if (state.columnScrollTops.size === 0) return;
+    const colByKey = new Map<string, HTMLElement>();
+    boardEl.querySelectorAll<HTMLElement>(".omcp-col[data-col-key]").forEach((col) => {
+      const colKey = col.getAttribute("data-col-key");
+      if (colKey) {
+        colByKey.set(colKey, col);
+      }
+    });
     for (const [colKey, scrollTop] of state.columnScrollTops) {
-      const cols = boardEl.querySelectorAll<HTMLElement>(".omcp-col[data-col-key]");
-      cols.forEach((col) => {
-        if (col.getAttribute("data-col-key") === colKey) {
-          const listEl = col.querySelector<HTMLElement>(".omcp-col-list");
-          if (listEl) {
-            listEl.scrollTop = scrollTop;
-          }
-        }
-      });
+      const col = colByKey.get(colKey);
+      if (!col) continue;
+      const listEl = col.querySelector<HTMLElement>(".omcp-col-list");
+      if (listEl) {
+        listEl.scrollTop = scrollTop;
+      }
     }
   }
 
   private render(): void {
+    if (this.searchDebounceTimer !== null) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = null;
+    }
+    this.activeTimerBindings = [];
     const root = this.contentEl;
     const savedScroll = this.captureScrollState();
     root.empty();
@@ -570,18 +625,27 @@ export class KanbanBoardView extends ItemView {
 
     searchInput.addEventListener("input", () => {
       this.filter.search = searchInput.value;
-      countBadge.textContent = this.formatTaskCountText(this.filteredTasks().length);
-      clearBtn.toggleClass("is-hidden", !this.hasActiveFilters());
-      this.renderColumns(boardEl, spaceById, projectLabels);
+      if (this.searchDebounceTimer !== null) {
+        clearTimeout(this.searchDebounceTimer);
+      }
+      this.searchDebounceTimer = setTimeout(() => {
+        this.searchDebounceTimer = null;
+        const visible = this.filteredTasks();
+        countBadge.textContent = this.formatTaskCountText(visible.length);
+        clearBtn.toggleClass("is-hidden", !this.hasActiveFilters());
+        this.renderColumns(boardEl, spaceById, projectLabels, visible);
+      }, 120);
     });
 
-    this.renderColumns(boardEl, spaceById, projectLabels, savedScroll);
+    this.renderColumns(boardEl, spaceById, projectLabels, visibleTasks, savedScroll);
   }
 
   private renderTagBar(root: HTMLElement): void {
     const scopedTasks = this.spaceProjectScopedTasks();
     const tagCounts = collectTaskTagsWithCounts(scopedTasks);
-    const untaggedCount = scopedTasks.filter((t) => normalizeTaskTags(t.tags).length === 0).length;
+    const untaggedCount = scopedTasks.filter(
+      (t) => (this.taskIndex.get(t.id)?.normalizedTags.length ?? normalizeTaskTags(t.tags).length) === 0,
+    ).length;
 
     const countByTag = new Map(tagCounts.map((item) => [item.tag, item.count]));
     const displayTags: Array<{ tag: string; count: number }> = [...tagCounts];
@@ -675,12 +739,13 @@ export class KanbanBoardView extends ItemView {
     boardEl: HTMLElement,
     spaceById: Map<string, SpaceDto>,
     projectLabels: Map<string, string>,
+    visible: TaskDto[],
     preservedScroll?: BoardScrollState,
   ): void {
     const scrollState = preservedScroll ?? this.captureScrollState(boardEl);
+    this.activeTimerBindings = [];
     boardEl.empty();
 
-    const visible = this.filteredTasks();
     const nowMs = Date.now();
 
     if (this.groupBy === "tag") {
@@ -773,32 +838,51 @@ export class KanbanBoardView extends ItemView {
     nowMs: number,
   ): void {
     const sortTagGroup = (tasks: TaskDto[]): TaskDto[] => {
-      const active = sortKanbanTasks(
-        tasks.filter((t) => t.status !== "done" && t.status !== "cancelled"),
-        "todo",
-      );
-      const completed = sortKanbanTasks(
-        tasks.filter((t) => t.status === "done" || t.status === "cancelled"),
-        "done",
-      );
-      return [...active, ...completed];
+      const active: TaskDto[] = [];
+      const completed: TaskDto[] = [];
+      for (const t of tasks) {
+        if (t.status === "done" || t.status === "cancelled") {
+          completed.push(t);
+        } else {
+          active.push(t);
+        }
+      }
+      return [...sortKanbanTasks(active, "todo"), ...sortKanbanTasks(completed, "done")];
     };
 
-    const visibleTagCounts = collectTaskTagsWithCounts(visible);
+    const tasksByTag = new Map<string, TaskDto[]>();
+    const untaggedTasks: TaskDto[] = [];
+    for (const t of visible) {
+      const tags = this.taskIndex.get(t.id)?.normalizedTags ?? normalizeTaskTags(t.tags);
+      if (tags.length === 0) {
+        untaggedTasks.push(t);
+      } else {
+        for (const tag of tags) {
+          let bucket = tasksByTag.get(tag);
+          if (!bucket) {
+            bucket = [];
+            tasksByTag.set(tag, bucket);
+          }
+          bucket.push(t);
+        }
+      }
+    }
+
     let tagNames: string[];
     if (this.filter.untaggedOnly) {
       tagNames = [];
     } else if (this.filter.tags.length > 0) {
-      const countsMap = new Map(visibleTagCounts.map((item) => [item.tag, item.count]));
       tagNames = [...this.filter.tags].sort((a, b) => {
-        const diff = (countsMap.get(b) ?? 0) - (countsMap.get(a) ?? 0);
+        const diff = (tasksByTag.get(b)?.length ?? 0) - (tasksByTag.get(a)?.length ?? 0);
         return diff !== 0 ? diff : a.localeCompare(b);
       });
     } else {
-      tagNames = visibleTagCounts.map((item) => item.tag);
+      tagNames = Array.from(tasksByTag.keys()).sort((a, b) => {
+        const diff = (tasksByTag.get(b)?.length ?? 0) - (tasksByTag.get(a)?.length ?? 0);
+        return diff !== 0 ? diff : a.localeCompare(b);
+      });
     }
 
-    const untaggedTasks = visible.filter((t) => normalizeTaskTags(t.tags).length === 0);
     const includeUntagged =
       this.filter.untaggedOnly ||
       (this.filter.tags.length === 0 && (untaggedTasks.length > 0 || tagNames.length === 0));
@@ -818,7 +902,7 @@ export class KanbanBoardView extends ItemView {
       label: `#${tag}`,
       icon: "tag",
       cls: "omcp-col-tag",
-      tasks: sortTagGroup(visible.filter((t) => normalizeTaskTags(t.tags).includes(tag))),
+      tasks: sortTagGroup(tasksByTag.get(tag) ?? []),
     }));
 
     if (includeUntagged) {
@@ -1096,7 +1180,13 @@ export class KanbanBoardView extends ItemView {
         const clockIcon = timerEl.createSpan({ cls: "omcp-timer-icon" });
         setIcon(clockIcon, "clock");
       }
-      timerEl.createSpan({ cls: "omcp-timer-text", text: formatDurationSecs(activeSecs) });
+      const textEl = timerEl.createSpan({
+        cls: "omcp-timer-text",
+        text: formatDurationSecs(activeSecs),
+      });
+      if (task.status === "in_progress") {
+        this.activeTimerBindings.push({ task, textEl });
+      }
     }
 
     // Title
@@ -1157,10 +1247,8 @@ export class KanbanBoardView extends ItemView {
       });
     }
 
-    const { visible: visibleTags, overflow: overflowTags } = partitionVisibleTags(
-      normalizeTaskTags(task.tags),
-      3,
-    );
+    const taskTags = this.taskIndex.get(task.id)?.normalizedTags ?? normalizeTaskTags(task.tags);
+    const { visible: visibleTags, overflow: overflowTags } = partitionVisibleTags(taskTags, 3);
     for (const tag of visibleTags) {
       const isTagActive = !this.filter.untaggedOnly && this.filter.tags.includes(tag);
       const tagBtn = metaRow.createEl("button", {

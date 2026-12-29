@@ -8,6 +8,7 @@ import {
   slugifyFilename,
   type ProjectDto,
   type SpaceDto,
+  type TaskDto,
 } from "../helpers";
 import type ObsidianMcpPlugin from "../main";
 import { CreateProjectModal, CreateReminderModal, CreateScratchpadModal, CreateSpaceModal } from "../modals";
@@ -45,6 +46,8 @@ export class WorkspaceDashboardView extends ItemView {
   private searchTotal = 0;
   private searchUsedSemantic = false;
   private searchDebounce: ReturnType<typeof setTimeout> | null = null;
+  private searchRequestSeq = 0;
+  private activeTimerBindings: Array<{ task: TaskDto; el: HTMLElement }> = [];
 
   // Workspace / scratchpads tab state
   private selectedProjectId = "";
@@ -90,6 +93,9 @@ export class WorkspaceDashboardView extends ItemView {
       clearTimeout(this.searchDebounce);
       this.searchDebounce = null;
     }
+    this.searchRequestSeq++;
+    this.activeTimerBindings = [];
+    this.expandedScratchpads.clear();
     this.contentEl.empty();
   }
 
@@ -97,17 +103,36 @@ export class WorkspaceDashboardView extends ItemView {
     if (this.isLoading) return;
     this.isLoading = true;
     this.errorMessage = null;
+    this.expandedScratchpads.clear();
     try {
       const client = await this.plugin.ensureClient();
-      const [overviewRes, storeRes, briefingRes, spacesRes, projectsRes, remindersRes] =
-        await Promise.all([
-          client.vaultStats(),
-          client.storeStats(),
-          client.dailyBriefing(),
-          client.listSpaces(false),
-          client.listProjects({ include_archived: false }),
-          client.listReminders(100),
-        ]);
+      const preselectedProjectId = this.selectedProjectId;
+      const preselectedProject = preselectedProjectId
+        ? this.projects.find((p) => p.id === preselectedProjectId)
+        : undefined;
+      const preselectedBriefPromise = preselectedProjectId
+        ? client
+            .projectBrief({ project: preselectedProjectId, space: preselectedProject?.space_id })
+            .catch(() => null)
+        : Promise.resolve(null);
+
+      const [
+        overviewRes,
+        storeRes,
+        briefingRes,
+        spacesRes,
+        projectsRes,
+        remindersRes,
+        preselectedBriefRes,
+      ] = await Promise.all([
+        client.vaultStats(),
+        client.storeStats(),
+        client.dailyBriefing(),
+        client.listSpaces(false),
+        client.listProjects({ include_archived: false }),
+        client.listReminders(100),
+        preselectedBriefPromise,
+      ]);
 
       this.vaultStats = overviewRes.stats ?? null;
       if (this.vaultStats?.vault_name) {
@@ -125,12 +150,18 @@ export class WorkspaceDashboardView extends ItemView {
       if (this.selectedProjectId) {
         const match = this.projects.find((p) => p.id === this.selectedProjectId);
         if (match) {
-          const briefRes = await client.projectBrief({ project: match.id, space: match.space_id });
-          this.projectBrief = briefRes.brief ?? null;
+          if (preselectedProjectId === match.id && preselectedBriefRes) {
+            this.projectBrief = preselectedBriefRes.brief ?? null;
+          } else {
+            const briefRes = await client.projectBrief({ project: match.id, space: match.space_id });
+            this.projectBrief = briefRes.brief ?? null;
+          }
         } else {
           this.selectedProjectId = "";
           this.projectBrief = null;
         }
+      } else {
+        this.projectBrief = null;
       }
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
@@ -141,18 +172,22 @@ export class WorkspaceDashboardView extends ItemView {
   }
 
   private tickActiveTimers(): void {
+    if (this.activeTab !== "today" || this.activeTimerBindings.length === 0) {
+      return;
+    }
     const now = Date.now();
-    const els = this.contentEl.querySelectorAll<HTMLElement>("[data-dash-timer-task-id]");
-    els.forEach((el) => {
-      const taskId = el.getAttribute("data-dash-timer-task-id");
-      if (!taskId) return;
-      const task = this.briefing?.in_progress_tasks.find((t) => t.id === taskId);
-      if (!task) return;
+    for (const { task, el } of this.activeTimerBindings) {
       el.textContent = `⏱ ${formatDurationSecs(effectiveActiveSecs(task, now))}`;
-    });
+    }
   }
 
   private render(): void {
+    if (this.searchDebounce) {
+      clearTimeout(this.searchDebounce);
+      this.searchDebounce = null;
+    }
+    this.searchRequestSeq++;
+    this.activeTimerBindings = [];
     const root = this.contentEl;
     root.empty();
     root.addClass("omcp-root", "omcp-dashboard-root");
@@ -268,6 +303,7 @@ export class WorkspaceDashboardView extends ItemView {
   }
 
   private renderTodayTab(container: HTMLElement): void {
+    this.activeTimerBindings = [];
     const grid = container.createDiv({ cls: "omcp-two-col" });
     const left = grid.createDiv({ cls: "omcp-panel" });
     const right = grid.createDiv({ cls: "omcp-panel" });
@@ -289,6 +325,7 @@ export class WorkspaceDashboardView extends ItemView {
           text: `⏱ ${formatDurationSecs(effectiveActiveSecs(task, nowMs))}`,
         });
         timer.setAttr("data-dash-timer-task-id", task.id);
+        this.activeTimerBindings.push({ task, el: timer });
 
         const acts = row.createDiv({ cls: "omcp-row-actions" });
         const pauseBtn = acts.createEl("button", { cls: "omcp-btn-xs", text: "Pause" });
@@ -416,6 +453,7 @@ export class WorkspaceDashboardView extends ItemView {
   }
 
   private async executeSearch(resultsEl: HTMLElement): Promise<void> {
+    const reqSeq = ++this.searchRequestSeq;
     if (!this.searchQuery.trim() && !this.searchFolder) {
       this.searchHits = [];
       this.searchTotal = 0;
@@ -430,11 +468,17 @@ export class WorkspaceDashboardView extends ItemView {
         folder: this.searchFolder || undefined,
         limit: 30,
       });
+      if (reqSeq !== this.searchRequestSeq) {
+        return;
+      }
       this.searchHits = res.hits;
       this.searchTotal = res.total_candidates;
       this.searchUsedSemantic = res.used_semantic;
       this.renderSearchResults(resultsEl);
     } catch (err) {
+      if (reqSeq !== this.searchRequestSeq) {
+        return;
+      }
       resultsEl.empty();
       resultsEl.createDiv({
         cls: "omcp-error-banner",

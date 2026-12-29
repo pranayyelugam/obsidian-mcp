@@ -1,4 +1,4 @@
-import { FileSystemAdapter, Notice, Platform, Plugin, setIcon, type TFile, type WorkspaceLeaf } from "obsidian";
+import { FileSystemAdapter, Notice, Platform, Plugin, setIcon, type WorkspaceLeaf } from "obsidian";
 import { EmbedResizeController } from "./embed_resize";
 import {
   effectiveActiveSecs,
@@ -12,7 +12,6 @@ import { CreateOrEditTaskModal, CreateReminderModal, CreateScratchpadModal } fro
 import {
   createObsidianMirrorFs,
   pullVaultMirror,
-  recordMirroredLocalWrite,
   type MirrorSyncReport,
 } from "./mirror";
 import {
@@ -36,8 +35,15 @@ export default class ObsidianMcpPlugin extends Plugin {
   private connectedVaultName: string | null = null;
   private refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private mirrorDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private workspaceIndicatorsRafId: number | null = null;
+  private lastStatusBarInputKey: string | null = null;
+  private lastStatusBarRenderKey: string | null = null;
+  private lastSidebarCardSig: string | null = null;
+  private lastBodyModeSig: string | null = null;
   private mirrorInProgress = false;
   private reconnectAttempts = 0;
+  private reconnecting = false;
   private unloading = false;
   private embedResizeController: EmbedResizeController | null = null;
 
@@ -169,18 +175,16 @@ export default class ObsidianMcpPlugin extends Plugin {
       this.updateWorkspaceIndicators();
     });
     this.registerEvent(
-      this.app.workspace.on("layout-change", () => this.updateWorkspaceIndicators()),
+      this.app.workspace.on("layout-change", () => this.scheduleWorkspaceIndicatorsUpdate()),
     );
     this.registerEvent(
-      this.app.workspace.on("active-leaf-change", () => this.updateWorkspaceIndicators()),
+      this.app.workspace.on("active-leaf-change", () => this.scheduleWorkspaceIndicatorsUpdate()),
     );
 
-    this.embedResizeController = new EmbedResizeController(this.app, {
+    this.embedResizeController = new EmbedResizeController({
       isEnabled: () => this.settings.enableEmbedDragResize,
-      persistResize: (file, oldSnippet, newSnippet, updatedContent) =>
-        this.persistEmbedResize(file, oldSnippet, newSnippet, updatedContent),
     });
-    this.embedResizeController.start();
+    this.syncEmbedResizeEnabled();
 
     // Connect lazily in background without blocking Obsidian startup.
     void this.ensureClient()
@@ -197,7 +201,16 @@ export default class ObsidianMcpPlugin extends Plugin {
 
   onunload(): void {
     this.unloading = true;
+    this.clearReconnectTimer();
+    if (this.workspaceIndicatorsRafId !== null) {
+      cancelAnimationFrame(this.workspaceIndicatorsRafId);
+      this.workspaceIndicatorsRafId = null;
+    }
     document.body.classList.remove("omcp-mode-remote", "omcp-mode-local", "omcp-mode-offline");
+    this.lastBodyModeSig = null;
+    this.lastSidebarCardSig = null;
+    this.lastStatusBarInputKey = null;
+    this.lastStatusBarRenderKey = null;
     if (this.sidebarCardEl) {
       this.sidebarCardEl.remove();
       this.sidebarCardEl = null;
@@ -236,7 +249,11 @@ export default class ObsidianMcpPlugin extends Plugin {
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
     this.updateStatusBar();
-    this.updateWorkspaceIndicators();
+    this.scheduleWorkspaceIndicatorsUpdate();
+  }
+
+  syncEmbedResizeEnabled(): void {
+    this.embedResizeController?.setEnabled(this.settings.enableEmbedDragResize);
   }
 
   getVaultBasePath(): string {
@@ -416,14 +433,27 @@ export default class ObsidianMcpPlugin extends Plugin {
   }
 
   async reconnectClient(): Promise<BaseMcpClient> {
+    this.reconnecting = true;
+    this.clearReconnectTimer();
     this.connectedVaultName = null;
-    if (this.client) {
-      await this.client.stop();
-      this.client = null;
+    try {
+      if (this.client) {
+        await this.client.stop();
+        this.client = null;
+      }
+      this.reconnectAttempts = 0;
+      this.updateStatusBar();
+      return await this.ensureClient();
+    } finally {
+      this.reconnecting = false;
     }
-    this.reconnectAttempts = 0;
-    this.updateStatusBar();
-    return this.ensureClient();
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
   }
 
   private createClient(): BaseMcpClient {
@@ -443,12 +473,25 @@ export default class ObsidianMcpPlugin extends Plugin {
 
     client.onStateChange((state) => {
       this.updateStatusBar();
-      this.updateWorkspaceIndicators();
-      if (state === "disconnected" && !this.unloading && this.reconnectAttempts < 3) {
+      this.scheduleWorkspaceIndicatorsUpdate();
+      if (
+        state === "disconnected" &&
+        !this.unloading &&
+        !this.reconnecting &&
+        !client.isIntentionalStop() &&
+        this.reconnectAttempts < 3
+      ) {
         this.reconnectAttempts += 1;
         const delayMs = 800 * this.reconnectAttempts;
-        setTimeout(() => {
-          if (!this.unloading && this.client === client && client.getState() === "disconnected") {
+        this.clearReconnectTimer();
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (
+            !this.unloading &&
+            !this.reconnecting &&
+            this.client === client &&
+            client.getState() === "disconnected"
+          ) {
             void client.start().then(() => this.syncActiveTimerStatus()).catch(() => {});
           }
         }, delayMs);
@@ -514,15 +557,15 @@ export default class ObsidianMcpPlugin extends Plugin {
   }
 
   async refreshAllViews(): Promise<void> {
-    await this.syncActiveTimerStatus();
     const leaves: WorkspaceLeaf[] = [
       ...this.app.workspace.getLeavesOfType(VIEW_TYPE_KANBAN),
       ...this.app.workspace.getLeavesOfType(VIEW_TYPE_DASHBOARD),
       ...this.app.workspace.getLeavesOfType(VIEW_TYPE_GRAPH),
     ];
 
-    await Promise.all(
-      leaves.map(async (leaf) => {
+    await Promise.all([
+      this.syncActiveTimerStatus(),
+      ...leaves.map(async (leaf) => {
         const view = leaf.view;
         if (
           view instanceof KanbanBoardView ||
@@ -532,7 +575,7 @@ export default class ObsidianMcpPlugin extends Plugin {
           await view.refresh();
         }
       }),
-    );
+    ]);
   }
 
   private async syncActiveTimerStatus(): Promise<void> {
@@ -563,23 +606,64 @@ export default class ObsidianMcpPlugin extends Plugin {
   private updateStatusBar(): void {
     if (!this.statusBarEl) return;
     const state = this.client?.getState() ?? "disconnected";
+    const hasRunningTimer =
+      !this.mirrorInProgress && state === "connected" && this.activeTask !== null;
+    const mode: "local" | "remote" = this.isRemoteMode() ? "remote" : "local";
+    const vaultName =
+      this.connectedVaultName ?? (mode === "local" ? this.app.vault.getName() : "");
+    const keyId = this.client?.getVerifiedServerKeyId() ?? "";
+    const pinned = this.client?.isServerIdentityPinned() ? "1" : "0";
+
+    if (!hasRunningTimer) {
+      const inputKey = `${mode}|${this.settings.remoteUrl}|${state}|${vaultName}|${keyId}|${pinned}|${this.mirrorInProgress ? "1" : "0"}`;
+      if (this.lastStatusBarInputKey === inputKey) {
+        return;
+      }
+      this.lastStatusBarInputKey = inputKey;
+    } else {
+      this.lastStatusBarInputKey = null;
+    }
+
     const summary = this.getConnectionSummary();
+    let text: string;
     if (this.mirrorInProgress) {
-      this.statusBarEl.setText("⬇ Syncing offline mirror...");
+      text = "⬇ Syncing offline mirror...";
     } else if (state === "connected" && this.activeTask) {
       const secs = effectiveActiveSecs(this.activeTask, Date.now());
       const suffix = summary.mode === "remote" ? `Remote (${summary.shortHost})` : "Local";
-      this.statusBarEl.setText(`⏱ ${this.activeTask.title} (${formatDurationSecs(secs)}) · ${suffix}`);
+      text = `⏱ ${this.activeTask.title} (${formatDurationSecs(secs)}) · ${suffix}`;
     } else {
-      this.statusBarEl.setText(summary.statusBarText);
+      text = summary.statusBarText;
     }
+
+    const renderKey = `${text}|${summary.tooltip}|${summary.mode}`;
+    if (this.lastStatusBarRenderKey === renderKey) {
+      return;
+    }
+    this.lastStatusBarRenderKey = renderKey;
+
+    this.statusBarEl.setText(text);
     this.statusBarEl.setAttr("title", summary.tooltip);
     this.statusBarEl.toggleClass("omcp-statusbar-remote", summary.mode === "remote");
     this.statusBarEl.toggleClass("omcp-statusbar-local", summary.mode === "local");
   }
 
+  private scheduleWorkspaceIndicatorsUpdate(): void {
+    if (this.unloading || this.workspaceIndicatorsRafId !== null) {
+      return;
+    }
+    this.workspaceIndicatorsRafId = requestAnimationFrame(() => {
+      this.workspaceIndicatorsRafId = null;
+      this.updateWorkspaceIndicators();
+    });
+  }
+
   private updateWorkspaceIndicators(): void {
     if (this.unloading) return;
+    if (this.workspaceIndicatorsRafId !== null) {
+      cancelAnimationFrame(this.workspaceIndicatorsRafId);
+      this.workspaceIndicatorsRafId = null;
+    }
 
     const mode: "local" | "remote" = this.isRemoteMode() ? "remote" : "local";
     const state = this.client?.getState() ?? "disconnected";
@@ -595,9 +679,13 @@ export default class ObsidianMcpPlugin extends Plugin {
       serverIdentityPinned: this.client?.isServerIdentityPinned(),
     });
 
-    document.body.classList.toggle("omcp-mode-remote", mode === "remote");
-    document.body.classList.toggle("omcp-mode-local", mode === "local");
-    document.body.classList.toggle("omcp-mode-offline", info.variant === "remote-offline");
+    const bodyModeSig = `${mode}|${info.variant === "remote-offline" ? 1 : 0}`;
+    if (this.lastBodyModeSig !== bodyModeSig) {
+      this.lastBodyModeSig = bodyModeSig;
+      document.body.classList.toggle("omcp-mode-remote", mode === "remote");
+      document.body.classList.toggle("omcp-mode-local", mode === "local");
+      document.body.classList.toggle("omcp-mode-offline", info.variant === "remote-offline");
+    }
 
     if (info.showBanner) {
       const fileExplorer = document.querySelector(
@@ -607,6 +695,7 @@ export default class ObsidianMcpPlugin extends Plugin {
         if (!this.sidebarCardEl) {
           this.sidebarCardEl = document.createElement("section");
           this.sidebarCardEl.className = "omcp-sidebar-card";
+          this.lastSidebarCardSig = null;
         }
         const navFiles = fileExplorer.querySelector(".nav-files-container");
         if (navFiles?.parentElement === fileExplorer) {
@@ -616,71 +705,78 @@ export default class ObsidianMcpPlugin extends Plugin {
         } else if (this.sidebarCardEl.parentElement !== fileExplorer) {
           fileExplorer.append(this.sidebarCardEl);
         }
-        this.sidebarCardEl.classList.remove(
-          "omcp-card-remote-verified",
-          "omcp-card-remote-mirrored",
-          "omcp-card-remote-metadata-only",
-          "omcp-card-remote-offline",
-        );
-        this.sidebarCardEl.classList.add(`omcp-card-${info.variant}`);
 
-        const mainEl = document.createElement("div");
-        mainEl.setAttribute("role", "button");
-        mainEl.tabIndex = 0;
-        mainEl.className = "omcp-sidebar-card-main";
-        mainEl.title = info.tooltip;
-        mainEl.addEventListener("click", () => {
-          void this.activateDashboard();
-        });
-        mainEl.addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter" || ev.key === " ") {
-            ev.preventDefault();
+        const cardSig = `${info.variant}|${info.cardHost}|${info.cardTag}|${info.cardSubtitle}|${info.tooltip}|${this.mirrorInProgress ? 1 : 0}`;
+        if (this.lastSidebarCardSig !== cardSig) {
+          this.lastSidebarCardSig = cardSig;
+          this.sidebarCardEl.classList.remove(
+            "omcp-card-remote-verified",
+            "omcp-card-remote-mirrored",
+            "omcp-card-remote-metadata-only",
+            "omcp-card-remote-offline",
+          );
+          this.sidebarCardEl.classList.add(`omcp-card-${info.variant}`);
+
+          const mainEl = document.createElement("div");
+          mainEl.setAttribute("role", "button");
+          mainEl.tabIndex = 0;
+          mainEl.className = "omcp-sidebar-card-main";
+          mainEl.title = info.tooltip;
+          mainEl.addEventListener("click", () => {
             void this.activateDashboard();
-          }
-        });
+          });
+          mainEl.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              void this.activateDashboard();
+            }
+          });
 
-        const row1 = document.createElement("div");
-        row1.className = "omcp-sidebar-card-row1";
+          const row1 = document.createElement("div");
+          row1.className = "omcp-sidebar-card-row1";
 
-        const dotEl = document.createElement("span");
-        dotEl.className = "omcp-dot";
+          const dotEl = document.createElement("span");
+          dotEl.className = "omcp-dot";
 
-        const hostEl = document.createElement("span");
-        hostEl.className = "omcp-sidebar-card-host";
-        hostEl.textContent = info.cardHost;
+          const hostEl = document.createElement("span");
+          hostEl.className = "omcp-sidebar-card-host";
+          hostEl.textContent = info.cardHost;
 
-        const tagEl = document.createElement("span");
-        tagEl.className = "omcp-sidebar-card-tag";
-        tagEl.textContent = info.cardTag;
+          const tagEl = document.createElement("span");
+          tagEl.className = "omcp-sidebar-card-tag";
+          tagEl.textContent = info.cardTag;
 
-        row1.append(dotEl, hostEl, tagEl);
+          row1.append(dotEl, hostEl, tagEl);
 
-        const subEl = document.createElement("div");
-        subEl.className = "omcp-sidebar-card-sub";
-        subEl.textContent = info.cardSubtitle;
+          const subEl = document.createElement("div");
+          subEl.className = "omcp-sidebar-card-sub";
+          subEl.textContent = info.cardSubtitle;
 
-        mainEl.append(row1, subEl);
+          mainEl.append(row1, subEl);
 
-        const syncBtn = document.createElement("button");
-        syncBtn.type = "button";
-        syncBtn.className = "omcp-sidebar-card-sync clickable-icon";
-        syncBtn.setAttribute("aria-label", "Pull offline mirror");
-        syncBtn.title = "Pull offline mirror";
-        syncBtn.disabled = this.mirrorInProgress;
-        syncBtn.classList.toggle("is-syncing", this.mirrorInProgress);
-        setIcon(syncBtn, "refresh-cw");
-        syncBtn.addEventListener("click", () => {
-          void this.pullOfflineMirror({ quiet: false });
-        });
+          const syncBtn = document.createElement("button");
+          syncBtn.type = "button";
+          syncBtn.className = "omcp-sidebar-card-sync clickable-icon";
+          syncBtn.setAttribute("aria-label", "Pull offline mirror");
+          syncBtn.title = "Pull offline mirror";
+          syncBtn.disabled = this.mirrorInProgress;
+          syncBtn.classList.toggle("is-syncing", this.mirrorInProgress);
+          setIcon(syncBtn, "refresh-cw");
+          syncBtn.addEventListener("click", () => {
+            void this.pullOfflineMirror({ quiet: false });
+          });
 
-        this.sidebarCardEl.replaceChildren(mainEl, syncBtn);
+          this.sidebarCardEl.replaceChildren(mainEl, syncBtn);
+        }
       } else if (this.sidebarCardEl) {
         this.sidebarCardEl.remove();
         this.sidebarCardEl = null;
+        this.lastSidebarCardSig = null;
       }
     } else if (this.sidebarCardEl) {
       this.sidebarCardEl.remove();
       this.sidebarCardEl = null;
+      this.lastSidebarCardSig = null;
     }
 
     this.app.workspace.iterateAllLeaves((leaf) => {
@@ -725,14 +821,20 @@ export default class ObsidianMcpPlugin extends Plugin {
         textEl.textContent = info.leafPillText;
         pill.replaceChildren(dotEl, textEl);
       }
-      pill.title = info.tooltip;
-      pill.classList.toggle("omcp-leaf-badge-verified", info.variant === "remote-verified");
-      pill.classList.toggle(
-        "omcp-leaf-badge-remote",
-        info.variant === "remote-mirrored" || info.variant === "remote-metadata-only",
-      );
-      pill.classList.toggle("omcp-leaf-badge-offline", info.variant === "remote-offline");
-      pill.classList.toggle("omcp-leaf-badge-local", mode === "local");
+      if (pill.dataset.omcpTooltip !== info.tooltip) {
+        pill.dataset.omcpTooltip = info.tooltip;
+        pill.title = info.tooltip;
+      }
+      if (pill.dataset.omcpVariant !== info.variant) {
+        pill.dataset.omcpVariant = info.variant;
+        pill.classList.toggle("omcp-leaf-badge-verified", info.variant === "remote-verified");
+        pill.classList.toggle(
+          "omcp-leaf-badge-remote",
+          info.variant === "remote-mirrored" || info.variant === "remote-metadata-only",
+        );
+        pill.classList.toggle("omcp-leaf-badge-offline", info.variant === "remote-offline");
+        pill.classList.toggle("omcp-leaf-badge-local", mode === "local");
+      }
     });
   }
 
@@ -856,47 +958,6 @@ export default class ObsidianMcpPlugin extends Plugin {
       await this.refreshAllViews();
     } catch (err) {
       new Notice(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  private async persistEmbedResize(
-    file: TFile,
-    oldSnippet: string,
-    newSnippet: string,
-    updatedContent: string,
-  ): Promise<void> {
-    await this.app.vault.modify(file, updatedContent);
-
-    if (!this.isRemoteMode()) {
-      return;
-    }
-
-    try {
-      const client = await this.ensureClient();
-      const editRes = await client.editNoteReplace({
-        path: file.path,
-        old_string: oldSnippet,
-        new_string: newSnippet,
-      });
-
-      if (this.settings.offlineMirrorEnabled) {
-        const mirrorFs = createObsidianMirrorFs(
-          this.app.vault.adapter,
-          this.getMirrorManifestPath(),
-        );
-        await recordMirroredLocalWrite(
-          mirrorFs,
-          file.path,
-          new TextEncoder().encode(updatedContent),
-          editRes.vault_hash,
-        );
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      new Notice(
-        `Resized locally, but could not sync to remote hub: ${msg}`,
-        6000,
-      );
     }
   }
 }

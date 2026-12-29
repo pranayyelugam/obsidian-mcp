@@ -28,37 +28,30 @@ function rotr(x: number, n: number): number {
   return (x >>> n) | (x << (32 - n));
 }
 
-/** Computes lowercase hex SHA-256 digest without Node built-ins. */
-export function sha256Hex(bytes: Uint8Array): string {
-  const len = bytes.length;
-  const totalLen = Math.ceil((len + 9) / 64) * 64;
-  const padded = new Uint8Array(totalLen);
-  padded.set(bytes);
-  padded[len] = 0x80;
+function processSha256Blocks(
+  view: DataView,
+  byteLength: number,
+  state: Int32Array,
+  w: Int32Array,
+): void {
+  let h0 = state[0];
+  let h1 = state[1];
+  let h2 = state[2];
+  let h3 = state[3];
+  let h4 = state[4];
+  let h5 = state[5];
+  let h6 = state[6];
+  let h7 = state[7];
 
-  const view = new DataView(padded.buffer);
-  const bitLen = len * 8;
-  view.setUint32(totalLen - 8, Math.floor(bitLen / 0x100000000), false);
-  view.setUint32(totalLen - 4, bitLen >>> 0, false);
-
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
-
-  const w = new Int32Array(64);
-
-  for (let offset = 0; offset < totalLen; offset += 64) {
+  for (let offset = 0; offset < byteLength; offset += 64) {
     for (let i = 0; i < 16; i++) {
       w[i] = view.getInt32(offset + i * 4, false);
     }
     for (let i = 16; i < 64; i++) {
-      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
+      const s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >>> 3);
+      const s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >>> 10);
       w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
     }
 
@@ -99,9 +92,51 @@ export function sha256Hex(bytes: Uint8Array): string {
     h7 = (h7 + h) | 0;
   }
 
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((word) => (word >>> 0).toString(16).padStart(8, "0"))
-    .join("");
+  state[0] = h0;
+  state[1] = h1;
+  state[2] = h2;
+  state[3] = h3;
+  state[4] = h4;
+  state[5] = h5;
+  state[6] = h6;
+  state[7] = h7;
+}
+
+/** Computes lowercase hex SHA-256 digest without Node built-ins or full-file padding copies. */
+export function sha256Hex(bytes: Uint8Array): string {
+  const len = bytes.length;
+  const fullBlockEnd = len & ~63;
+  const rem = len - fullBlockEnd;
+  const tailLen = rem + 9 <= 64 ? 64 : 128;
+
+  const tail = new Uint8Array(tailLen);
+  if (rem > 0) {
+    tail.set(bytes.subarray(fullBlockEnd));
+  }
+  tail[rem] = 0x80;
+
+  const tailView = new DataView(tail.buffer);
+  const bitLen = len * 8;
+  tailView.setUint32(tailLen - 8, Math.floor(bitLen / 0x100000000), false);
+  tailView.setUint32(tailLen - 4, bitLen >>> 0, false);
+
+  const state = new Int32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const w = new Int32Array(64);
+
+  if (fullBlockEnd > 0) {
+    const srcView = new DataView(bytes.buffer, bytes.byteOffset, fullBlockEnd);
+    processSha256Blocks(srcView, fullBlockEnd, state, w);
+  }
+  processSha256Blocks(tailView, tailLen, state, w);
+
+  let hex = "";
+  for (let i = 0; i < 8; i++) {
+    hex += (state[i] >>> 0).toString(16).padStart(8, "0");
+  }
+  return hex;
 }
 
 // ---------------------------------------------------------------------------
@@ -302,7 +337,7 @@ export function createObsidianMirrorFs(
       if (lastSlash > 0) {
         await ensureDirHierarchy(manifestPath.slice(0, lastSlash));
       }
-      await rawAdapter.write(manifestPath, JSON.stringify(manifest, null, 2));
+      await rawAdapter.write(manifestPath, JSON.stringify(manifest));
     },
   };
 }
@@ -448,6 +483,29 @@ async function ensureParentDirs(
   }
 }
 
+async function runBoundedPool<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) {
+    return;
+  }
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= items.length) {
+          break;
+        }
+        await worker(items[idx]);
+      }
+    }),
+  );
+}
+
 /** Pulls incremental updates from a remote MCP hub into a local MirrorVaultFs. */
 export async function pullVaultMirror(
   client: BaseMcpClient,
@@ -560,14 +618,13 @@ export async function pullVaultMirror(
   // 5. Tree Diff Fallback
   if (!usedDelta) {
     mode = "tree";
-    const remoteTree = await fetchFullRemoteTree(client, options.includeMedia);
-    try {
-      const c = await client.vaultChanges();
-      newFileMerkleHash = c.changes?.current_hash ?? "";
-    } catch {
-      newFileMerkleHash = "";
-    }
+    const [remoteTree, changesRes] = await Promise.all([
+      fetchFullRemoteTree(client, options.includeMedia),
+      client.vaultChanges().catch(() => null),
+    ]);
+    newFileMerkleHash = changesRes?.changes?.current_hash ?? "";
 
+    const maybeUnchanged: PendingPullItem[] = [];
     for (const [relPath, entry] of remoteTree.entries()) {
       const prev = hasOwn(nextFiles, relPath) ? nextFiles[relPath] : undefined;
       if (
@@ -575,14 +632,21 @@ export async function pullVaultMirror(
         prev &&
         prev.remoteMtimeMs >= 0 &&
         prev.remoteSize === entry.size &&
-        prev.remoteMtimeMs === entry.mtime_ms &&
-        (await fs.exists(relPath))
+        prev.remoteMtimeMs === entry.mtime_ms
       ) {
-        unchanged += 1;
+        maybeUnchanged.push({ relPath, size: entry.size, mtimeMs: entry.mtime_ms });
       } else {
         toPull.push({ relPath, size: entry.size, mtimeMs: entry.mtime_ms });
       }
     }
+
+    await runBoundedPool(maybeUnchanged, 16, async (item) => {
+      if (await fs.exists(item.relPath)) {
+        unchanged += 1;
+      } else {
+        toPull.push(item);
+      }
+    });
 
     for (const relPath of Object.keys(nextFiles)) {
       if (!remoteTree.has(relPath)) {
@@ -600,88 +664,75 @@ export async function pullVaultMirror(
 
   let pulled = 0;
   let adopted = 0;
-  let nextIdx = 0;
   let done = 0;
   const total = toPull.length;
 
-  const runWorker = async (): Promise<void> => {
-    while (true) {
-      const idx = nextIdx++;
-      if (idx >= toPull.length) {
-        break;
+  await runBoundedPool(toPull, concurrency, async (item) => {
+    try {
+      const res = await client.readVaultFileResource(item.relPath);
+      if (res.bytes.byteLength > MAX_MIRROR_FILE_BYTES) {
+        throw new Error(`File exceeds max mirror size (${MAX_MIRROR_FILE_BYTES} bytes)`);
       }
-      const item = toPull[idx];
-      try {
-        const res = await client.readVaultFileResource(item.relPath);
-        if (res.bytes.byteLength > MAX_MIRROR_FILE_BYTES) {
-          throw new Error(`File exceeds max mirror size (${MAX_MIRROR_FILE_BYTES} bytes)`);
-        }
-        const remoteSha = sha256Hex(res.bytes);
-        const prev = hasOwn(nextFiles, item.relPath) ? nextFiles[item.relPath] : undefined;
+      const remoteSha = sha256Hex(res.bytes);
+      const prev = hasOwn(nextFiles, item.relPath) ? nextFiles[item.relPath] : undefined;
 
-        if (await fs.exists(item.relPath)) {
-          const localBytes = await fs.readBinary(item.relPath);
-          const localSha = sha256Hex(localBytes);
+      if (await fs.exists(item.relPath)) {
+        const localBytes = await fs.readBinary(item.relPath);
+        const localSha = sha256Hex(localBytes);
 
-          if (localSha === remoteSha) {
-            adopted += 1;
-          } else if (prev && localSha === prev.sha256) {
-            await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
-            await fs.writeBinary(item.relPath, res.bytes);
-            pulled += 1;
-          } else {
-            let suffixIdx = 0;
-            let backupPath = buildConflictCopyPath(item.relPath, nowMs, suffixIdx);
-            while (await fs.exists(backupPath)) {
-              suffixIdx += 1;
-              backupPath = buildConflictCopyPath(item.relPath, nowMs, suffixIdx);
-            }
-            await ensureParentDirs(fs, backupPath, createdDirs, inFlightDirs);
-            await fs.writeBinary(backupPath, localBytes);
-            await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
-            await fs.writeBinary(item.relPath, res.bytes);
-            pulled += 1;
-            conflicts.push({
-              path: item.relPath,
-              backupPath,
-              reason: "preserved-local-edit",
-            });
-          }
-        } else {
+        if (localSha === remoteSha) {
+          adopted += 1;
+        } else if (prev && localSha === prev.sha256) {
           await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
           await fs.writeBinary(item.relPath, res.bytes);
           pulled += 1;
+        } else {
+          let suffixIdx = 0;
+          let backupPath = buildConflictCopyPath(item.relPath, nowMs, suffixIdx);
+          while (await fs.exists(backupPath)) {
+            suffixIdx += 1;
+            backupPath = buildConflictCopyPath(item.relPath, nowMs, suffixIdx);
+          }
+          await ensureParentDirs(fs, backupPath, createdDirs, inFlightDirs);
+          await fs.writeBinary(backupPath, localBytes);
+          await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
+          await fs.writeBinary(item.relPath, res.bytes);
+          pulled += 1;
+          conflicts.push({
+            path: item.relPath,
+            backupPath,
+            reason: "preserved-local-edit",
+          });
         }
-
-        nextFiles[item.relPath] = {
-          sha256: remoteSha,
-          remoteSize: item.size >= 0 ? item.size : res.bytes.byteLength,
-          remoteMtimeMs: item.mtimeMs,
-          syncedAtMs: nowMs,
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        errors.push({ path: item.relPath, message });
-      } finally {
-        done += 1;
-        options.onProgress?.(done, total);
+      } else {
+        await ensureParentDirs(fs, item.relPath, createdDirs, inFlightDirs);
+        await fs.writeBinary(item.relPath, res.bytes);
+        pulled += 1;
       }
-    }
-  };
 
-  if (toPull.length > 0) {
-    const workerCount = Math.min(concurrency, toPull.length);
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-  }
+      nextFiles[item.relPath] = {
+        sha256: remoteSha,
+        remoteSize: item.size >= 0 ? item.size : res.bytes.byteLength,
+        remoteMtimeMs: item.mtimeMs,
+        syncedAtMs: nowMs,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      errors.push({ path: item.relPath, message });
+    } finally {
+      done += 1;
+      options.onProgress?.(done, total);
+    }
+  });
 
   // 7. Conflict-Safe Deletions
   let deleted = 0;
   if (options.deleteRemovedFiles) {
-    for (const relPath of toDelete) {
+    await runBoundedPool(toDelete, 8, async (relPath) => {
       try {
         const prev = hasOwn(nextFiles, relPath) ? nextFiles[relPath] : undefined;
         if (!prev) {
-          continue;
+          return;
         }
         if (await fs.exists(relPath)) {
           const localSha = sha256Hex(await fs.readBinary(relPath));
@@ -703,7 +754,7 @@ export async function pullVaultMirror(
         const message = err instanceof Error ? err.message : String(err);
         errors.push({ path: relPath, message });
       }
-    }
+    });
   }
 
   // 8. Persist manifest (only advance hashes when errors.length === 0)

@@ -881,11 +881,7 @@ impl VaultStore {
             .filter(|p| parent_filter.is_none_or(|pid| p.parent_project_id.as_deref() == Some(pid)))
             .collect();
 
-        list.sort_by(|a, b| {
-            let ka = self.project_sort_key(&a.id);
-            let kb = self.project_sort_key(&b.id);
-            ka.cmp(&kb)
-        });
+        list.sort_by_cached_key(|p| self.project_sort_key(&p.id));
         Ok(list)
     }
 
@@ -1155,9 +1151,47 @@ impl VaultStore {
     /// (optionally including non-archived descendant projects).
     #[must_use]
     pub fn project_open_task_count(&self, project_id: &str, include_descendants: bool) -> usize {
-        self.project_tasks(project_id, include_descendants)
-            .into_iter()
-            .filter(|t| !t.status.is_terminal())
+        if !include_descendants {
+            return self
+                .footer
+                .tasks
+                .values()
+                .filter(|t| {
+                    !t.deleted
+                        && !t.status.is_terminal()
+                        && t.project_id.as_deref() == Some(project_id)
+                })
+                .count();
+        }
+        let descendants = self.descendant_project_ids(project_id, false);
+        if descendants.is_empty() {
+            return self
+                .footer
+                .tasks
+                .values()
+                .filter(|t| {
+                    !t.deleted
+                        && !t.status.is_terminal()
+                        && t.project_id.as_deref() == Some(project_id)
+                })
+                .count();
+        }
+        let mut allowed: FxHashSet<&str> =
+            FxHashSet::with_capacity_and_hasher(descendants.len() + 1, Default::default());
+        allowed.insert(project_id);
+        for desc_id in &descendants {
+            allowed.insert(desc_id.as_str());
+        }
+        self.footer
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.deleted
+                    && !t.status.is_terminal()
+                    && t.project_id
+                        .as_deref()
+                        .is_some_and(|pid| allowed.contains(pid))
+            })
             .count()
     }
 

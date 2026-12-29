@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::store::VaultStore;
 use crate::store::models::{
     ProjectRecord, ReminderStatus, ReminderTrigger, SpaceRecord, TaskPriority, TaskRecord,
@@ -188,6 +190,66 @@ pub fn render_dashboard_markdown(store: &VaultStore, now_ms: i64) -> String {
         .unwrap_or_default();
     let proj_labels = project_label_map(store);
 
+    let mut direct_open_tasks: FxHashMap<&str, usize> = FxHashMap::default();
+    for task in store.footer().tasks.values() {
+        if !task.deleted
+            && !task.status.is_terminal()
+            && let Some(pid) = task.project_id.as_deref()
+        {
+            *direct_open_tasks.entry(pid).or_insert(0) += 1;
+        }
+    }
+
+    let mut children_by_parent: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    for project in &projects {
+        if let Some(parent_id) = project.parent_project_id.as_deref() {
+            children_by_parent
+                .entry(parent_id)
+                .or_default()
+                .push(project.id.as_str());
+        }
+    }
+
+    let mut open_tasks_by_project: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(projects.len(), Default::default());
+    for project in &projects {
+        let count = if !project.include_subproject_tasks {
+            direct_open_tasks
+                .get(project.id.as_str())
+                .copied()
+                .unwrap_or(0)
+        } else {
+            let mut total = direct_open_tasks
+                .get(project.id.as_str())
+                .copied()
+                .unwrap_or(0);
+            if let Some(direct_children) = children_by_parent.get(project.id.as_str()) {
+                let mut stack: Vec<&str> = direct_children.clone();
+                let mut visited: FxHashSet<&str> = FxHashSet::default();
+                visited.insert(project.id.as_str());
+                while let Some(cur) = stack.pop() {
+                    if visited.insert(cur) {
+                        total += direct_open_tasks.get(cur).copied().unwrap_or(0);
+                        if let Some(grandchildren) = children_by_parent.get(cur) {
+                            stack.extend_from_slice(grandchildren);
+                        }
+                    }
+                }
+            }
+            total
+        };
+        open_tasks_by_project.insert(project.id.as_str(), count);
+    }
+
+    let mut active_scratchpads_by_project: FxHashMap<(&str, &str), usize> = FxHashMap::default();
+    for meta in store.footer().scratchpads.values() {
+        if !meta.archived && meta.superseded_by.is_none() {
+            *active_scratchpads_by_project
+                .entry((meta.space_id.as_str(), meta.project_id.as_str()))
+                .or_insert(0) += 1;
+        }
+    }
+
     let _ = writeln!(out, "---");
     let _ = writeln!(out, "obsidian-mcp-generated: true");
     if let Some(ts) = updated_at_ms {
@@ -232,18 +294,14 @@ pub fn render_dashboard_markdown(store: &VaultStore, now_ms: i64) -> String {
                 );
             } else {
                 for project in space_projects {
-                    let open_tasks = store
-                        .project_open_task_count(&project.id, project.include_subproject_tasks);
-                    let scratchpads = store
-                        .list_scratchpads(
-                            Some(&space.id),
-                            Some(&project.id),
-                            None,
-                            None,
-                            false,
-                            false,
-                        )
-                        .map_or(0, |v| v.len());
+                    let open_tasks = open_tasks_by_project
+                        .get(project.id.as_str())
+                        .copied()
+                        .unwrap_or(0);
+                    let scratchpads = active_scratchpads_by_project
+                        .get(&(space.id.as_str(), project.id.as_str()))
+                        .copied()
+                        .unwrap_or(0);
                     let board_path =
                         store.project_board_md_path(&project.id).unwrap_or_else(|| {
                             format!("Spaces/{}/{}/_board.md", space.slug, project.slug)
