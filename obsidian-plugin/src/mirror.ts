@@ -751,3 +751,30 @@ export async function pullVaultMirror(
     durationMs: Date.now() - startMs,
   };
 }
+
+/**
+ * Records a locally persisted write that was already synced to the remote hub
+ * so the next mirror pull sees matching SHA-256 and avoids conflict backups.
+ */
+export async function recordMirroredLocalWrite(
+  fs: MirrorVaultFs,
+  relPath: string,
+  bytes: Uint8Array,
+  newVaultHash?: string,
+): Promise<void> {
+  const manifest = await fs.readManifest();
+  if (!manifest) {
+    return;
+  }
+  const nowMs = Date.now();
+  manifest.files[relPath] = {
+    sha256: sha256Hex(bytes),
+    remoteSize: bytes.byteLength,
+    remoteMtimeMs: nowMs,
+    syncedAtMs: nowMs,
+  };
+  if (newVaultHash && newVaultHash.trim().length > 0) {
+    manifest.lastVaultHash = newVaultHash.trim();
+  }
+  await fs.writeManifest(manifest);
+}

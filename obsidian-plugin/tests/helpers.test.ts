@@ -1,11 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildProjectHierarchyLabels,
+  collectTaskTagsWithCounts,
   computeGraphLayout,
+  computeTagTransition,
   effectiveActiveSecs,
+  filterTasksByTags,
   formatDurationSecs,
   formatDueLabel,
   formatWorkspaceBanner,
+  normalizeTag,
+  normalizeTaskTags,
+  parseQuickAddInput,
   partitionVisibleTags,
   resolveBinaryCandidates,
   slugifyFilename,
@@ -422,5 +428,111 @@ describe("helpers", () => {
       visible: [],
       overflow: ["a", "b"],
     });
+  });
+
+  test("normalizeTag and normalizeTaskTags clean, lowercase, collapse whitespace, and deduplicate", () => {
+    expect(normalizeTag("  ##Backend  ")).toBe("backend");
+    expect(normalizeTag("  #API   v2 ")).toBe("api-v2");
+    expect(normalizeTag("#  Perf")).toBe("perf");
+    expect(normalizeTag("   ")).toBe("");
+    expect(normalizeTag("###")).toBe("");
+
+    expect(
+      normalizeTaskTags(["#Backend", "backend", "  ", "###", "#API v2", "perf", "API   v2"]),
+    ).toEqual(["backend", "api-v2", "perf"]);
+  });
+
+  test("parseQuickAddInput extracts inline #tags while preserving URLs, standalone #, and non-empty fallback", () => {
+    expect(parseQuickAddInput("Fix cache race #perf #backend")).toEqual({
+      title: "Fix cache race",
+      tags: ["perf", "backend"],
+    });
+    expect(parseQuickAddInput("#Urgent Fix #API/v2 #urgent")).toEqual({
+      title: "Fix",
+      tags: ["urgent", "api/v2"],
+    });
+    expect(parseQuickAddInput("Review https://example.com/docs#section # 123 #docs")).toEqual({
+      title: "Review https://example.com/docs#section # 123",
+      tags: ["docs"],
+    });
+    expect(parseQuickAddInput("   #perf #backend  ")).toEqual({
+      title: "#perf #backend",
+      tags: ["perf", "backend"],
+    });
+    expect(parseQuickAddInput("   ")).toEqual({ title: "", tags: [] });
+  });
+
+  test("collectTaskTagsWithCounts counts normalized tags on non-deleted tasks sorted by count desc then tag asc", () => {
+    const mkTask = (id: string, tags: string[], deleted = false): TaskDto => ({
+      id,
+      title: id,
+      status: "todo",
+      priority: "medium",
+      tags,
+      active_ms: 0,
+      active_secs: 0,
+      intervals: [],
+      blocked_by: [],
+      created_at_ms: 1,
+      updated_at_ms: 1,
+      deleted,
+    });
+
+    const tasks: TaskDto[] = [
+      mkTask("t1", ["hosting", "#Security", "security"]),
+      mkTask("t2", ["hosting", "ops"]),
+      mkTask("t3", ["api", "hosting"]),
+      mkTask("t4", ["deleted-tag", "hosting"], true),
+      mkTask("t5", []),
+    ];
+
+    expect(collectTaskTagsWithCounts(tasks)).toEqual([
+      { tag: "hosting", count: 3 },
+      { tag: "api", count: 1 },
+      { tag: "ops", count: 1 },
+      { tag: "security", count: 1 },
+    ]);
+  });
+
+  test("filterTasksByTags handles any, all, empty selection, and untaggedOnly", () => {
+    const mkTask = (id: string, tags: string[]): TaskDto => ({
+      id,
+      title: id,
+      status: "todo",
+      priority: "medium",
+      tags,
+      active_ms: 0,
+      active_secs: 0,
+      intervals: [],
+      blocked_by: [],
+      created_at_ms: 1,
+      updated_at_ms: 1,
+      deleted: false,
+    });
+
+    const tasks: TaskDto[] = [
+      mkTask("a", ["perf", "backend"]),
+      mkTask("b", ["perf"]),
+      mkTask("c", ["frontend"]),
+      mkTask("d", []),
+    ];
+
+    expect(filterTasksByTags(tasks, [], "any").map((t) => t.id)).toEqual(["a", "b", "c", "d"]);
+    expect(filterTasksByTags(tasks, ["#Perf", "frontend"], "any").map((t) => t.id)).toEqual([
+      "a",
+      "b",
+      "c",
+    ]);
+    expect(filterTasksByTags(tasks, ["perf", "backend"], "all").map((t) => t.id)).toEqual(["a"]);
+    expect(filterTasksByTags(tasks, ["perf"], "any", true).map((t) => t.id)).toEqual(["d"]);
+  });
+
+  test("computeTagTransition updates tags for drag-and-drop between tag columns and Untagged", () => {
+    expect(computeTagTransition(["a", "b"], "a", "c")).toEqual(["b", "c"]);
+    expect(computeTagTransition(["a", "b"], "a", "b")).toEqual(["b"]);
+    expect(computeTagTransition(["a", "b"], "a", "a")).toEqual(["a", "b"]);
+    expect(computeTagTransition([], null, "#Backend")).toEqual(["backend"]);
+    expect(computeTagTransition(["a", "b"], "a", null)).toEqual([]);
+    expect(computeTagTransition(["#A", "b"], "a", "#C")).toEqual(["b", "c"]);
   });
 });

@@ -42,7 +42,918 @@ __export(exports_main, {
   default: () => ObsidianMcpPlugin
 });
 module.exports = __toCommonJS(exports_main);
-var import_obsidian6 = require("obsidian");
+var import_obsidian7 = require("obsidian");
+
+// src/embed_resize.ts
+var import_obsidian = require("obsidian");
+
+// src/embed_resize_utils.ts
+function normalizeEmbedTarget(raw) {
+  if (!raw || typeof raw !== "string") {
+    return "";
+  }
+  let s = raw.trim();
+  const hashIdx = s.indexOf("#");
+  if (hashIdx >= 0) {
+    s = s.slice(0, hashIdx);
+  }
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    s = s.replace(/%20/gi, " ");
+  }
+  s = s.replace(/\\/g, "/");
+  s = s.replace(/^(?:\.\/|\/)+/, "");
+  return s.trim().toLowerCase();
+}
+function targetsEqualOrSuffix(a, b) {
+  if (a === b) {
+    return true;
+  }
+  return a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+}
+function embedTargetsMatch(markdownTarget, domSrc) {
+  const a = normalizeEmbedTarget(markdownTarget);
+  const b = normalizeEmbedTarget(domSrc);
+  if (!a || !b) {
+    return false;
+  }
+  if (targetsEqualOrSuffix(a, b)) {
+    return true;
+  }
+  const aNoMd = a.endsWith(".md") ? a.slice(0, -3) : a;
+  const bNoMd = b.endsWith(".md") ? b.slice(0, -3) : b;
+  if (!aNoMd || !bNoMd) {
+    return false;
+  }
+  return targetsEqualOrSuffix(aNoMd, bNoMd);
+}
+function snapResizeWidth(rawPx, minPx = 120, maxPx = 2000, step = 10) {
+  const effectiveMax = Math.max(minPx, maxPx);
+  if (!Number.isFinite(rawPx)) {
+    return minPx;
+  }
+  const safeStep = step > 0 ? step : 1;
+  const rounded = Math.round(rawPx / safeStep) * safeStep;
+  return Math.min(effectiveMax, Math.max(minPx, rounded));
+}
+function isWidthDimensionSegment(segment) {
+  const s = segment.trim();
+  return /^\d+(?:x\d+)?$/i.test(s) || /^\d+%$/.test(s);
+}
+function isEscaped(text, index) {
+  let backslashes = 0;
+  let i = index - 1;
+  while (i >= 0 && text[i] === "\\") {
+    backslashes += 1;
+    i -= 1;
+  }
+  return backslashes % 2 === 1;
+}
+function matchFenceLine(text, lineStart) {
+  let i = lineStart;
+  while (i < text.length && (text[i] === " " || text[i] === "\t")) {
+    i += 1;
+  }
+  const ch = text[i];
+  if (ch !== "`" && ch !== "~") {
+    return null;
+  }
+  let len = 0;
+  while (i + len < text.length && text[i + len] === ch) {
+    len += 1;
+  }
+  if (len < 3) {
+    return null;
+  }
+  let lineEnd = text.indexOf(`
+`, i + len);
+  if (lineEnd < 0) {
+    lineEnd = text.length;
+  }
+  const info = text.slice(i + len, lineEnd);
+  const hasBacktickInInfo = ch === "`" && info.includes("`");
+  return { char: ch, len, lineEnd, hasBacktickInInfo };
+}
+function isClosingFenceLine(text, lineStart, fenceChar, minLen) {
+  let i = lineStart;
+  while (i < text.length && (text[i] === " " || text[i] === "\t")) {
+    i += 1;
+  }
+  let len = 0;
+  while (i + len < text.length && text[i + len] === fenceChar) {
+    len += 1;
+  }
+  if (len < minLen) {
+    return null;
+  }
+  let j = i + len;
+  while (j < text.length && (text[j] === " " || text[j] === "\t" || text[j] === "\r")) {
+    j += 1;
+  }
+  if (j === text.length || text[j] === `
+`) {
+    return j < text.length ? j + 1 : j;
+  }
+  return null;
+}
+function findInlineCodeSpanEnd(text, start, tickLen) {
+  let i = start + tickLen;
+  while (i < text.length) {
+    if (text[i] === `
+`) {
+      let next = i + 1;
+      while (next < text.length && (text[next] === " " || text[next] === "\t" || text[next] === "\r")) {
+        next += 1;
+      }
+      if (next < text.length && text[next] === `
+`) {
+        return null;
+      }
+    }
+    if (text[i] === "`") {
+      let runLen = 0;
+      while (i + runLen < text.length && text[i + runLen] === "`") {
+        runLen += 1;
+      }
+      if (runLen === tickLen) {
+        return i + runLen;
+      }
+      i += runLen;
+      continue;
+    }
+    i += 1;
+  }
+  return null;
+}
+function parseMarkdownImageAt(text, start) {
+  let i = start + 2;
+  let bracketDepth = 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === `
+`) {
+      return null;
+    }
+    if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      bracketDepth -= 1;
+      if (bracketDepth === 0) {
+        break;
+      }
+    }
+    i += 1;
+  }
+  if (bracketDepth !== 0 || i >= text.length || text[i + 1] !== "(") {
+    return null;
+  }
+  const alt = text.slice(start + 2, i);
+  const openParen = i + 1;
+  let j = openParen + 1;
+  while (j < text.length && (text[j] === " " || text[j] === "\t")) {
+    j += 1;
+  }
+  if (j >= text.length || text[j] === `
+`) {
+    return null;
+  }
+  let destPath = "";
+  if (text[j] === "<") {
+    j += 1;
+    const destStart = j;
+    while (j < text.length && text[j] !== ">" && text[j] !== `
+`) {
+      if (text[j] === "\\" && j + 1 < text.length) {
+        j += 2;
+        continue;
+      }
+      j += 1;
+    }
+    if (j >= text.length || text[j] !== ">") {
+      return null;
+    }
+    destPath = text.slice(destStart, j);
+    j += 1;
+  } else {
+    const destStart = j;
+    let parenDepth2 = 0;
+    while (j < text.length) {
+      const ch = text[j];
+      if (ch === "\\" && j + 1 < text.length) {
+        j += 2;
+        continue;
+      }
+      if (ch === " " || ch === "\t" || ch === `
+` || ch === "\r") {
+        break;
+      }
+      if (ch === "(") {
+        parenDepth2 += 1;
+      } else if (ch === ")") {
+        if (parenDepth2 === 0) {
+          break;
+        }
+        parenDepth2 -= 1;
+      }
+      j += 1;
+    }
+    destPath = text.slice(destStart, j);
+    if (!destPath) {
+      return null;
+    }
+  }
+  let parenDepth = 1;
+  let quote = null;
+  while (j < text.length) {
+    const ch = text[j];
+    if (ch === "\\" && j + 1 < text.length) {
+      j += 2;
+      continue;
+    }
+    if (ch === `
+`) {
+      return null;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        const rawParenInner = text.slice(openParen + 1, j);
+        return {
+          end: j + 1,
+          alt,
+          destPath,
+          rawParenInner
+        };
+      }
+    }
+    j += 1;
+  }
+  return null;
+}
+function scanEmbedMatches(markdown, domSrc) {
+  const matches = [];
+  let i = 0;
+  let atLineStart = true;
+  while (i < markdown.length) {
+    if (atLineStart) {
+      const fence = matchFenceLine(markdown, i);
+      if (fence && !fence.hasBacktickInInfo) {
+        let scan = fence.lineEnd < markdown.length ? fence.lineEnd + 1 : markdown.length;
+        while (scan < markdown.length) {
+          const closedEnd = isClosingFenceLine(markdown, scan, fence.char, fence.len);
+          if (closedEnd !== null) {
+            scan = closedEnd;
+            break;
+          }
+          const nl = markdown.indexOf(`
+`, scan);
+          scan = nl < 0 ? markdown.length : nl + 1;
+        }
+        i = scan;
+        atLineStart = true;
+        continue;
+      }
+    }
+    const ch = markdown[i];
+    if (ch === `
+`) {
+      atLineStart = true;
+      i += 1;
+      continue;
+    }
+    atLineStart = false;
+    if (ch === "`") {
+      let tickLen = 0;
+      while (i + tickLen < markdown.length && markdown[i + tickLen] === "`") {
+        tickLen += 1;
+      }
+      const spanEnd = findInlineCodeSpanEnd(markdown, i, tickLen);
+      if (spanEnd !== null) {
+        i = spanEnd;
+        atLineStart = i > 0 && markdown[i - 1] === `
+`;
+        continue;
+      }
+      i += tickLen;
+      continue;
+    }
+    if (ch === "!" && !isEscaped(markdown, i)) {
+      if (markdown.startsWith("![[", i)) {
+        const lineEnd = markdown.indexOf(`
+`, i + 3);
+        const searchLimit = lineEnd < 0 ? markdown.length : lineEnd;
+        const closeIdx = markdown.indexOf("]]", i + 3);
+        if (closeIdx >= 0 && closeIdx < searchLimit) {
+          const inner = markdown.slice(i + 3, closeIdx);
+          const pipeIdx = inner.indexOf("|");
+          const rawTarget = pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner;
+          if (rawTarget.trim() && embedTargetsMatch(rawTarget, domSrc)) {
+            matches.push({
+              kind: "wikilink",
+              start: i,
+              end: closeIdx + 2,
+              oldSnippet: markdown.slice(i, closeIdx + 2),
+              target: rawTarget,
+              innerOrAlt: inner
+            });
+          }
+          i = closeIdx + 2;
+          continue;
+        }
+      } else if (markdown[i + 1] === "[") {
+        const parsed = parseMarkdownImageAt(markdown, i);
+        if (parsed) {
+          if (embedTargetsMatch(parsed.destPath, domSrc)) {
+            matches.push({
+              kind: "markdown",
+              start: i,
+              end: parsed.end,
+              oldSnippet: markdown.slice(i, parsed.end),
+              target: parsed.destPath,
+              innerOrAlt: parsed.alt,
+              rawParenInner: parsed.rawParenInner
+            });
+          }
+          i = parsed.end;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+  return matches;
+}
+function buildUpdatedWidthParts(parts, newWidthPx) {
+  const next = [...parts];
+  if (next.length > 0 && isWidthDimensionSegment(next[next.length - 1])) {
+    next.pop();
+  }
+  if (newWidthPx !== null) {
+    next.push(String(Math.round(newWidthPx)));
+  }
+  return next;
+}
+function updateEmbedWidthInMarkdown(markdown, domSrc, occurrenceIndex, newWidthPx) {
+  const matches = scanEmbedMatches(markdown, domSrc);
+  if (matches.length === 0) {
+    return null;
+  }
+  let chosen = occurrenceIndex >= 0 && occurrenceIndex < matches.length ? matches[occurrenceIndex] : undefined;
+  if (!chosen && matches.length === 1) {
+    chosen = matches[0];
+  }
+  if (!chosen) {
+    return null;
+  }
+  let newSnippet;
+  if (chosen.kind === "wikilink") {
+    const parts = chosen.innerOrAlt.split("|");
+    const pathAndSubpath = parts[0];
+    const rest = buildUpdatedWidthParts(parts.slice(1), newWidthPx);
+    newSnippet = `![[${[pathAndSubpath, ...rest].join("|")}]]`;
+  } else {
+    const altParts = chosen.innerOrAlt.split("|");
+    const updatedAlt = buildUpdatedWidthParts(altParts, newWidthPx).join("|");
+    newSnippet = `![${updatedAlt}](${chosen.rawParenInner ?? ""})`;
+  }
+  if (newSnippet === chosen.oldSnippet) {
+    return {
+      updated: markdown,
+      oldSnippet: chosen.oldSnippet,
+      newSnippet
+    };
+  }
+  const updated = markdown.slice(0, chosen.start) + newSnippet + markdown.slice(chosen.end);
+  return {
+    updated,
+    oldSnippet: chosen.oldSnippet,
+    newSnippet
+  };
+}
+
+// src/embed_resize.ts
+var IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|avif)(?:$|[?#])/i;
+var VIEW_CONTAINER_SELECTOR = ".markdown-preview-view, .markdown-source-view.is-live-preview";
+var EXCALIDRAW_VISUAL_SELECTOR = '.excalidraw-embedded-img, .excalidraw-svg, img[filesource*=".excalidraw"]';
+function captureInlineStyles(el) {
+  return {
+    widthValue: el.style.getPropertyValue("width"),
+    widthPriority: el.style.getPropertyPriority("width"),
+    maxWidthValue: el.style.getPropertyValue("max-width"),
+    maxWidthPriority: el.style.getPropertyPriority("max-width"),
+    heightValue: el.style.getPropertyValue("height"),
+    heightPriority: el.style.getPropertyPriority("height")
+  };
+}
+function restoreInlineStyles(el, saved) {
+  if (saved.widthValue) {
+    el.style.setProperty("width", saved.widthValue, saved.widthPriority);
+  } else {
+    el.style.removeProperty("width");
+  }
+  if (saved.maxWidthValue) {
+    el.style.setProperty("max-width", saved.maxWidthValue, saved.maxWidthPriority);
+  } else {
+    el.style.removeProperty("max-width");
+  }
+  if (saved.heightValue) {
+    el.style.setProperty("height", saved.heightValue, saved.heightPriority);
+  } else {
+    el.style.removeProperty("height");
+  }
+}
+function clearInlineWidthOverrides(el) {
+  el.style.removeProperty("width");
+  el.style.removeProperty("max-width");
+  el.style.removeProperty("height");
+}
+function isExcalidrawEmbed(embedEl) {
+  const srcAttr = (embedEl.getAttribute("src") ?? "").toLowerCase();
+  if (srcAttr.includes(".excalidraw")) {
+    return true;
+  }
+  return Boolean(embedEl.querySelector(EXCALIDRAW_VISUAL_SELECTOR));
+}
+function isResizableEmbedElement(embedEl) {
+  if (embedEl.closest(".omcp-root")) {
+    return false;
+  }
+  if (!embedEl.closest(VIEW_CONTAINER_SELECTOR)) {
+    return false;
+  }
+  if (embedEl.tagName === "IMG") {
+    if (embedEl.closest(".internal-embed") || embedEl.closest(".markdown-embed") || embedEl.closest(".view-header") || embedEl.closest(".metadata-container")) {
+      return false;
+    }
+    return true;
+  }
+  if (embedEl.classList.contains("excalidraw-svg")) {
+    return !embedEl.closest(".internal-embed");
+  }
+  if (!embedEl.classList.contains("internal-embed")) {
+    return false;
+  }
+  if (isExcalidrawEmbed(embedEl)) {
+    return true;
+  }
+  if (embedEl.classList.contains("markdown-embed")) {
+    return false;
+  }
+  if (embedEl.classList.contains("image-embed")) {
+    return true;
+  }
+  const srcAttr = embedEl.getAttribute("src") ?? "";
+  if (srcAttr && IMAGE_EXT_RE.test(srcAttr)) {
+    return Boolean(embedEl.querySelector("img"));
+  }
+  const img = embedEl.querySelector("img");
+  return Boolean(img && !img.closest(".markdown-embed-content"));
+}
+function findVisualElement(embedEl) {
+  return embedEl.querySelector("img.excalidraw-embedded-img") ?? embedEl.querySelector(".excalidraw-svg svg") ?? embedEl.querySelector(".excalidraw-svg") ?? embedEl.querySelector("img") ?? embedEl;
+}
+function extractPathFromUrl(rawSrc) {
+  const trimmed = rawSrc.trim();
+  if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("blob:")) {
+    return null;
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      return url.pathname.replace(/^\/+/, "") || null;
+    } catch {
+      return trimmed.split(/[?#]/)[0] || null;
+    }
+  }
+  return trimmed.split(/[?#]/)[0] || null;
+}
+function resolveDomSrc(embedEl, visualEl) {
+  const embedSrc = embedEl.getAttribute("src")?.trim();
+  if (embedSrc) {
+    return embedSrc;
+  }
+  const visualFileSource = visualEl.getAttribute("filesource")?.trim();
+  if (visualFileSource) {
+    return visualFileSource;
+  }
+  const embedFileSource = embedEl.getAttribute("filesource")?.trim();
+  if (embedFileSource) {
+    return embedFileSource;
+  }
+  const imgEl = visualEl instanceof HTMLImageElement ? visualEl : embedEl.querySelector("img");
+  if (imgEl) {
+    const rawAttr = imgEl.getAttribute("src") || imgEl.src || "";
+    const parsed = extractPathFromUrl(rawAttr);
+    if (parsed) {
+      return parsed;
+    }
+  }
+  const alt = visualEl.getAttribute("alt")?.trim() || embedEl.getAttribute("alt")?.trim();
+  return alt || null;
+}
+
+class EmbedResizeController {
+  app;
+  opts;
+  handleEl = null;
+  badgeEl = null;
+  hoveredEmbed = null;
+  hoveredVisual = null;
+  dragSession = null;
+  hoverRafId = null;
+  lastPointerTarget = null;
+  committing = false;
+  started = false;
+  constructor(app, opts) {
+    this.app = app;
+    this.opts = opts;
+  }
+  start() {
+    if (this.started) {
+      return;
+    }
+    this.started = true;
+    const handle = document.createElement("div");
+    handle.className = "omcp-embed-resize-handle";
+    handle.setAttribute("role", "separator");
+    handle.setAttribute("aria-orientation", "vertical");
+    handle.setAttribute("aria-label", "Drag to resize embed width");
+    handle.title = "Drag to resize · Double-click to reset";
+    const badge = document.createElement("div");
+    badge.className = "omcp-embed-resize-badge";
+    badge.setAttribute("aria-hidden", "true");
+    document.body.append(handle, badge);
+    this.handleEl = handle;
+    this.badgeEl = badge;
+    handle.addEventListener("pointerdown", this.onHandlePointerDown);
+    handle.addEventListener("dblclick", this.onHandleDoubleClick);
+    document.addEventListener("pointermove", this.onDocumentPointerMove, { passive: true });
+    document.addEventListener("pointerup", this.onDocumentPointerUp);
+    document.addEventListener("pointercancel", this.onDocumentPointerCancel);
+    document.addEventListener("scroll", this.onDocumentScroll, true);
+    window.addEventListener("blur", this.onWindowBlur);
+  }
+  destroy() {
+    if (!this.started) {
+      return;
+    }
+    this.started = false;
+    if (this.hoverRafId !== null) {
+      cancelAnimationFrame(this.hoverRafId);
+      this.hoverRafId = null;
+    }
+    if (this.dragSession) {
+      restoreInlineStyles(this.dragSession.visualEl, this.dragSession.savedVisualStyles);
+      if (this.dragSession.savedEmbedStyles) {
+        restoreInlineStyles(this.dragSession.embedEl, this.dragSession.savedEmbedStyles);
+      }
+      this.dragSession = null;
+    }
+    document.body.classList.remove("omcp-embed-resizing-active");
+    document.removeEventListener("pointermove", this.onDocumentPointerMove);
+    document.removeEventListener("pointerup", this.onDocumentPointerUp);
+    document.removeEventListener("pointercancel", this.onDocumentPointerCancel);
+    document.removeEventListener("scroll", this.onDocumentScroll, true);
+    window.removeEventListener("blur", this.onWindowBlur);
+    if (this.handleEl) {
+      this.handleEl.removeEventListener("pointerdown", this.onHandlePointerDown);
+      this.handleEl.removeEventListener("dblclick", this.onHandleDoubleClick);
+      this.handleEl.remove();
+      this.handleEl = null;
+    }
+    if (this.badgeEl) {
+      this.badgeEl.remove();
+      this.badgeEl = null;
+    }
+    this.hoveredEmbed = null;
+    this.hoveredVisual = null;
+    this.lastPointerTarget = null;
+  }
+  onDocumentPointerMove = (ev) => {
+    if (this.dragSession) {
+      this.updateDrag(ev);
+      return;
+    }
+    this.lastPointerTarget = ev.target;
+    if (this.hoverRafId === null) {
+      this.hoverRafId = requestAnimationFrame(() => {
+        this.hoverRafId = null;
+        this.evaluateHoverTarget(this.lastPointerTarget);
+      });
+    }
+  };
+  onDocumentScroll = () => {
+    if (!this.dragSession) {
+      this.hideHandle();
+    }
+  };
+  onWindowBlur = () => {
+    if (this.dragSession) {
+      this.cancelDrag();
+    }
+    this.hideHandle();
+  };
+  onHandlePointerDown = (ev) => {
+    if (ev.button !== 0 || !this.opts.isEnabled() || this.committing) {
+      return;
+    }
+    if (!this.hoveredEmbed || !this.hoveredVisual || !this.handleEl) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    try {
+      this.handleEl.setPointerCapture(ev.pointerId);
+    } catch {}
+    const visualRect = this.hoveredVisual.getBoundingClientRect();
+    const paneContainer = this.hoveredEmbed.closest(".markdown-preview-sizer, .cm-content, .markdown-preview-view, .markdown-source-view") ?? this.hoveredVisual.parentElement;
+    const parentContainerWidth = paneContainer ? Math.round(paneContainer.getBoundingClientRect().width) : Math.round(visualRect.width);
+    const savedVisualStyles = captureInlineStyles(this.hoveredVisual);
+    const savedEmbedStyles = this.hoveredEmbed !== this.hoveredVisual ? captureInlineStyles(this.hoveredEmbed) : null;
+    this.dragSession = {
+      pointerId: ev.pointerId,
+      embedEl: this.hoveredEmbed,
+      visualEl: this.hoveredVisual,
+      startX: ev.clientX,
+      startWidth: visualRect.width,
+      currentWidth: Math.round(visualRect.width),
+      parentContainerWidth,
+      maxWidth: Math.max(parentContainerWidth, 1600),
+      savedVisualStyles,
+      savedEmbedStyles
+    };
+    document.body.classList.add("omcp-embed-resizing-active");
+    this.handleEl.classList.add("is-dragging", "is-visible");
+    this.updateBadge(Math.round(visualRect.width), visualRect, parentContainerWidth);
+  };
+  onDocumentPointerUp = (ev) => {
+    if (!this.dragSession || ev.pointerId !== this.dragSession.pointerId) {
+      return;
+    }
+    const session = this.dragSession;
+    this.finishDragVisualState(session);
+    const finalWidth = session.currentWidth;
+    if (Math.abs(finalWidth - session.startWidth) >= 4) {
+      this.commitResize(session.embedEl, session.visualEl, finalWidth, false, session.savedVisualStyles, session.savedEmbedStyles);
+    } else {
+      restoreInlineStyles(session.visualEl, session.savedVisualStyles);
+      if (session.savedEmbedStyles) {
+        restoreInlineStyles(session.embedEl, session.savedEmbedStyles);
+      }
+    }
+  };
+  onDocumentPointerCancel = (ev) => {
+    if (!this.dragSession || ev.pointerId !== this.dragSession.pointerId) {
+      return;
+    }
+    this.cancelDrag();
+  };
+  onHandleDoubleClick = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (!this.opts.isEnabled() || this.committing) {
+      return;
+    }
+    if (!this.hoveredEmbed || !this.hoveredVisual) {
+      return;
+    }
+    this.commitResize(this.hoveredEmbed, this.hoveredVisual, null, true);
+  };
+  cancelDrag() {
+    const session = this.dragSession;
+    if (!session) {
+      return;
+    }
+    this.finishDragVisualState(session);
+    restoreInlineStyles(session.visualEl, session.savedVisualStyles);
+    if (session.savedEmbedStyles) {
+      restoreInlineStyles(session.embedEl, session.savedEmbedStyles);
+    }
+  }
+  finishDragVisualState(session) {
+    this.dragSession = null;
+    if (this.handleEl) {
+      try {
+        if (this.handleEl.hasPointerCapture(session.pointerId)) {
+          this.handleEl.releasePointerCapture(session.pointerId);
+        }
+      } catch {}
+      this.handleEl.classList.remove("is-dragging");
+    }
+    if (this.badgeEl) {
+      this.badgeEl.classList.remove("is-visible");
+    }
+    document.body.classList.remove("omcp-embed-resizing-active");
+  }
+  updateDrag(ev) {
+    const session = this.dragSession;
+    if (!session) {
+      return;
+    }
+    const rawWidth = session.startWidth + (ev.clientX - session.startX);
+    const step = ev.altKey ? 1 : 10;
+    const nextWidth = snapResizeWidth(rawWidth, 120, session.maxWidth, step);
+    session.currentWidth = nextWidth;
+    session.visualEl.style.setProperty("width", `${nextWidth}px`, "important");
+    session.visualEl.style.setProperty("max-width", "100%", "important");
+    session.visualEl.style.setProperty("height", "auto", "important");
+    if (session.embedEl !== session.visualEl && (session.embedEl.style.width || session.embedEl.hasAttribute("width"))) {
+      session.embedEl.style.setProperty("width", `${nextWidth}px`, "important");
+    }
+    const rect = session.visualEl.getBoundingClientRect();
+    this.positionHandle(rect);
+    this.updateBadge(nextWidth, rect, session.parentContainerWidth);
+  }
+  evaluateHoverTarget(target) {
+    if (!this.opts.isEnabled()) {
+      this.hideHandle();
+      return;
+    }
+    if (!(target instanceof Node)) {
+      this.hideHandle();
+      return;
+    }
+    if (this.handleEl && (target === this.handleEl || this.handleEl.contains(target))) {
+      if (this.hoveredVisual && this.hoveredVisual.isConnected) {
+        this.positionHandle(this.hoveredVisual.getBoundingClientRect());
+        return;
+      }
+      this.hideHandle();
+      return;
+    }
+    const el = target instanceof Element ? target : target.parentElement;
+    if (!el) {
+      this.hideHandle();
+      return;
+    }
+    const embedEl = this.findCandidateEmbed(el);
+    if (!embedEl) {
+      this.hideHandle();
+      return;
+    }
+    const visualEl = findVisualElement(embedEl);
+    const rect = visualEl.getBoundingClientRect();
+    if (rect.width < 48 || rect.height < 36) {
+      this.hideHandle();
+      return;
+    }
+    this.hoveredEmbed = embedEl;
+    this.hoveredVisual = visualEl;
+    this.positionHandle(rect);
+  }
+  findCandidateEmbed(el) {
+    if (el.closest(".omcp-root")) {
+      return null;
+    }
+    const internalEmbed = el.closest(".internal-embed");
+    if (internalEmbed instanceof HTMLElement && isResizableEmbedElement(internalEmbed)) {
+      return internalEmbed;
+    }
+    const excalidrawSvg = el.closest(".excalidraw-svg");
+    if (excalidrawSvg instanceof HTMLElement && isResizableEmbedElement(excalidrawSvg)) {
+      return excalidrawSvg;
+    }
+    const imgEl = el.closest("img");
+    if (imgEl instanceof HTMLElement && isResizableEmbedElement(imgEl)) {
+      return imgEl;
+    }
+    return null;
+  }
+  positionHandle(rect) {
+    if (!this.handleEl) {
+      return;
+    }
+    if (rect.width < 48 || rect.height < 36 || rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
+      this.hideHandle();
+      return;
+    }
+    const handleHeight = Math.round(Math.min(56, Math.max(28, rect.height * 0.45)));
+    const top = Math.round(Math.min(window.innerHeight - handleHeight - 4, Math.max(4, rect.top + (rect.height - handleHeight) / 2)));
+    const left = Math.round(Math.min(window.innerWidth - 14, Math.max(4, rect.right - 6)));
+    this.handleEl.style.top = `${top}px`;
+    this.handleEl.style.left = `${left}px`;
+    this.handleEl.style.height = `${handleHeight}px`;
+    this.handleEl.classList.add("is-visible");
+  }
+  updateBadge(widthPx, rect, parentContainerWidth) {
+    if (!this.badgeEl) {
+      return;
+    }
+    const clampedToPane = parentContainerWidth > 0 && widthPx >= Math.round(parentContainerWidth);
+    this.badgeEl.textContent = clampedToPane ? `${widthPx}px · 100%` : `${widthPx}px`;
+    const top = Math.round(Math.max(8, rect.top + Math.min(24, rect.height * 0.25)));
+    const left = Math.round(Math.max(8, Math.min(window.innerWidth - 108, rect.right - 92)));
+    this.badgeEl.style.top = `${top}px`;
+    this.badgeEl.style.left = `${left}px`;
+    this.badgeEl.classList.add("is-visible");
+  }
+  hideHandle() {
+    if (this.handleEl) {
+      this.handleEl.classList.remove("is-visible");
+    }
+    if (!this.dragSession) {
+      this.hoveredEmbed = null;
+      this.hoveredVisual = null;
+    }
+  }
+  resolveLeafAndFile(embedEl) {
+    let matchedFile = null;
+    let matchedContainer = null;
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      if (matchedFile && matchedContainer) {
+        return;
+      }
+      const container = leaf.view?.containerEl;
+      if (container && container.contains(embedEl)) {
+        const viewWithFile = leaf.view;
+        matchedFile = viewWithFile?.file ?? null;
+        matchedContainer = embedEl.closest(VIEW_CONTAINER_SELECTOR) ?? container;
+      }
+    });
+    if (!matchedFile) {
+      matchedFile = this.app.workspace.getActiveFile();
+    }
+    if (!matchedContainer) {
+      matchedContainer = embedEl.closest(VIEW_CONTAINER_SELECTOR);
+    }
+    return { file: matchedFile, containerEl: matchedContainer };
+  }
+  computeOccurrenceIndex(containerEl, embedEl, domSrc) {
+    if (!containerEl) {
+      return 0;
+    }
+    const candidates = Array.from(containerEl.querySelectorAll(".internal-embed, .excalidraw-svg, img"));
+    let idx = 0;
+    for (const cand of candidates) {
+      if (!isResizableEmbedElement(cand)) {
+        continue;
+      }
+      const candVisual = findVisualElement(cand);
+      const candSrc = resolveDomSrc(cand, candVisual);
+      if (!candSrc || !embedTargetsMatch(candSrc, domSrc)) {
+        continue;
+      }
+      if (cand === embedEl || cand.contains(embedEl)) {
+        return idx;
+      }
+      idx += 1;
+    }
+    return 0;
+  }
+  async commitResize(embedEl, visualEl, newWidthPx, isReset, savedVisualStyles, savedEmbedStyles) {
+    this.committing = true;
+    let persisted = false;
+    try {
+      const { file, containerEl } = this.resolveLeafAndFile(embedEl);
+      if (!file) {
+        return;
+      }
+      const domSrc = resolveDomSrc(embedEl, visualEl);
+      if (!domSrc) {
+        return;
+      }
+      const occurrenceIndex = this.computeOccurrenceIndex(containerEl, embedEl, domSrc);
+      const content = await this.app.vault.read(file);
+      const res = updateEmbedWidthInMarkdown(content, domSrc, occurrenceIndex, newWidthPx);
+      if (!res) {
+        return;
+      }
+      if (res.oldSnippet !== res.newSnippet) {
+        await this.opts.persistResize(file, res.oldSnippet, res.newSnippet, res.updated);
+        persisted = true;
+        if (isReset) {
+          new import_obsidian.Notice("Reset embed width to default");
+        }
+      }
+    } finally {
+      if (isReset) {
+        clearInlineWidthOverrides(visualEl);
+        if (embedEl !== visualEl) {
+          clearInlineWidthOverrides(embedEl);
+        }
+      } else if (!persisted && savedVisualStyles) {
+        restoreInlineStyles(visualEl, savedVisualStyles);
+        if (savedEmbedStyles) {
+          restoreInlineStyles(embedEl, savedEmbedStyles);
+        }
+      }
+      this.committing = false;
+    }
+  }
+}
 
 // src/helpers.ts
 function formatDurationSecs(totalSecs) {
@@ -491,10 +1402,209 @@ function formatWorkspaceBanner(opts) {
     cardSubtitle
   };
 }
+function normalizeTag(raw) {
+  const stripped = raw.trim().replace(/^[#\s]+/, "").trim();
+  if (!stripped) {
+    return "";
+  }
+  return stripped.toLowerCase().replace(/\s+/g, "-");
+}
+function normalizeTaskTags(tags) {
+  const seen = new Set;
+  const out = [];
+  for (const raw of tags) {
+    const normalized = normalizeTag(raw);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+function parseQuickAddInput(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { title: "", tags: [] };
+  }
+  const extracted = [];
+  const stripped = trimmed.replace(/(?:^|\s)#([a-zA-Z0-9][a-zA-Z0-9/_-]*)/g, (_match, tag) => {
+    extracted.push(tag);
+    return " ";
+  }).replace(/\s+/g, " ").trim();
+  if (extracted.length === 0) {
+    return { title: trimmed, tags: [] };
+  }
+  return {
+    title: stripped || trimmed,
+    tags: normalizeTaskTags(extracted)
+  };
+}
+function collectTaskTagsWithCounts(tasks) {
+  const counts = new Map;
+  for (const task of tasks) {
+    if (task.deleted)
+      continue;
+    for (const tag of normalizeTaskTags(task.tags)) {
+      counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+  }
+  return Array.from(counts.entries()).map(([tag, count]) => ({ tag, count })).sort((a, b) => {
+    if (b.count !== a.count)
+      return b.count - a.count;
+    return a.tag.localeCompare(b.tag);
+  });
+}
+function filterTasksByTags(tasks, selectedTags, mode, untaggedOnly = false) {
+  if (untaggedOnly) {
+    return tasks.filter((t) => normalizeTaskTags(t.tags).length === 0);
+  }
+  const normalizedSelected = normalizeTaskTags(selectedTags);
+  if (normalizedSelected.length === 0) {
+    return tasks;
+  }
+  return tasks.filter((t) => {
+    const taskTags = new Set(normalizeTaskTags(t.tags));
+    if (mode === "all") {
+      return normalizedSelected.every((tag) => taskTags.has(tag));
+    }
+    return normalizedSelected.some((tag) => taskTags.has(tag));
+  });
+}
+function computeTagTransition(currentTags, fromTag, toTag) {
+  if (toTag === null) {
+    return [];
+  }
+  const normalizedTo = normalizeTag(toTag);
+  const normalizedCurrent = normalizeTaskTags(currentTags);
+  if (!normalizedTo) {
+    return normalizedCurrent;
+  }
+  const normalizedFrom = fromTag !== null ? normalizeTag(fromTag) : "";
+  if (normalizedFrom && normalizedFrom === normalizedTo) {
+    return normalizedCurrent;
+  }
+  const remaining = normalizedFrom ? normalizedCurrent.filter((t) => t !== normalizedFrom) : normalizedCurrent;
+  return normalizeTaskTags([...remaining, normalizedTo]);
+}
 
 // src/modals.ts
-var import_obsidian = require("obsidian");
-class CreateOrEditTaskModal extends import_obsidian.Modal {
+var import_obsidian2 = require("obsidian");
+function createInteractiveTagEditor(opts) {
+  let tags = normalizeTaskTags(opts.initialTags);
+  const allBoardTags = normalizeTaskTags(opts.availableTags ?? []);
+  const editorEl = opts.container.createDiv({ cls: "omcp-tag-editor" });
+  const chipListEl = editorEl.createDiv({ cls: "omcp-tag-chip-list" });
+  const inputEl = editorEl.createEl("input", {
+    cls: "omcp-input omcp-tag-input",
+    attr: { type: "text", placeholder: opts.placeholder }
+  });
+  const suggestionsEl = editorEl.createDiv({ cls: "omcp-tag-suggestions" });
+  const commitRawText = (raw) => {
+    const incoming = normalizeTaskTags(raw.split(","));
+    if (incoming.length > 0) {
+      tags = normalizeTaskTags([...tags, ...incoming]);
+    }
+  };
+  const renderChipsAndSuggestions = () => {
+    chipListEl.empty();
+    chipListEl.toggleClass("is-empty", tags.length === 0);
+    for (const tag of tags) {
+      const chip = chipListEl.createSpan({ cls: "omcp-tag-chip" });
+      chip.createSpan({ text: `#${tag}` });
+      const removeBtn = chip.createEl("button", {
+        cls: "omcp-tag-chip-remove",
+        text: "×",
+        attr: {
+          type: "button",
+          title: `Remove #${tag}`,
+          "aria-label": `Remove #${tag}`
+        }
+      });
+      removeBtn.addEventListener("click", () => {
+        tags = tags.filter((t) => t !== tag);
+        renderChipsAndSuggestions();
+      });
+    }
+    suggestionsEl.empty();
+    if (opts.suggestionMode === "unused") {
+      const unused = allBoardTags.filter((t) => !tags.includes(t));
+      suggestionsEl.toggleClass("is-empty", unused.length === 0);
+      for (const tag of unused) {
+        const pill = suggestionsEl.createEl("button", {
+          cls: "omcp-tag-suggestion",
+          text: `+ #${tag}`,
+          attr: { type: "button", title: `Add #${tag}` }
+        });
+        pill.addEventListener("click", () => {
+          tags = normalizeTaskTags([...tags, tag]);
+          renderChipsAndSuggestions();
+        });
+      }
+    } else {
+      const pool = normalizeTaskTags([...allBoardTags, ...tags]);
+      suggestionsEl.toggleClass("is-empty", pool.length === 0);
+      for (const tag of pool) {
+        const isActive = tags.includes(tag);
+        const pill = suggestionsEl.createEl("button", {
+          cls: isActive ? "omcp-tag-suggestion omcp-tag-toggle is-active" : "omcp-tag-suggestion omcp-tag-toggle",
+          text: `#${tag}`,
+          attr: {
+            type: "button",
+            title: isActive ? `Remove #${tag}` : `Add #${tag}`,
+            "aria-pressed": String(isActive)
+          }
+        });
+        pill.addEventListener("click", () => {
+          if (tags.includes(tag)) {
+            tags = tags.filter((t) => t !== tag);
+          } else {
+            tags = normalizeTaskTags([...tags, tag]);
+          }
+          renderChipsAndSuggestions();
+        });
+      }
+    }
+  };
+  inputEl.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      opts.onSubmitShortcut?.();
+      return;
+    }
+    if (ev.key === "Enter" || ev.key === ",") {
+      if (inputEl.value.trim().length > 0) {
+        ev.preventDefault();
+        commitRawText(inputEl.value);
+        inputEl.value = "";
+        renderChipsAndSuggestions();
+      } else {
+        ev.preventDefault();
+      }
+      return;
+    }
+    if (ev.key === "Backspace" && inputEl.value.length === 0 && tags.length > 0) {
+      tags = tags.slice(0, -1);
+      renderChipsAndSuggestions();
+    }
+  });
+  inputEl.addEventListener("input", () => {
+    if (!inputEl.value.includes(",")) {
+      return;
+    }
+    const parts = inputEl.value.split(",");
+    const remainder = parts.pop() ?? "";
+    commitRawText(parts.join(","));
+    inputEl.value = remainder.trimStart();
+    renderChipsAndSuggestions();
+  });
+  renderChipsAndSuggestions();
+  return {
+    getTags: () => normalizeTaskTags([...tags, ...inputEl.value.split(",")]),
+    focusInput: () => inputEl.focus()
+  };
+}
+
+class CreateOrEditTaskModal extends import_obsidian2.Modal {
   opts;
   titleVal;
   descVal;
@@ -504,7 +1614,7 @@ class CreateOrEditTaskModal extends import_obsidian.Modal {
   statusVal;
   dueVal;
   noteRefVal;
-  tagsVal;
+  initialTags;
   constructor(app, opts) {
     super(app);
     this.opts = opts;
@@ -517,7 +1627,7 @@ class CreateOrEditTaskModal extends import_obsidian.Modal {
     this.statusVal = t?.status ?? "todo";
     this.dueVal = t?.due_at_ms ? new Date(t.due_at_ms).toISOString() : "";
     this.noteRefVal = t?.note_ref ?? opts.defaultNotePath ?? "";
-    this.tagsVal = (t?.tags ?? []).join(", ");
+    this.initialTags = normalizeTaskTags(t?.tags ?? opts.defaultTags ?? []);
   }
   onOpen() {
     const { contentEl } = this;
@@ -545,17 +1655,17 @@ class CreateOrEditTaskModal extends import_obsidian.Modal {
       }
       selectEl.value = this.projectVal;
     };
-    new import_obsidian.Setting(contentEl).setName("Title").addText((text) => {
+    new import_obsidian2.Setting(contentEl).setName("Title").addText((text) => {
       text.setPlaceholder("What needs doing?").setValue(this.titleVal).onChange((v) => {
         this.titleVal = v;
       });
     });
-    new import_obsidian.Setting(contentEl).setName("Description").addTextArea((area) => {
+    new import_obsidian2.Setting(contentEl).setName("Description").addTextArea((area) => {
       area.setPlaceholder("Optional notes or acceptance criteria").setValue(this.descVal).onChange((v) => {
         this.descVal = v;
       });
     });
-    new import_obsidian.Setting(contentEl).setName("Space").addDropdown((dd) => {
+    new import_obsidian2.Setting(contentEl).setName("Space").addDropdown((dd) => {
       dd.addOption("", "(Inbox / None)");
       for (const s of this.opts.spaces) {
         if (!s.archived) {
@@ -570,7 +1680,7 @@ class CreateOrEditTaskModal extends import_obsidian.Modal {
         }
       });
     });
-    new import_obsidian.Setting(contentEl).setName("Project").addDropdown((dd) => {
+    new import_obsidian2.Setting(contentEl).setName("Project").addDropdown((dd) => {
       projectDropdownEl = dd.selectEl;
       rebuildProjectOptions(dd.selectEl);
       dd.onChange((v) => {
@@ -581,7 +1691,7 @@ class CreateOrEditTaskModal extends import_obsidian.Modal {
         }
       });
     });
-    new import_obsidian.Setting(contentEl).setName("Priority").addDropdown((dd) => {
+    new import_obsidian2.Setting(contentEl).setName("Priority").addDropdown((dd) => {
       dd.addOptions({
         low: "Low",
         medium: "Medium",
@@ -592,7 +1702,7 @@ class CreateOrEditTaskModal extends import_obsidian.Modal {
       });
     });
     if (!this.opts.existing) {
-      new import_obsidian.Setting(contentEl).setName("Initial Status").addDropdown((dd) => {
+      new import_obsidian2.Setting(contentEl).setName("Initial Status").addDropdown((dd) => {
         dd.addOptions({
           todo: "Todo",
           in_progress: "In Progress",
@@ -603,22 +1713,28 @@ class CreateOrEditTaskModal extends import_obsidian.Modal {
         });
       });
     }
-    new import_obsidian.Setting(contentEl).setName("Due date").setDesc("RFC 3339 timestamp or relative offset (e.g. +2h, +1d, 2026-12-20T17:00:00Z)").addText((text) => text.setPlaceholder("+2d or 2026-12-20T17:00:00Z").setValue(this.dueVal).onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Due date").setDesc("RFC 3339 timestamp or relative offset (e.g. +2h, +1d, 2026-12-20T17:00:00Z)").addText((text) => text.setPlaceholder("+2d or 2026-12-20T17:00:00Z").setValue(this.dueVal).onChange((v) => {
       this.dueVal = v;
     }));
-    new import_obsidian.Setting(contentEl).setName("Linked note path").addText((text) => text.setPlaceholder("Notes/Design.md").setValue(this.noteRefVal).onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Linked note path").addText((text) => text.setPlaceholder("Notes/Design.md").setValue(this.noteRefVal).onChange((v) => {
       this.noteRefVal = v;
     }));
-    new import_obsidian.Setting(contentEl).setName("Tags (comma-separated)").addText((text) => text.setPlaceholder("backend, auth").setValue(this.tagsVal).onChange((v) => {
-      this.tagsVal = v;
-    }));
-    new import_obsidian.Setting(contentEl).addButton((btn) => btn.setButtonText(this.opts.existing ? "Save Changes" : "Create Task").setCta().onClick(async () => {
+    const tagSetting = new import_obsidian2.Setting(contentEl).setName("Tags").setDesc("Press Enter or comma to add tags");
+    tagSetting.settingEl.addClass("omcp-tag-setting");
+    const tagEditor = createInteractiveTagEditor({
+      container: tagSetting.controlEl,
+      initialTags: this.initialTags,
+      availableTags: this.opts.availableTags,
+      suggestionMode: "unused",
+      placeholder: "Add tag (e.g. backend, auth)..."
+    });
+    new import_obsidian2.Setting(contentEl).addButton((btn) => btn.setButtonText(this.opts.existing ? "Save Changes" : "Create Task").setCta().onClick(async () => {
       const title = this.titleVal.trim();
       if (!title) {
-        new import_obsidian.Notice("Task title cannot be empty.");
+        new import_obsidian2.Notice("Task title cannot be empty.");
         return;
       }
-      const tags = this.tagsVal.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+      const tags = tagEditor.getTags();
       btn.setDisabled(true);
       try {
         if (this.opts.existing) {
@@ -649,7 +1765,7 @@ class CreateOrEditTaskModal extends import_obsidian.Modal {
         this.close();
         await this.opts.onSaved();
       } catch (err) {
-        new import_obsidian.Notice(`Task save failed: ${err instanceof Error ? err.message : String(err)}`);
+        new import_obsidian2.Notice(`Task save failed: ${err instanceof Error ? err.message : String(err)}`);
         btn.setDisabled(false);
       }
     }));
@@ -659,7 +1775,84 @@ class CreateOrEditTaskModal extends import_obsidian.Modal {
   }
 }
 
-class CreateSpaceModal extends import_obsidian.Modal {
+class QuickTagTaskModal extends import_obsidian2.Modal {
+  client;
+  task;
+  availableTags;
+  onSaved;
+  constructor(app, opts) {
+    super(app);
+    this.client = opts.client;
+    this.task = opts.task;
+    this.availableTags = opts.availableTags;
+    this.onSaved = opts.onSaved;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.setTitle("Manage Tags");
+    contentEl.createDiv({
+      cls: "omcp-quick-tag-subtitle",
+      text: this.task.title
+    });
+    let saving = false;
+    let saveBtnEl = null;
+    let tagEditor = null;
+    const handleSave = async () => {
+      if (saving || !tagEditor)
+        return;
+      saving = true;
+      if (saveBtnEl) {
+        saveBtnEl.disabled = true;
+      }
+      try {
+        const tags = tagEditor.getTags();
+        await this.client.updateTask({
+          task_id: this.task.id,
+          tags
+        });
+        this.close();
+        await this.onSaved();
+      } catch (err) {
+        new import_obsidian2.Notice(`Tag update failed: ${err instanceof Error ? err.message : String(err)}`);
+        saving = false;
+        if (saveBtnEl) {
+          saveBtnEl.disabled = false;
+        }
+      }
+    };
+    tagEditor = createInteractiveTagEditor({
+      container: contentEl,
+      initialTags: this.task.tags,
+      availableTags: this.availableTags,
+      suggestionMode: "toggle",
+      placeholder: "Add tag and press Enter...",
+      onSubmitShortcut: () => {
+        handleSave();
+      }
+    });
+    contentEl.addEventListener("keydown", (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        handleSave();
+      }
+    });
+    new import_obsidian2.Setting(contentEl).addButton((btn) => {
+      saveBtnEl = btn.buttonEl;
+      btn.setButtonText("Save").setCta().onClick(() => {
+        handleSave();
+      });
+    });
+    window.setTimeout(() => {
+      tagEditor?.focusInput();
+    }, 0);
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class CreateSpaceModal extends import_obsidian2.Modal {
   client;
   onSaved;
   nameVal = "";
@@ -673,16 +1866,16 @@ class CreateSpaceModal extends import_obsidian.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.setTitle("New Workspace Space");
-    new import_obsidian.Setting(contentEl).setName("Name").addText((t) => t.setPlaceholder("Engineering").onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Name").addText((t) => t.setPlaceholder("Engineering").onChange((v) => {
       this.nameVal = v;
     }));
-    new import_obsidian.Setting(contentEl).setName("Description").addTextArea((a) => a.setPlaceholder("Optional description").onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Description").addTextArea((a) => a.setPlaceholder("Optional description").onChange((v) => {
       this.descVal = v;
     }));
-    new import_obsidian.Setting(contentEl).addButton((btn) => btn.setButtonText("Create Space").setCta().onClick(async () => {
+    new import_obsidian2.Setting(contentEl).addButton((btn) => btn.setButtonText("Create Space").setCta().onClick(async () => {
       const name = this.nameVal.trim();
       if (!name) {
-        new import_obsidian.Notice("Space name is required.");
+        new import_obsidian2.Notice("Space name is required.");
         return;
       }
       btn.setDisabled(true);
@@ -691,7 +1884,7 @@ class CreateSpaceModal extends import_obsidian.Modal {
         this.close();
         await this.onSaved();
       } catch (err) {
-        new import_obsidian.Notice(`Failed to create space: ${err instanceof Error ? err.message : String(err)}`);
+        new import_obsidian2.Notice(`Failed to create space: ${err instanceof Error ? err.message : String(err)}`);
         btn.setDisabled(false);
       }
     }));
@@ -701,7 +1894,7 @@ class CreateSpaceModal extends import_obsidian.Modal {
   }
 }
 
-class CreateProjectModal extends import_obsidian.Modal {
+class CreateProjectModal extends import_obsidian2.Modal {
   client;
   spaces;
   projects;
@@ -749,7 +1942,7 @@ class CreateProjectModal extends import_obsidian.Modal {
       selectEl.value = "";
       this.parentVal = "";
     };
-    new import_obsidian.Setting(contentEl).setName("Space").addDropdown((dd) => {
+    new import_obsidian2.Setting(contentEl).setName("Space").addDropdown((dd) => {
       for (const s of this.spaces) {
         if (!s.archived) {
           dd.addOption(s.id, s.name);
@@ -763,26 +1956,26 @@ class CreateProjectModal extends import_obsidian.Modal {
         }
       });
     });
-    new import_obsidian.Setting(contentEl).setName("Parent project (optional)").addDropdown((dd) => {
+    new import_obsidian2.Setting(contentEl).setName("Parent project (optional)").addDropdown((dd) => {
       parentSelectEl = dd.selectEl;
       rebuildParents(dd.selectEl);
       dd.onChange((v) => {
         this.parentVal = v;
       });
     });
-    new import_obsidian.Setting(contentEl).setName("Project name").addText((t) => t.setPlaceholder("API v2 Migration").onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Project name").addText((t) => t.setPlaceholder("API v2 Migration").onChange((v) => {
       this.nameVal = v;
     }));
-    new import_obsidian.Setting(contentEl).setName("Description").addTextArea((a) => a.setPlaceholder("Optional scope summary").onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Description").addTextArea((a) => a.setPlaceholder("Optional scope summary").onChange((v) => {
       this.descVal = v;
     }));
-    new import_obsidian.Setting(contentEl).setName("Include sub-project tasks on board").addToggle((t) => t.setValue(false).onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Include sub-project tasks on board").addToggle((t) => t.setValue(false).onChange((v) => {
       this.includeSubprojectTasks = v;
     }));
-    new import_obsidian.Setting(contentEl).addButton((btn) => btn.setButtonText("Create Project").setCta().onClick(async () => {
+    new import_obsidian2.Setting(contentEl).addButton((btn) => btn.setButtonText("Create Project").setCta().onClick(async () => {
       const name = this.nameVal.trim();
       if (!this.spaceVal || !name) {
-        new import_obsidian.Notice("Space and project name are required.");
+        new import_obsidian2.Notice("Space and project name are required.");
         return;
       }
       btn.setDisabled(true);
@@ -797,7 +1990,7 @@ class CreateProjectModal extends import_obsidian.Modal {
         this.close();
         await this.onSaved();
       } catch (err) {
-        new import_obsidian.Notice(`Failed to create project: ${err instanceof Error ? err.message : String(err)}`);
+        new import_obsidian2.Notice(`Failed to create project: ${err instanceof Error ? err.message : String(err)}`);
         btn.setDisabled(false);
       }
     }));
@@ -807,7 +2000,7 @@ class CreateProjectModal extends import_obsidian.Modal {
   }
 }
 
-class CreateScratchpadModal extends import_obsidian.Modal {
+class CreateScratchpadModal extends import_obsidian2.Modal {
   client;
   spaces;
   projects;
@@ -841,7 +2034,7 @@ class CreateScratchpadModal extends import_obsidian.Modal {
       return;
     }
     const labels = buildProjectHierarchyLabels(this.spaces, activeProjects);
-    new import_obsidian.Setting(contentEl).setName("Project").addDropdown((dd) => {
+    new import_obsidian2.Setting(contentEl).setName("Project").addDropdown((dd) => {
       for (const proj of activeProjects) {
         dd.addOption(proj.id, labels.get(proj.id) ?? proj.name);
       }
@@ -850,10 +2043,10 @@ class CreateScratchpadModal extends import_obsidian.Modal {
         this.projectVal = v;
       });
     });
-    new import_obsidian.Setting(contentEl).setName("Title").addText((t) => t.setPlaceholder("Retry budget tradeoff").onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Title").addText((t) => t.setPlaceholder("Retry budget tradeoff").onChange((v) => {
       this.titleVal = v;
     }));
-    new import_obsidian.Setting(contentEl).setName("Kind").addDropdown((dd) => dd.addOptions({
+    new import_obsidian2.Setting(contentEl).setName("Kind").addDropdown((dd) => dd.addOptions({
       design_note: "Design Note",
       investigation: "Investigation",
       bug_trace: "Bug Trace",
@@ -863,26 +2056,26 @@ class CreateScratchpadModal extends import_obsidian.Modal {
     }).setValue(this.kindVal).onChange((v) => {
       this.kindVal = v;
     }));
-    new import_obsidian.Setting(contentEl).setName("Body (Markdown)").addTextArea((a) => {
+    new import_obsidian2.Setting(contentEl).setName("Body (Markdown)").addTextArea((a) => {
       a.inputEl.rows = 6;
       a.setPlaceholder("Working thoughts, findings, or code snippets...").onChange((v) => {
         this.bodyVal = v;
       });
     });
-    new import_obsidian.Setting(contentEl).setName("Tags (comma-separated)").addText((t) => t.setPlaceholder("architecture, cache").onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Tags (comma-separated)").addText((t) => t.setPlaceholder("architecture, cache").onChange((v) => {
       this.tagsVal = v;
     }));
-    new import_obsidian.Setting(contentEl).setName("Linked note path").addText((t) => t.setPlaceholder("Notes/Architecture.md").setValue(this.noteRefVal).onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Linked note path").addText((t) => t.setPlaceholder("Notes/Architecture.md").setValue(this.noteRefVal).onChange((v) => {
       this.noteRefVal = v;
     }));
-    new import_obsidian.Setting(contentEl).setName("Pin to project brief").addToggle((t) => t.setValue(this.pinVal).onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Pin to project brief").addToggle((t) => t.setValue(this.pinVal).onChange((v) => {
       this.pinVal = v;
     }));
-    new import_obsidian.Setting(contentEl).addButton((btn) => btn.setButtonText("Save Scratchpad").setCta().onClick(async () => {
+    new import_obsidian2.Setting(contentEl).addButton((btn) => btn.setButtonText("Save Scratchpad").setCta().onClick(async () => {
       const title = this.titleVal.trim();
       const body = this.bodyVal.trim();
       if (!title || !body || !this.projectVal) {
-        new import_obsidian.Notice("Project, title, and body are required.");
+        new import_obsidian2.Notice("Project, title, and body are required.");
         return;
       }
       const proj = this.projects.find((p) => p.id === this.projectVal);
@@ -903,7 +2096,7 @@ class CreateScratchpadModal extends import_obsidian.Modal {
         this.close();
         await this.onSaved();
       } catch (err) {
-        new import_obsidian.Notice(`Scratchpad save failed: ${err instanceof Error ? err.message : String(err)}`);
+        new import_obsidian2.Notice(`Scratchpad save failed: ${err instanceof Error ? err.message : String(err)}`);
         btn.setDisabled(false);
       }
     }));
@@ -913,7 +2106,7 @@ class CreateScratchpadModal extends import_obsidian.Modal {
   }
 }
 
-class CreateReminderModal extends import_obsidian.Modal {
+class CreateReminderModal extends import_obsidian2.Modal {
   client;
   projects;
   spaces;
@@ -938,23 +2131,23 @@ class CreateReminderModal extends import_obsidian.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.setTitle("New Reminder");
-    new import_obsidian.Setting(contentEl).setName("Message").addText((t) => t.setPlaceholder("Review deploy checklist").onChange((v) => {
+    new import_obsidian2.Setting(contentEl).setName("Message").addText((t) => t.setPlaceholder("Review deploy checklist").onChange((v) => {
       this.messageVal = v;
     }));
     const triggerContainer = contentEl.createDiv();
     const renderTriggerFields = () => {
       triggerContainer.empty();
       if (this.triggerType === "at") {
-        new import_obsidian.Setting(triggerContainer).setName("When").setDesc("Relative offset (+15m, +2h) or RFC 3339 timestamp").addText((t) => t.setValue(this.fireAtVal).onChange((v) => {
+        new import_obsidian2.Setting(triggerContainer).setName("When").setDesc("Relative offset (+15m, +2h) or RFC 3339 timestamp").addText((t) => t.setValue(this.fireAtVal).onChange((v) => {
           this.fireAtVal = v;
         }));
       } else if (this.triggerType === "on_note_read") {
-        new import_obsidian.Setting(triggerContainer).setName("Note path").addText((t) => t.setPlaceholder("Notes/Deploy.md").setValue(this.notePathVal).onChange((v) => {
+        new import_obsidian2.Setting(triggerContainer).setName("Note path").addText((t) => t.setPlaceholder("Notes/Deploy.md").setValue(this.notePathVal).onChange((v) => {
           this.notePathVal = v;
         }));
       } else if (this.triggerType === "on_project_open") {
         const labels = buildProjectHierarchyLabels(this.spaces, this.projects);
-        new import_obsidian.Setting(triggerContainer).setName("Project").addDropdown((dd) => {
+        new import_obsidian2.Setting(triggerContainer).setName("Project").addDropdown((dd) => {
           dd.addOption("", "(Select project)");
           for (const p of this.projects.filter((x) => !x.archived)) {
             dd.addOption(p.id, labels.get(p.id) ?? p.name);
@@ -965,15 +2158,15 @@ class CreateReminderModal extends import_obsidian.Modal {
           });
         });
       } else if (this.triggerType === "on_task_due") {
-        new import_obsidian.Setting(triggerContainer).setName("Task ID").addText((t) => t.setPlaceholder("task_...").setValue(this.taskIdVal).onChange((v) => {
+        new import_obsidian2.Setting(triggerContainer).setName("Task ID").addText((t) => t.setPlaceholder("task_...").setValue(this.taskIdVal).onChange((v) => {
           this.taskIdVal = v;
         }));
-        new import_obsidian.Setting(triggerContainer).setName("Lead minutes before due").addText((t) => t.setValue(this.leadMinsVal).onChange((v) => {
+        new import_obsidian2.Setting(triggerContainer).setName("Lead minutes before due").addText((t) => t.setValue(this.leadMinsVal).onChange((v) => {
           this.leadMinsVal = v;
         }));
       }
     };
-    new import_obsidian.Setting(contentEl).setName("Trigger").addDropdown((dd) => dd.addOptions({
+    new import_obsidian2.Setting(contentEl).setName("Trigger").addDropdown((dd) => dd.addOptions({
       at: "At time",
       on_note_read: "When note is read",
       on_project_open: "When project brief is opened",
@@ -983,17 +2176,17 @@ class CreateReminderModal extends import_obsidian.Modal {
       renderTriggerFields();
     }));
     renderTriggerFields();
-    new import_obsidian.Setting(contentEl).setName("Recurrence").addDropdown((dd) => dd.addOptions({
+    new import_obsidian2.Setting(contentEl).setName("Recurrence").addDropdown((dd) => dd.addOptions({
       none: "One-time",
       daily: "Daily",
       weekly: "Weekly"
     }).setValue(this.recurrenceVal).onChange((v) => {
       this.recurrenceVal = v;
     }));
-    new import_obsidian.Setting(contentEl).addButton((btn) => btn.setButtonText("Create Reminder").setCta().onClick(async () => {
+    new import_obsidian2.Setting(contentEl).addButton((btn) => btn.setButtonText("Create Reminder").setCta().onClick(async () => {
       const message = this.messageVal.trim();
       if (!message) {
-        new import_obsidian.Notice("Reminder message is required.");
+        new import_obsidian2.Notice("Reminder message is required.");
         return;
       }
       btn.setDisabled(true);
@@ -1012,7 +2205,7 @@ class CreateReminderModal extends import_obsidian.Modal {
         this.close();
         await this.onSaved();
       } catch (err) {
-        new import_obsidian.Notice(`Failed to create reminder: ${err instanceof Error ? err.message : String(err)}`);
+        new import_obsidian2.Notice(`Failed to create reminder: ${err instanceof Error ? err.message : String(err)}`);
         btn.setDisabled(false);
       }
     }));
@@ -1569,6 +2762,23 @@ async function pullVaultMirror(client, fs, options) {
     fileMerkleHash: newFileMerkleHash,
     durationMs: Date.now() - startMs
   };
+}
+async function recordMirroredLocalWrite(fs, relPath, bytes, newVaultHash) {
+  const manifest = await fs.readManifest();
+  if (!manifest) {
+    return;
+  }
+  const nowMs = Date.now();
+  manifest.files[relPath] = {
+    sha256: sha256Hex(bytes),
+    remoteSize: bytes.byteLength,
+    remoteMtimeMs: nowMs,
+    syncedAtMs: nowMs
+  };
+  if (newVaultHash && newVaultHash.trim().length > 0) {
+    manifest.lastVaultHash = newVaultHash.trim();
+  }
+  await fs.writeManifest(manifest);
 }
 
 // src/crypto.ts
@@ -2288,6 +3498,15 @@ class BaseMcpClient {
     return this.callTool("manage_reminders", {
       action: "delete_reminder",
       reminder_id: reminderId
+    });
+  }
+  editNoteReplace(params) {
+    return this.callTool("edit_note", {
+      path: params.path,
+      mode: "replace",
+      old_string: params.old_string,
+      new_string: params.new_string,
+      replace_all: params.replace_all ?? false
     });
   }
 }
@@ -3073,9 +4292,9 @@ class McpHttpClient extends BaseMcpClient {
 }
 
 // src/settings.ts
-var import_obsidian2 = require("obsidian");
+var import_obsidian3 = require("obsidian");
 var DEFAULT_SETTINGS = {
-  connectionMode: import_obsidian2.Platform.isDesktopApp ? "local" : "remote",
+  connectionMode: import_obsidian3.Platform.isDesktopApp ? "local" : "remote",
   remoteUrl: "",
   remoteToken: "",
   pinnedServerPubkey: "",
@@ -3083,6 +4302,7 @@ var DEFAULT_SETTINGS = {
   autoSyncProjections: true,
   showReminderToasts: true,
   refreshOnExternalChange: true,
+  enableEmbedDragResize: true,
   modelDir: "",
   offlineMirrorEnabled: false,
   offlineMirrorAutoPull: true,
@@ -3090,7 +4310,7 @@ var DEFAULT_SETTINGS = {
   offlineMirrorDeleteRemoved: true
 };
 
-class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
+class ObsidianMcpSettingTab extends import_obsidian3.PluginSettingTab {
   plugin;
   constructor(app, plugin) {
     super(app, plugin);
@@ -3099,18 +4319,18 @@ class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    new import_obsidian2.Setting(containerEl).setName("Obsidian MCP Workspace").setHeading();
-    if (import_obsidian2.Platform.isDesktopApp) {
-      new import_obsidian2.Setting(containerEl).setName("obsidian-mcp binary path").setDesc("Path to the compiled obsidian-mcp executable (pure local stdio). Leave blank to auto-detect on PATH, ~/.cargo/bin, or Homebrew.").addText((text) => text.setPlaceholder("/usr/local/bin/obsidian-mcp").setValue(this.plugin.settings.binaryPath).onChange(async (value) => {
+    new import_obsidian3.Setting(containerEl).setName("Obsidian MCP Workspace").setHeading();
+    if (import_obsidian3.Platform.isDesktopApp) {
+      new import_obsidian3.Setting(containerEl).setName("obsidian-mcp binary path").setDesc("Path to the compiled obsidian-mcp executable (pure local stdio). Leave blank to auto-detect on PATH, ~/.cargo/bin, or Homebrew.").addText((text) => text.setPlaceholder("/usr/local/bin/obsidian-mcp").setValue(this.plugin.settings.binaryPath).onChange(async (value) => {
         this.plugin.settings.binaryPath = value.trim();
         await this.plugin.saveSettings();
       }));
-      new import_obsidian2.Setting(containerEl).setName("Auto-sync Markdown boards").setDesc("Keep Spaces/_dashboard.md and Spaces/<space>/<project>/_board.md in sync with .obsidian-mcp/store.obsp.").addToggle((toggle) => toggle.setValue(this.plugin.settings.autoSyncProjections).onChange(async (value) => {
+      new import_obsidian3.Setting(containerEl).setName("Auto-sync Markdown boards").setDesc("Keep Spaces/_dashboard.md and Spaces/<space>/<project>/_board.md in sync with .obsidian-mcp/store.obsp.").addToggle((toggle) => toggle.setValue(this.plugin.settings.autoSyncProjections).onChange(async (value) => {
         this.plugin.settings.autoSyncProjections = value;
         await this.plugin.saveSettings();
         await this.plugin.reconnectClient().catch(() => {});
       }));
-      new import_obsidian2.Setting(containerEl).setName("Local embedding model directory").setDesc("Optional override directory containing model.safetensors, tokenizer.json, and config.json (passed via --model-dir).").addText((text) => text.setPlaceholder("/path/to/model-dir (optional)").setValue(this.plugin.settings.modelDir).onChange(async (value) => {
+      new import_obsidian3.Setting(containerEl).setName("Local embedding model directory").setDesc("Optional override directory containing model.safetensors, tokenizer.json, and config.json (passed via --model-dir).").addText((text) => text.setPlaceholder("/path/to/model-dir (optional)").setValue(this.plugin.settings.modelDir).onChange(async (value) => {
         this.plugin.settings.modelDir = value.trim();
         await this.plugin.saveSettings();
       }));
@@ -3121,7 +4341,7 @@ class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
       });
       this.renderRemoteFields(containerEl);
     }
-    new import_obsidian2.Setting(containerEl).setName("Test & Reconnect").setDesc("Verify connection and fetch live vault stats + Merkle root.").addButton((btn) => btn.setButtonText("Test & Reconnect").setCta().onClick(async () => {
+    new import_obsidian3.Setting(containerEl).setName("Test & Reconnect").setDesc("Verify connection and fetch live vault stats + Merkle root.").addButton((btn) => btn.setButtonText("Test & Reconnect").setCta().onClick(async () => {
       btn.setDisabled(true);
       btn.setButtonText("Connecting...");
       try {
@@ -3129,31 +4349,35 @@ class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
         const overview = await client.vaultStats();
         const stats = overview.stats;
         const hashPrefix = (overview.vault_hash ?? "").slice(0, 10) || "n/a";
-        new import_obsidian2.Notice(stats ? `Connected to '${stats.vault_name}': ${stats.note_count} notes, hash ${hashPrefix}` : `Connected to obsidian-mcp (hash ${hashPrefix})`, 5000);
+        new import_obsidian3.Notice(stats ? `Connected to '${stats.vault_name}': ${stats.note_count} notes, hash ${hashPrefix}` : `Connected to obsidian-mcp (hash ${hashPrefix})`, 5000);
         await this.plugin.refreshAllViews();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        new import_obsidian2.Notice(`obsidian-mcp connection failed: ${msg}`, 7000);
+        new import_obsidian3.Notice(`obsidian-mcp connection failed: ${msg}`, 7000);
       } finally {
         btn.setDisabled(false);
         btn.setButtonText("Test & Reconnect");
       }
     }));
-    new import_obsidian2.Setting(containerEl).setName("Show reminder toast notifications").setDesc("Display native Obsidian notifications when due reminders fire over the MCP session.").addToggle((toggle) => toggle.setValue(this.plugin.settings.showReminderToasts).onChange(async (value) => {
+    new import_obsidian3.Setting(containerEl).setName("Show reminder toast notifications").setDesc("Display native Obsidian notifications when due reminders fire over the MCP session.").addToggle((toggle) => toggle.setValue(this.plugin.settings.showReminderToasts).onChange(async (value) => {
       this.plugin.settings.showReminderToasts = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian2.Setting(containerEl).setName("Auto-refresh views on external changes").setDesc("Automatically reload open Kanban, Dashboard, and Graph tabs when AI agents or CLI commands update the store.").addToggle((toggle) => toggle.setValue(this.plugin.settings.refreshOnExternalChange).onChange(async (value) => {
+    new import_obsidian3.Setting(containerEl).setName("Auto-refresh views on external changes").setDesc("Automatically reload open Kanban, Dashboard, and Graph tabs when AI agents or CLI commands update the store.").addToggle((toggle) => toggle.setValue(this.plugin.settings.refreshOnExternalChange).onChange(async (value) => {
       this.plugin.settings.refreshOnExternalChange = value;
       await this.plugin.saveSettings();
     }));
-    if (import_obsidian2.Platform.isDesktopApp) {
+    new import_obsidian3.Setting(containerEl).setName("Drag-to-resize embeds in notes").setDesc("Show a drag handle on embedded Excalidraw drawings and images in Markdown notes to resize them and persist the width.").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableEmbedDragResize).onChange(async (value) => {
+      this.plugin.settings.enableEmbedDragResize = value;
+      await this.plugin.saveSettings();
+    }));
+    if (import_obsidian3.Platform.isDesktopApp) {
       const detailsEl = containerEl.createEl("details", { cls: "omcp-remote-details" });
       detailsEl.open = this.plugin.settings.connectionMode === "remote";
       detailsEl.createEl("summary", {
         text: "Remote Hub Add-On (Optional — obsidian-mcp-hub)"
       });
-      new import_obsidian2.Setting(detailsEl).setName("Use Remote Hub (Streamable HTTP)").setDesc("Connect to an external obsidian-mcp-hub server instead of spawning local obsidian-mcp over stdio.").addToggle((toggle) => toggle.setValue(this.plugin.settings.connectionMode === "remote").onChange(async (value) => {
+      new import_obsidian3.Setting(detailsEl).setName("Use Remote Hub (Streamable HTTP)").setDesc("Connect to an external obsidian-mcp-hub server instead of spawning local obsidian-mcp over stdio.").addToggle((toggle) => toggle.setValue(this.plugin.settings.connectionMode === "remote").onChange(async (value) => {
         this.plugin.settings.connectionMode = value ? "remote" : "local";
         await this.plugin.saveSettings();
         this.display();
@@ -3162,18 +4386,18 @@ class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
     }
   }
   renderRemoteFields(parentEl) {
-    new import_obsidian2.Setting(parentEl).setName("Remote MCP server URL").setDesc("HTTPS endpoint exposed via Tailscale Serve or reverse proxy (e.g. https://mac-mini.tailnet.ts.net/mcp).").addText((text) => text.setPlaceholder("https://mac-mini.tailnet.ts.net/mcp").setValue(this.plugin.settings.remoteUrl).onChange(async (value) => {
+    new import_obsidian3.Setting(parentEl).setName("Remote MCP server URL").setDesc("HTTPS endpoint exposed via Tailscale Serve or reverse proxy (e.g. https://mac-mini.tailnet.ts.net/mcp).").addText((text) => text.setPlaceholder("https://mac-mini.tailnet.ts.net/mcp").setValue(this.plugin.settings.remoteUrl).onChange(async (value) => {
       this.plugin.settings.remoteUrl = value.trim();
       await this.plugin.saveSettings();
     }));
-    new import_obsidian2.Setting(parentEl).setName("Bearer auth token").setDesc("Secret token generated via 'obsidian-mcp-hub daemon token'.").addText((text) => {
+    new import_obsidian3.Setting(parentEl).setName("Bearer auth token").setDesc("Secret token generated via 'obsidian-mcp-hub daemon token'.").addText((text) => {
       text.inputEl.type = "password";
       text.setPlaceholder("omcp_...").setValue(this.plugin.settings.remoteToken).onChange(async (value) => {
         this.plugin.settings.remoteToken = value.trim();
         await this.plugin.saveSettings();
       });
     });
-    new import_obsidian2.Setting(parentEl).setName("Pinned Server Public Key (Ed25519)").setDesc("Optional 64-char hex Ed25519 public key for zero-trust server identity pinning (verified on every response).").addText((text) => text.setPlaceholder("Optional 64-hex Ed25519 public key").setValue(this.plugin.settings.pinnedServerPubkey).onChange(async (value) => {
+    new import_obsidian3.Setting(parentEl).setName("Pinned Server Public Key (Ed25519)").setDesc("Optional 64-char hex Ed25519 public key for zero-trust server identity pinning (verified on every response).").addText((text) => text.setPlaceholder("Optional 64-hex Ed25519 public key").setValue(this.plugin.settings.pinnedServerPubkey).onChange(async (value) => {
       this.plugin.settings.pinnedServerPubkey = value.trim().toLowerCase();
       await this.plugin.saveSettings();
     })).addButton((btn) => btn.setButtonText("Verify & Pin Server Key").onClick(async () => {
@@ -3191,41 +4415,41 @@ class ObsidianMcpSettingTab extends import_obsidian2.PluginSettingTab {
         }
         this.plugin.settings.pinnedServerPubkey = res.serverPublicKey;
         await this.plugin.saveSettings();
-        new import_obsidian2.Notice(`Pinned Ed25519 server key: key:${res.serverKeyId.slice(0, 8)} (TLS=${res.tlsEnabled}, mTLS=${res.mtlsEnabled})`, 6000);
+        new import_obsidian3.Notice(`Pinned Ed25519 server key: key:${res.serverKeyId.slice(0, 8)} (TLS=${res.tlsEnabled}, mTLS=${res.mtlsEnabled})`, 6000);
         await this.plugin.reconnectClient();
         this.display();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        new import_obsidian2.Notice(`Failed to verify & pin server key: ${msg}`, 7000);
+        new import_obsidian3.Notice(`Failed to verify & pin server key: ${msg}`, 7000);
       } finally {
         btn.setDisabled(false);
         btn.setButtonText("Verify & Pin Server Key");
       }
     }));
-    new import_obsidian2.Setting(parentEl).setName("Offline Mirror (Pull-Only from Hub)").setHeading();
+    new import_obsidian3.Setting(parentEl).setName("Offline Mirror (Pull-Only from Hub)").setHeading();
     parentEl.createDiv({
       cls: "omcp-muted-note omcp-mirror-warning",
       text: "One-way pull from your remote hub into this device's local vault so notes, images, and Excalidraw drawings work offline (e.g., on flights). Enable ONLY on client devices (MacBook, iPhone, iPad) — never on the Mac mini hosting the canonical vault."
     });
-    new import_obsidian2.Setting(parentEl).setName("Enable Offline Mirror (Pull-Only)").setDesc("Mirror remote vault files onto this device for offline reading.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorEnabled).onChange(async (value) => {
+    new import_obsidian3.Setting(parentEl).setName("Enable Offline Mirror (Pull-Only)").setDesc("Mirror remote vault files onto this device for offline reading.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorEnabled).onChange(async (value) => {
       this.plugin.settings.offlineMirrorEnabled = value;
       await this.plugin.saveSettings();
       this.display();
     }));
     if (this.plugin.settings.offlineMirrorEnabled) {
-      new import_obsidian2.Setting(parentEl).setName("Auto-pull on connect & live hub updates (SSE)").setDesc("Automatically pull Merkle deltas on startup and when the hub emits resource updates.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorAutoPull).onChange(async (value) => {
+      new import_obsidian3.Setting(parentEl).setName("Auto-pull on connect & live hub updates (SSE)").setDesc("Automatically pull Merkle deltas on startup and when the hub emits resource updates.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorAutoPull).onChange(async (value) => {
         this.plugin.settings.offlineMirrorAutoPull = value;
         await this.plugin.saveSettings();
       }));
-      new import_obsidian2.Setting(parentEl).setName("Include images & PDFs").setDesc("Also mirror PNG, JPEG, WebP, GIF, and PDF attachments alongside notes.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorIncludeMedia).onChange(async (value) => {
+      new import_obsidian3.Setting(parentEl).setName("Include images & PDFs").setDesc("Also mirror PNG, JPEG, WebP, GIF, and PDF attachments alongside notes.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorIncludeMedia).onChange(async (value) => {
         this.plugin.settings.offlineMirrorIncludeMedia = value;
         await this.plugin.saveSettings();
       }));
-      new import_obsidian2.Setting(parentEl).setName("Delete locally unchanged files removed on hub").setDesc("Remove local mirrored files deleted on the hub only if their local SHA-256 matches the last synced copy.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorDeleteRemoved).onChange(async (value) => {
+      new import_obsidian3.Setting(parentEl).setName("Delete locally unchanged files removed on hub").setDesc("Remove local mirrored files deleted on the hub only if their local SHA-256 matches the last synced copy.").addToggle((toggle) => toggle.setValue(this.plugin.settings.offlineMirrorDeleteRemoved).onChange(async (value) => {
         this.plugin.settings.offlineMirrorDeleteRemoved = value;
         await this.plugin.saveSettings();
       }));
-      const syncSetting = new import_obsidian2.Setting(parentEl).setName("Sync offline copy").setDesc("Checking local mirror status...");
+      const syncSetting = new import_obsidian3.Setting(parentEl).setName("Sync offline copy").setDesc("Checking local mirror status...");
       this.plugin.getMirrorSummary().then((summary) => {
         if (!summary) {
           syncSetting.setDesc("Not synced yet on this device.");
@@ -3270,10 +4494,10 @@ function formatRelativeSyncTime(tsMs) {
 }
 
 // src/views/dashboard_view.ts
-var import_obsidian3 = require("obsidian");
+var import_obsidian4 = require("obsidian");
 var VIEW_TYPE_DASHBOARD = "obsidian-mcp-dashboard";
 
-class WorkspaceDashboardView extends import_obsidian3.ItemView {
+class WorkspaceDashboardView extends import_obsidian4.ItemView {
   plugin;
   activeTab = "today";
   vaultStats = null;
@@ -3424,7 +4648,7 @@ class WorkspaceDashboardView extends import_obsidian3.ItemView {
     syncBtn.addEventListener("click", () => {
       this.plugin.ensureClient().then((c) => c.syncProjections()).then((res) => {
         const sync = res.projection_sync;
-        new import_obsidian3.Notice(sync ? `Synced ${sync.reconciled_tasks} task(s), ${sync.files_written} file(s).` : "Projections synced.");
+        new import_obsidian4.Notice(sync ? `Synced ${sync.reconciled_tasks} task(s), ${sync.files_written} file(s).` : "Projections synced.");
         return this.plugin.refreshAllViews();
       });
     });
@@ -3818,11 +5042,11 @@ class WorkspaceDashboardView extends import_obsidian3.ItemView {
       const destPath = `${folderPrefix}/${slugifyFilename(pad.title)}.md`;
       this.plugin.ensureClient().then((c) => c.promoteScratchpad(pad.id, destPath)).then(async (res) => {
         const outPath = res.promoted_note_path ?? destPath;
-        new import_obsidian3.Notice(`Promoted scratchpad to ${outPath}`);
+        new import_obsidian4.Notice(`Promoted scratchpad to ${outPath}`);
         await this.plugin.refreshAllViews();
         await this.app.workspace.openLinkText(outPath, "", false);
       }).catch((err) => {
-        new import_obsidian3.Notice(`Promote failed: ${err instanceof Error ? err.message : String(err)}`);
+        new import_obsidian4.Notice(`Promote failed: ${err instanceof Error ? err.message : String(err)}`);
       });
     });
     if (pad.note_refs.length > 0) {
@@ -3952,7 +5176,7 @@ class WorkspaceDashboardView extends import_obsidian3.ItemView {
       this.projectBrief = res.brief ?? null;
       this.render();
     } catch (err) {
-      new import_obsidian3.Notice(`Failed to load project brief: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian4.Notice(`Failed to load project brief: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   async transitionTask(taskId, status) {
@@ -3961,17 +5185,17 @@ class WorkspaceDashboardView extends import_obsidian3.ItemView {
       await client.transitionTask(taskId, status);
       await this.plugin.refreshAllViews();
     } catch (err) {
-      new import_obsidian3.Notice(`Task update failed: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian4.Notice(`Task update failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 }
 
 // src/views/graph_view.ts
-var import_obsidian4 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 var VIEW_TYPE_GRAPH = "obsidian-mcp-graph";
 var SVG_NS = "http://www.w3.org/2000/svg";
 
-class GraphExplorerView extends import_obsidian4.ItemView {
+class GraphExplorerView extends import_obsidian5.ItemView {
   plugin;
   mode = "hubs";
   targetPath = "";
@@ -4423,7 +5647,7 @@ class GraphExplorerView extends import_obsidian4.ItemView {
 }
 
 // src/views/kanban_view.ts
-var import_obsidian5 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 var VIEW_TYPE_KANBAN = "obsidian-mcp-kanban";
 var COLUMNS = [
   { status: "todo", label: "Todo", cls: "omcp-col-todo", icon: "circle" },
@@ -4443,22 +5667,34 @@ var PRIORITY_LABELS = {
   medium: "Medium",
   low: "Low"
 };
+var STATUS_LABELS = {
+  todo: "Todo",
+  in_progress: "In Progress",
+  blocked: "Blocked",
+  done: "Done",
+  cancelled: "Cancelled"
+};
 
-class KanbanBoardView extends import_obsidian5.ItemView {
+class KanbanBoardView extends import_obsidian6.ItemView {
   plugin;
   filter = {
     spaceId: "",
     projectId: "",
     priority: "",
     search: "",
-    showCancelled: false
+    showCancelled: false,
+    tags: [],
+    tagMatch: "any",
+    untaggedOnly: false
   };
   density = "comfortable";
-  activeQuickAddStatus = null;
+  groupBy = "status";
+  activeQuickAddKey = null;
   spaces = [];
   projects = [];
   tasks = [];
   draggedTaskId = null;
+  draggedSourceTag = null;
   isLoading = false;
   errorMessage = null;
   constructor(leaf, plugin) {
@@ -4538,9 +5774,10 @@ class KanbanBoardView extends import_obsidian5.ItemView {
         this.filter.projectId = "";
       }
     }
+    this.filter.tags = normalizeTaskTags(this.filter.tags);
   }
   hasActiveFilters() {
-    return Boolean(this.filter.spaceId || this.filter.projectId || this.filter.priority || this.filter.search.trim());
+    return Boolean(this.filter.spaceId || this.filter.projectId || this.filter.priority || this.filter.search.trim() || this.filter.tags.length > 0 || this.filter.untaggedOnly);
   }
   totalBoardTaskCount() {
     return this.tasks.filter((t) => !t.deleted && (this.filter.showCancelled || t.status !== "cancelled")).length;
@@ -4551,6 +5788,21 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       return `${visibleCount} / ${total}`;
     }
     return `${visibleCount} ${visibleCount === 1 ? "task" : "tasks"}`;
+  }
+  allBoardTagNames() {
+    return collectTaskTagsWithCounts(this.tasks).map((item) => item.tag);
+  }
+  toggleTagFilter(rawTag) {
+    const tag = normalizeTag(rawTag);
+    if (!tag)
+      return;
+    this.filter.untaggedOnly = false;
+    if (this.filter.tags.includes(tag)) {
+      this.filter.tags = this.filter.tags.filter((t) => t !== tag);
+    } else {
+      this.filter.tags = [...this.filter.tags, tag];
+    }
+    this.render();
   }
   tickActiveTimers() {
     const now = Date.now();
@@ -4566,9 +5818,22 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       textEl.textContent = formatDurationSecs(effectiveActiveSecs(task, now));
     });
   }
+  spaceProjectScopedTasks() {
+    return this.tasks.filter((t) => {
+      if (t.deleted)
+        return false;
+      if (!this.filter.showCancelled && t.status === "cancelled")
+        return false;
+      if (this.filter.spaceId && t.space_id !== this.filter.spaceId)
+        return false;
+      if (this.filter.projectId && t.project_id !== this.filter.projectId)
+        return false;
+      return true;
+    });
+  }
   filteredTasks() {
     const q = this.filter.search.trim().toLowerCase();
-    return this.tasks.filter((t) => {
+    const base = this.tasks.filter((t) => {
       if (t.deleted)
         return false;
       if (!this.filter.showCancelled && t.status === "cancelled")
@@ -4586,6 +5851,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       }
       return true;
     });
+    return filterTasksByTags(base, this.filter.tags, this.filter.tagMatch, this.filter.untaggedOnly);
   }
   captureScrollState(boardEl) {
     const board = boardEl ?? this.contentEl.querySelector(".omcp-board");
@@ -4593,11 +5859,11 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     if (!board) {
       return { boardScrollLeft: 0, columnScrollTops };
     }
-    board.querySelectorAll(".omcp-col[data-status]").forEach((col) => {
-      const status = col.getAttribute("data-status");
+    board.querySelectorAll(".omcp-col[data-col-key]").forEach((col) => {
+      const colKey = col.getAttribute("data-col-key");
       const listEl = col.querySelector(".omcp-col-list");
-      if (status && listEl) {
-        columnScrollTops.set(status, listEl.scrollTop);
+      if (colKey && listEl) {
+        columnScrollTops.set(colKey, listEl.scrollTop);
       }
     });
     return {
@@ -4607,11 +5873,16 @@ class KanbanBoardView extends import_obsidian5.ItemView {
   }
   restoreScrollState(boardEl, state) {
     boardEl.scrollLeft = state.boardScrollLeft;
-    for (const [status, scrollTop] of state.columnScrollTops) {
-      const listEl = boardEl.querySelector(`.omcp-col[data-status="${status}"] .omcp-col-list`);
-      if (listEl) {
-        listEl.scrollTop = scrollTop;
-      }
+    for (const [colKey, scrollTop] of state.columnScrollTops) {
+      const cols = boardEl.querySelectorAll(".omcp-col[data-col-key]");
+      cols.forEach((col) => {
+        if (col.getAttribute("data-col-key") === colKey) {
+          const listEl = col.querySelector(".omcp-col-list");
+          if (listEl) {
+            listEl.scrollTop = scrollTop;
+          }
+        }
+      });
     }
   }
   render() {
@@ -4638,6 +5909,38 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       text: this.formatTaskCountText(visibleTasks.length)
     });
     const headerRight = header.createDiv({ cls: "omcp-kanban-header-right" });
+    const groupSeg = headerRight.createDiv({
+      cls: "omcp-segmented",
+      attr: {
+        role: "group",
+        "aria-label": "Group columns",
+        title: "Group columns by status or tag"
+      }
+    });
+    const statusGroupBtn = groupSeg.createEl("button", {
+      cls: this.groupBy === "status" ? "omcp-segmented-btn is-active" : "omcp-segmented-btn",
+      text: "Status",
+      attr: { type: "button", title: "Group columns by status or tag" }
+    });
+    const tagGroupBtn = groupSeg.createEl("button", {
+      cls: this.groupBy === "tag" ? "omcp-segmented-btn is-active" : "omcp-segmented-btn",
+      text: "Tags",
+      attr: { type: "button", title: "Group columns by status or tag" }
+    });
+    statusGroupBtn.addEventListener("click", () => {
+      if (this.groupBy === "status")
+        return;
+      this.groupBy = "status";
+      this.activeQuickAddKey = null;
+      this.render();
+    });
+    tagGroupBtn.addEventListener("click", () => {
+      if (this.groupBy === "tag")
+        return;
+      this.groupBy = "tag";
+      this.activeQuickAddKey = null;
+      this.render();
+    });
     const densitySeg = headerRight.createDiv({
       cls: "omcp-segmented",
       attr: { role: "group", "aria-label": "Board density" }
@@ -4672,7 +5975,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
         "aria-label": "Sync Markdown projections"
       }
     });
-    import_obsidian5.setIcon(syncBtn, "refresh-cw");
+    import_obsidian6.setIcon(syncBtn, "refresh-cw");
     syncBtn.addEventListener("click", () => {
       this.handleSync();
     });
@@ -4684,7 +5987,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
         "aria-label": "Refresh board"
       }
     });
-    import_obsidian5.setIcon(refreshBtn, "rotate-cw");
+    import_obsidian6.setIcon(refreshBtn, "rotate-cw");
     refreshBtn.addEventListener("click", () => {
       this.refresh();
     });
@@ -4697,7 +6000,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     const filterBar = root.createDiv({ cls: "omcp-kanban-filters" });
     const searchWrap = filterBar.createDiv({ cls: "omcp-search-wrap" });
     const searchIcon = searchWrap.createSpan({ cls: "omcp-search-icon" });
-    import_obsidian5.setIcon(searchIcon, "search");
+    import_obsidian6.setIcon(searchIcon, "search");
     const searchInput = searchWrap.createEl("input", {
       cls: "omcp-input omcp-search-field",
       attr: { type: "search", placeholder: "Filter tasks..." }
@@ -4765,8 +6068,12 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       this.filter.projectId = "";
       this.filter.priority = "";
       this.filter.search = "";
+      this.filter.tags = [];
+      this.filter.tagMatch = "any";
+      this.filter.untaggedOnly = false;
       this.render();
     });
+    this.renderTagBar(root);
     if (this.errorMessage) {
       const errBanner = root.createDiv({ cls: "omcp-error-banner" });
       errBanner.createSpan({ text: `MCP Error: ${this.errorMessage}` });
@@ -4803,20 +6110,115 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     });
     this.renderColumns(boardEl, spaceById, projectLabels, savedScroll);
   }
+  renderTagBar(root) {
+    const scopedTasks = this.spaceProjectScopedTasks();
+    const tagCounts = collectTaskTagsWithCounts(scopedTasks);
+    const untaggedCount = scopedTasks.filter((t) => normalizeTaskTags(t.tags).length === 0).length;
+    const countByTag = new Map(tagCounts.map((item) => [item.tag, item.count]));
+    const displayTags = [...tagCounts];
+    for (const activeTag of this.filter.tags) {
+      if (!countByTag.has(activeTag)) {
+        displayTags.push({ tag: activeTag, count: 0 });
+      }
+    }
+    const shouldShow = displayTags.length > 0 || this.filter.tags.length > 0 || this.filter.untaggedOnly;
+    if (!shouldShow) {
+      return;
+    }
+    const tagBar = root.createDiv({ cls: "omcp-kanban-tagbar" });
+    const tagLabel = tagBar.createSpan({
+      cls: "omcp-tagbar-label",
+      attr: { title: "Filter by tag" }
+    });
+    import_obsidian6.setIcon(tagLabel, "tag");
+    if (this.filter.tags.length >= 2 && !this.filter.untaggedOnly) {
+      const matchSeg = tagBar.createDiv({
+        cls: "omcp-segmented omcp-tag-match-seg",
+        attr: { role: "group", "aria-label": "Tag filter match mode" }
+      });
+      const anyBtn = matchSeg.createEl("button", {
+        cls: this.filter.tagMatch === "any" ? "omcp-segmented-btn is-active" : "omcp-segmented-btn",
+        text: "Any",
+        attr: { type: "button", title: "Match any selected tag (OR)" }
+      });
+      const allBtn = matchSeg.createEl("button", {
+        cls: this.filter.tagMatch === "all" ? "omcp-segmented-btn is-active" : "omcp-segmented-btn",
+        text: "All",
+        attr: { type: "button", title: "Match all selected tags (AND)" }
+      });
+      anyBtn.addEventListener("click", () => {
+        if (this.filter.tagMatch === "any")
+          return;
+        this.filter.tagMatch = "any";
+        this.render();
+      });
+      allBtn.addEventListener("click", () => {
+        if (this.filter.tagMatch === "all")
+          return;
+        this.filter.tagMatch = "all";
+        this.render();
+      });
+    }
+    for (const { tag, count } of displayTags) {
+      const active = !this.filter.untaggedOnly && this.filter.tags.includes(tag);
+      const pill = tagBar.createEl("button", {
+        cls: active ? "omcp-tag-filter-pill is-active" : "omcp-tag-filter-pill",
+        attr: {
+          type: "button",
+          title: active ? `Remove #${tag} filter` : `Filter by #${tag}`,
+          "aria-pressed": String(active)
+        }
+      });
+      pill.createSpan({ text: `#${tag}` });
+      pill.createSpan({ cls: "omcp-tag-filter-count", text: String(count) });
+      pill.addEventListener("click", () => {
+        this.toggleTagFilter(tag);
+      });
+    }
+    if (untaggedCount > 0 || this.filter.untaggedOnly) {
+      const untaggedPill = tagBar.createEl("button", {
+        cls: this.filter.untaggedOnly ? "omcp-tag-filter-pill omcp-tag-filter-untagged is-active" : "omcp-tag-filter-pill omcp-tag-filter-untagged",
+        attr: {
+          type: "button",
+          title: "Filter tasks with no tags",
+          "aria-pressed": String(this.filter.untaggedOnly)
+        }
+      });
+      untaggedPill.createSpan({ text: "Untagged" });
+      untaggedPill.createSpan({ cls: "omcp-tag-filter-count", text: String(untaggedCount) });
+      untaggedPill.addEventListener("click", () => {
+        this.filter.untaggedOnly = !this.filter.untaggedOnly;
+        if (this.filter.untaggedOnly) {
+          this.filter.tags = [];
+        }
+        this.render();
+      });
+    }
+  }
   renderColumns(boardEl, spaceById, projectLabels, preservedScroll) {
     const scrollState = preservedScroll ?? this.captureScrollState(boardEl);
     boardEl.empty();
     const visible = this.filteredTasks();
-    const activeColumns = this.filter.showCancelled ? [...COLUMNS, CANCELLED_COLUMN] : COLUMNS;
     const nowMs = Date.now();
+    if (this.groupBy === "tag") {
+      this.renderTagColumns(boardEl, visible, spaceById, projectLabels, nowMs);
+    } else {
+      this.renderStatusColumns(boardEl, visible, spaceById, projectLabels, nowMs);
+    }
+    this.restoreScrollState(boardEl, scrollState);
+  }
+  renderStatusColumns(boardEl, visible, spaceById, projectLabels, nowMs) {
+    const activeColumns = this.filter.showCancelled ? [...COLUMNS, CANCELLED_COLUMN] : COLUMNS;
     for (const col of activeColumns) {
+      const colKey = `status:${col.status}`;
       const colTasks = sortKanbanTasks(visible.filter((t) => t.status === col.status), col.status);
       const colEl = boardEl.createDiv({ cls: `omcp-col ${col.cls}` });
+      colEl.setAttr("data-col-key", colKey);
       colEl.setAttr("data-status", col.status);
       const colHeader = colEl.createDiv({ cls: "omcp-col-header" });
       const headerLeft = colHeader.createDiv({ cls: "omcp-col-header-left" });
       const colIcon = headerLeft.createSpan({ cls: "omcp-col-icon" });
-      import_obsidian5.setIcon(colIcon, col.icon);
+      import_obsidian6.setIcon(colIcon, col.icon);
       headerLeft.createSpan({ cls: "omcp-col-title", text: col.label });
       headerLeft.createSpan({ cls: "omcp-col-count", text: String(colTasks.length) });
       if (col.status !== "cancelled") {
@@ -4828,21 +6230,21 @@ class KanbanBoardView extends import_obsidian5.ItemView {
             "aria-label": `Add task to ${col.label}`
           }
         });
-        import_obsidian5.setIcon(addBtn, "plus");
+        import_obsidian6.setIcon(addBtn, "plus");
         addBtn.addEventListener("click", () => {
-          this.openColumnQuickAdd(colEl, colHeader, col.status, true);
+          this.openColumnQuickAdd(colEl, colHeader, colKey, col.status, null, true);
         });
       }
-      if (this.activeQuickAddStatus === col.status) {
-        this.openColumnQuickAdd(colEl, colHeader, col.status, false);
+      if (this.activeQuickAddKey === colKey) {
+        this.openColumnQuickAdd(colEl, colHeader, colKey, col.status, null, false);
       }
       const listEl = colEl.createDiv({ cls: "omcp-col-list" });
-      this.wireDropZone(colEl, col.status);
+      this.wireStatusDropZone(colEl, col.status);
       if (colTasks.length === 0) {
         listEl.createDiv({ cls: "omcp-empty-col", text: "Drop tasks here" });
       } else {
         for (const task of colTasks) {
-          this.renderCard(listEl, task, spaceById, projectLabels, nowMs);
+          this.renderCard(listEl, task, spaceById, projectLabels, nowMs, null);
         }
       }
       if (col.status === "todo") {
@@ -4852,18 +6254,91 @@ class KanbanBoardView extends import_obsidian5.ItemView {
           attr: { type: "button" }
         });
         const plusEl = footerBtn.createSpan({ cls: "omcp-col-footer-icon" });
-        import_obsidian5.setIcon(plusEl, "plus");
+        import_obsidian6.setIcon(plusEl, "plus");
         footerBtn.createSpan({ text: "Add task" });
         footerBtn.addEventListener("click", () => {
           listEl.scrollTop = 0;
-          this.openColumnQuickAdd(colEl, colHeader, "todo", true);
+          this.openColumnQuickAdd(colEl, colHeader, colKey, "todo", null, true);
         });
       }
     }
-    this.restoreScrollState(boardEl, scrollState);
   }
-  openColumnQuickAdd(colEl, colHeader, status, focusInput) {
-    this.activeQuickAddStatus = status;
+  renderTagColumns(boardEl, visible, spaceById, projectLabels, nowMs) {
+    const sortTagGroup = (tasks) => {
+      const active = sortKanbanTasks(tasks.filter((t) => t.status !== "done" && t.status !== "cancelled"), "todo");
+      const completed = sortKanbanTasks(tasks.filter((t) => t.status === "done" || t.status === "cancelled"), "done");
+      return [...active, ...completed];
+    };
+    const visibleTagCounts = collectTaskTagsWithCounts(visible);
+    let tagNames;
+    if (this.filter.untaggedOnly) {
+      tagNames = [];
+    } else if (this.filter.tags.length > 0) {
+      const countsMap = new Map(visibleTagCounts.map((item) => [item.tag, item.count]));
+      tagNames = [...this.filter.tags].sort((a, b) => {
+        const diff = (countsMap.get(b) ?? 0) - (countsMap.get(a) ?? 0);
+        return diff !== 0 ? diff : a.localeCompare(b);
+      });
+    } else {
+      tagNames = visibleTagCounts.map((item) => item.tag);
+    }
+    const untaggedTasks = visible.filter((t) => normalizeTaskTags(t.tags).length === 0);
+    const includeUntagged = this.filter.untaggedOnly || this.filter.tags.length === 0 && (untaggedTasks.length > 0 || tagNames.length === 0);
+    const tagColumns = tagNames.map((tag) => ({
+      key: `tag:${tag}`,
+      tag,
+      label: `#${tag}`,
+      icon: "tag",
+      cls: "omcp-col-tag",
+      tasks: sortTagGroup(visible.filter((t) => normalizeTaskTags(t.tags).includes(tag)))
+    }));
+    if (includeUntagged) {
+      tagColumns.push({
+        key: "tag:__untagged__",
+        tag: null,
+        label: "Untagged",
+        icon: "inbox",
+        cls: "omcp-col-untagged",
+        tasks: sortTagGroup(untaggedTasks)
+      });
+    }
+    for (const col of tagColumns) {
+      const colEl = boardEl.createDiv({ cls: `omcp-col ${col.cls}` });
+      colEl.setAttr("data-col-key", col.key);
+      const colHeader = colEl.createDiv({ cls: "omcp-col-header" });
+      const headerLeft = colHeader.createDiv({ cls: "omcp-col-header-left" });
+      const colIcon = headerLeft.createSpan({ cls: "omcp-col-icon" });
+      import_obsidian6.setIcon(colIcon, col.icon);
+      headerLeft.createSpan({ cls: "omcp-col-title", text: col.label });
+      headerLeft.createSpan({ cls: "omcp-col-count", text: String(col.tasks.length) });
+      const addBtn = colHeader.createEl("button", {
+        cls: "omcp-col-add-btn",
+        attr: {
+          type: "button",
+          title: col.tag ? `Add task with #${col.tag}` : "Add untagged task",
+          "aria-label": col.tag ? `Add task with #${col.tag}` : "Add untagged task"
+        }
+      });
+      import_obsidian6.setIcon(addBtn, "plus");
+      addBtn.addEventListener("click", () => {
+        this.openColumnQuickAdd(colEl, colHeader, col.key, "todo", col.tag, true);
+      });
+      if (this.activeQuickAddKey === col.key) {
+        this.openColumnQuickAdd(colEl, colHeader, col.key, "todo", col.tag, false);
+      }
+      const listEl = colEl.createDiv({ cls: "omcp-col-list" });
+      this.wireTagDropZone(colEl, col.tag);
+      if (col.tasks.length === 0) {
+        listEl.createDiv({ cls: "omcp-empty-col", text: "Drop tasks here" });
+      } else {
+        for (const task of col.tasks) {
+          this.renderCard(listEl, task, spaceById, projectLabels, nowMs, col.tag);
+        }
+      }
+    }
+  }
+  openColumnQuickAdd(colEl, colHeader, colKey, status, columnTag, focusInput) {
+    this.activeQuickAddKey = colKey;
     const existing = colEl.querySelector(".omcp-quick-add");
     if (existing) {
       const existingInput = existing.querySelector("input");
@@ -4879,31 +6354,31 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       cls: "omcp-input omcp-quick-add-input",
       attr: {
         type: "text",
-        placeholder: "Task title (Enter to add, Esc to cancel)..."
+        placeholder: "Task title (optional #tags, Enter to add)..."
       }
     });
     let submitting = false;
     quickInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
-        this.activeQuickAddStatus = null;
+        this.activeQuickAddKey = null;
         quickRow.remove();
         return;
       }
       if (ev.key === "Enter" && quickInput.value.trim().length > 0 && !submitting) {
         ev.preventDefault();
         submitting = true;
-        const title = quickInput.value.trim();
+        const rawInput = quickInput.value.trim();
         quickInput.disabled = true;
-        this.handleQuickAdd(title, status, quickInput, () => {
+        this.handleQuickAdd(rawInput, status, columnTag, quickInput, () => {
           submitting = false;
         });
       }
     });
     quickInput.addEventListener("blur", () => {
       if (!submitting && quickInput.value.trim().length === 0) {
-        if (this.activeQuickAddStatus === status) {
-          this.activeQuickAddStatus = null;
+        if (this.activeQuickAddKey === colKey) {
+          this.activeQuickAddKey = null;
         }
         quickRow.remove();
       }
@@ -4912,7 +6387,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       quickInput.focus();
     }
   }
-  wireDropZone(colEl, targetStatus) {
+  wireStatusDropZone(colEl, targetStatus) {
     colEl.addEventListener("dragover", (ev) => {
       ev.preventDefault();
       if (ev.dataTransfer) {
@@ -4930,6 +6405,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       colEl.removeClass("omcp-col-dragover");
       const taskId = ev.dataTransfer?.getData("text/plain") || this.draggedTaskId;
       this.draggedTaskId = null;
+      this.draggedSourceTag = null;
       if (!taskId)
         return;
       const task = this.tasks.find((t) => t.id === taskId);
@@ -4938,25 +6414,61 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       this.handleTransition(taskId, targetStatus);
     });
   }
+  wireTagDropZone(colEl, targetTag) {
+    colEl.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      if (ev.dataTransfer) {
+        ev.dataTransfer.dropEffect = "move";
+      }
+      colEl.addClass("omcp-col-dragover");
+    });
+    colEl.addEventListener("dragleave", (ev) => {
+      if (!colEl.contains(ev.relatedTarget)) {
+        colEl.removeClass("omcp-col-dragover");
+      }
+    });
+    colEl.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      colEl.removeClass("omcp-col-dragover");
+      const taskId = ev.dataTransfer?.getData("text/plain") || this.draggedTaskId;
+      const sourceTag = this.draggedSourceTag;
+      this.draggedTaskId = null;
+      this.draggedSourceTag = null;
+      if (!taskId)
+        return;
+      if (sourceTag === targetTag)
+        return;
+      const task = this.tasks.find((t) => t.id === taskId);
+      if (!task)
+        return;
+      const currentNormalized = normalizeTaskTags(task.tags);
+      const nextTags = computeTagTransition(currentNormalized, sourceTag, targetTag);
+      if (nextTags.length === currentNormalized.length && nextTags.every((t, i) => t === currentNormalized[i])) {
+        return;
+      }
+      this.handleUpdateTags(taskId, nextTags);
+    });
+  }
   createQuickActionBtn(parent, iconName, title, extraCls, onClick) {
     const btn = parent.createEl("button", {
       cls: extraCls ? `omcp-icon-btn ${extraCls}` : "omcp-icon-btn",
       attr: { type: "button", title, "aria-label": title }
     });
-    import_obsidian5.setIcon(btn, iconName);
+    import_obsidian6.setIcon(btn, iconName);
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       onClick();
     });
     return btn;
   }
-  renderCard(listEl, task, spaceById, projectLabels, nowMs) {
+  renderCard(listEl, task, spaceById, projectLabels, nowMs, sourceTag) {
     const statusCls = task.status === "done" || task.status === "cancelled" ? " omcp-card-done" : task.status === "in_progress" ? " omcp-card-active" : "";
     const card = listEl.createDiv({ cls: `omcp-card${statusCls}` });
     card.draggable = true;
     card.setAttr("data-task-id", task.id);
     card.addEventListener("dragstart", (ev) => {
       this.draggedTaskId = task.id;
+      this.draggedSourceTag = sourceTag;
       card.addClass("omcp-card-dragging");
       if (ev.dataTransfer) {
         ev.dataTransfer.effectAllowed = "move";
@@ -4965,6 +6477,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
     });
     card.addEventListener("dragend", () => {
       this.draggedTaskId = null;
+      this.draggedSourceTag = null;
       card.removeClass("omcp-card-dragging");
     });
     card.addEventListener("dblclick", (ev) => {
@@ -5004,7 +6517,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
         timerEl.createSpan({ cls: "omcp-timer-dot" });
       } else {
         const clockIcon = timerEl.createSpan({ cls: "omcp-timer-icon" });
-        import_obsidian5.setIcon(clockIcon, "clock");
+        import_obsidian6.setIcon(clockIcon, "clock");
       }
       timerEl.createSpan({ cls: "omcp-timer-text", text: formatDurationSecs(activeSecs) });
     }
@@ -5027,13 +6540,21 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       }
     }
     const metaRow = card.createDiv({ cls: "omcp-card-meta" });
+    if (this.groupBy === "tag") {
+      const statusChip = metaRow.createSpan({
+        cls: `omcp-card-status-chip omcp-card-status-${task.status}`,
+        attr: { title: `Status: ${STATUS_LABELS[task.status]}` }
+      });
+      statusChip.createSpan({ cls: "omcp-card-status-dot" });
+      statusChip.createSpan({ text: STATUS_LABELS[task.status] });
+    }
     const due = formatDueLabel(task.due_at_ms, nowMs);
     if (due) {
       const dueChip = metaRow.createSpan({
         cls: due.overdue ? "omcp-meta-chip omcp-meta-chip-danger" : "omcp-meta-chip omcp-meta-chip-warn"
       });
       const calIcon = dueChip.createSpan({ cls: "omcp-meta-icon" });
-      import_obsidian5.setIcon(calIcon, "calendar");
+      import_obsidian6.setIcon(calIcon, "calendar");
       dueChip.createSpan({ cls: "omcp-meta-label", text: due.text });
     }
     if (task.note_ref) {
@@ -5042,19 +6563,27 @@ class KanbanBoardView extends import_obsidian5.ItemView {
         attr: { type: "button", title: `Open ${task.note_ref}` }
       });
       const noteIcon = noteBtn.createSpan({ cls: "omcp-meta-icon" });
-      import_obsidian5.setIcon(noteIcon, "file-text");
+      import_obsidian6.setIcon(noteIcon, "file-text");
       noteBtn.createSpan({ cls: "omcp-meta-label", text: formatNoteRefLabel(task.note_ref) });
       noteBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.app.workspace.openLinkText(task.note_ref, "", false);
       });
     }
-    const { visible: visibleTags, overflow: overflowTags } = partitionVisibleTags(task.tags, 3);
+    const { visible: visibleTags, overflow: overflowTags } = partitionVisibleTags(normalizeTaskTags(task.tags), 3);
     for (const tag of visibleTags) {
-      metaRow.createSpan({
-        cls: "omcp-tag",
+      const isTagActive = !this.filter.untaggedOnly && this.filter.tags.includes(tag);
+      const tagBtn = metaRow.createEl("button", {
+        cls: isTagActive ? "omcp-tag omcp-tag-clickable is-active" : "omcp-tag omcp-tag-clickable",
         text: `#${tag}`,
-        attr: { title: `#${tag}` }
+        attr: {
+          type: "button",
+          title: isTagActive ? `Remove #${tag} filter` : `Filter by #${tag}`
+        }
+      });
+      tagBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.toggleTagFilter(tag);
       });
     }
     if (overflowTags.length > 0) {
@@ -5092,6 +6621,9 @@ class KanbanBoardView extends import_obsidian5.ItemView {
         this.handleLogTime(task.id, 900);
       });
     }
+    this.createQuickActionBtn(quickActions, "tag", "Manage tags", "", () => {
+      this.openQuickTagModal(task);
+    });
     this.createQuickActionBtn(quickActions, "pencil", "Edit task", "", () => {
       this.openTaskModal(task);
     });
@@ -5099,24 +6631,43 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       this.handleDelete(task.id);
     });
   }
-  async handleQuickAdd(title, status, inputEl, onDone) {
+  async handleQuickAdd(rawInput, status, columnTag, inputEl, onDone) {
     try {
+      const parsed = parseQuickAddInput(rawInput);
+      if (!parsed.title) {
+        return;
+      }
+      const tags = normalizeTaskTags([
+        ...parsed.tags,
+        ...this.filter.tags,
+        ...columnTag ? [columnTag] : []
+      ]);
       const client = await this.plugin.ensureClient();
       await client.createTask({
-        title,
+        title: parsed.title,
         status,
         priority: this.filter.priority || "medium",
         space: this.filter.spaceId || undefined,
-        project: this.filter.projectId || undefined
+        project: this.filter.projectId || undefined,
+        tags: tags.length > 0 ? tags : undefined
       });
       inputEl.value = "";
-      this.activeQuickAddStatus = null;
+      this.activeQuickAddKey = null;
       await this.plugin.refreshAllViews();
     } catch (err) {
-      new import_obsidian5.Notice(`Quick add failed: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian6.Notice(`Quick add failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       inputEl.disabled = false;
       onDone?.();
+    }
+  }
+  async handleUpdateTags(taskId, tags) {
+    try {
+      const client = await this.plugin.ensureClient();
+      await client.updateTask({ task_id: taskId, tags });
+      await this.plugin.refreshAllViews();
+    } catch (err) {
+      new import_obsidian6.Notice(`Tag update failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   async handleTransition(taskId, status) {
@@ -5125,17 +6676,17 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       await client.transitionTask(taskId, status);
       await this.plugin.refreshAllViews();
     } catch (err) {
-      new import_obsidian5.Notice(`Task update failed: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian6.Notice(`Task update failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   async handleLogTime(taskId, secs) {
     try {
       const client = await this.plugin.ensureClient();
       await client.logTime(taskId, secs);
-      new import_obsidian5.Notice("Logged +15m to task.");
+      new import_obsidian6.Notice("Logged +15m to task.");
       await this.plugin.refreshAllViews();
     } catch (err) {
-      new import_obsidian5.Notice(`Log time failed: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian6.Notice(`Log time failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   async handleDelete(taskId) {
@@ -5144,7 +6695,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       await client.deleteTask(taskId);
       await this.plugin.refreshAllViews();
     } catch (err) {
-      new import_obsidian5.Notice(`Delete task failed: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian6.Notice(`Delete task failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   async handleSync() {
@@ -5152,10 +6703,10 @@ class KanbanBoardView extends import_obsidian5.ItemView {
       const client = await this.plugin.ensureClient();
       const res = await client.syncProjections();
       const sync = res.projection_sync;
-      new import_obsidian5.Notice(sync ? `Synced: ${sync.reconciled_tasks} task(s) reconciled, ${sync.files_written} file(s) written.` : "Projections synced.");
+      new import_obsidian6.Notice(sync ? `Synced: ${sync.reconciled_tasks} task(s) reconciled, ${sync.files_written} file(s) written.` : "Projections synced.");
       await this.plugin.refreshAllViews();
     } catch (err) {
-      new import_obsidian5.Notice(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian6.Notice(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   openTaskModal(existing) {
@@ -5169,6 +6720,18 @@ class KanbanBoardView extends import_obsidian5.ItemView {
         defaultSpaceId: this.filter.spaceId || undefined,
         defaultProjectId: this.filter.projectId || undefined,
         defaultNotePath: existing ? undefined : activeFile,
+        defaultTags: !existing && !this.filter.untaggedOnly ? this.filter.tags : undefined,
+        availableTags: this.allBoardTagNames(),
+        onSaved: () => this.plugin.refreshAllViews()
+      }).open();
+    });
+  }
+  openQuickTagModal(task) {
+    this.plugin.ensureClient().then((client) => {
+      new QuickTagTaskModal(this.app, {
+        client,
+        task,
+        availableTags: this.allBoardTagNames(),
         onSaved: () => this.plugin.refreshAllViews()
       }).open();
     });
@@ -5186,7 +6749,7 @@ class KanbanBoardView extends import_obsidian5.ItemView {
 }
 
 // src/main.ts
-class ObsidianMcpPlugin extends import_obsidian6.Plugin {
+class ObsidianMcpPlugin extends import_obsidian7.Plugin {
   settings = { ...DEFAULT_SETTINGS };
   client = null;
   statusBarEl = null;
@@ -5199,6 +6762,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
   mirrorInProgress = false;
   reconnectAttempts = 0;
   unloading = false;
+  embedResizeController = null;
   async onload() {
     this.unloading = false;
     await this.loadSettings();
@@ -5311,6 +6875,11 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     });
     this.registerEvent(this.app.workspace.on("layout-change", () => this.updateWorkspaceIndicators()));
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.updateWorkspaceIndicators()));
+    this.embedResizeController = new EmbedResizeController(this.app, {
+      isEnabled: () => this.settings.enableEmbedDragResize,
+      persistResize: (file, oldSnippet, newSnippet, updatedContent) => this.persistEmbedResize(file, oldSnippet, newSnippet, updatedContent)
+    });
+    this.embedResizeController.start();
     this.ensureClient().then(() => this.syncActiveTimerStatus()).then(() => {
       if (this.shouldAutoPullMirror()) {
         this.pullOfflineMirror({ quiet: true });
@@ -5335,6 +6904,10 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
       clearTimeout(this.mirrorDebounceTimer);
       this.mirrorDebounceTimer = null;
     }
+    if (this.embedResizeController) {
+      this.embedResizeController.destroy();
+      this.embedResizeController = null;
+    }
     if (this.client) {
       const c = this.client;
       this.client = null;
@@ -5345,7 +6918,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     const raw = await this.loadData();
     this.settings = { ...DEFAULT_SETTINGS, ...raw ?? {} };
     this.settings.pinnedServerPubkey = (this.settings.pinnedServerPubkey ?? "").trim().toLowerCase();
-    if (!import_obsidian6.Platform.isDesktopApp) {
+    if (!import_obsidian7.Platform.isDesktopApp) {
       this.settings.connectionMode = "remote";
     }
   }
@@ -5356,7 +6929,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
   }
   getVaultBasePath() {
     const adapter = this.app.vault.adapter;
-    if (adapter instanceof import_obsidian6.FileSystemAdapter || typeof adapter.getBasePath === "function") {
+    if (adapter instanceof import_obsidian7.FileSystemAdapter || typeof adapter.getBasePath === "function") {
       return adapter.getBasePath();
     }
     throw new Error("Obsidian MCP Workspace local stdio mode requires a desktop local filesystem vault.");
@@ -5372,7 +6945,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     return this.client;
   }
   isRemoteMode() {
-    return !import_obsidian6.Platform.isDesktopApp || this.settings.connectionMode === "remote";
+    return !import_obsidian7.Platform.isDesktopApp || this.settings.connectionMode === "remote";
   }
   shouldAutoPullMirror() {
     return !this.unloading && this.isRemoteMode() && this.settings.offlineMirrorEnabled && this.settings.offlineMirrorAutoPull;
@@ -5404,19 +6977,19 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
   async pullOfflineMirror(opts = {}) {
     if (!this.isRemoteMode()) {
       if (!opts.quiet) {
-        new import_obsidian6.Notice("Offline Mirror is only available in Remote Hub mode.");
+        new import_obsidian7.Notice("Offline Mirror is only available in Remote Hub mode.");
       }
       return null;
     }
     if (!this.settings.remoteUrl.trim()) {
       if (!opts.quiet) {
-        new import_obsidian6.Notice("Configure your Remote MCP server URL first.");
+        new import_obsidian7.Notice("Configure your Remote MCP server URL first.");
       }
       return null;
     }
     if (this.mirrorInProgress) {
       if (!opts.quiet) {
-        new import_obsidian6.Notice("Offline mirror sync is already running.");
+        new import_obsidian7.Notice("Offline mirror sync is already running.");
       }
       return null;
     }
@@ -5435,23 +7008,23 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
       });
       if (!opts.quiet) {
         if (report.mode === "noop") {
-          new import_obsidian6.Notice(`Offline mirror up to date (${report.totalTrackedFiles} files).`, 4000);
+          new import_obsidian7.Notice(`Offline mirror up to date (${report.totalTrackedFiles} files).`, 4000);
         } else {
-          new import_obsidian6.Notice(`Offline mirror (${report.mode}): pulled ${report.pulled}, adopted ${report.adopted}, deleted ${report.deleted} (${(report.durationMs / 1000).toFixed(1)}s).`, 5000);
+          new import_obsidian7.Notice(`Offline mirror (${report.mode}): pulled ${report.pulled}, adopted ${report.adopted}, deleted ${report.deleted} (${(report.durationMs / 1000).toFixed(1)}s).`, 5000);
         }
         if (report.conflicts.length > 0) {
-          new import_obsidian6.Notice(`Offline mirror preserved ${report.conflicts.length} local edit(s) as backup copy / kept on disk.`, 8000);
+          new import_obsidian7.Notice(`Offline mirror preserved ${report.conflicts.length} local edit(s) as backup copy / kept on disk.`, 8000);
         }
         if (report.errors.length > 0) {
-          new import_obsidian6.Notice(`Offline mirror had ${report.errors.length} error(s): ${report.errors[0].path} — ${report.errors[0].message}`, 8000);
+          new import_obsidian7.Notice(`Offline mirror had ${report.errors.length} error(s): ${report.errors[0].path} — ${report.errors[0].message}`, 8000);
         }
       } else if (report.pulled > 0 || report.deleted > 0 || report.conflicts.length > 0) {
-        new import_obsidian6.Notice(`Offline mirror synced: +${report.pulled} / -${report.deleted}${report.conflicts.length ? ` (${report.conflicts.length} conflict(s) preserved)` : ""}.`, 5000);
+        new import_obsidian7.Notice(`Offline mirror synced: +${report.pulled} / -${report.deleted}${report.conflicts.length ? ` (${report.conflicts.length} conflict(s) preserved)` : ""}.`, 5000);
       }
       return report;
     } catch (err) {
       if (!opts.quiet) {
-        new import_obsidian6.Notice(`Offline mirror sync failed: ${err instanceof Error ? err.message : String(err)}`, 7000);
+        new import_obsidian7.Notice(`Offline mirror sync failed: ${err instanceof Error ? err.message : String(err)}`, 7000);
       }
       return null;
     } finally {
@@ -5464,7 +7037,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     }
   }
   getConnectionSummary() {
-    const mode = !import_obsidian6.Platform.isDesktopApp || this.settings.connectionMode === "remote" ? "remote" : "local";
+    const mode = !import_obsidian7.Platform.isDesktopApp || this.settings.connectionMode === "remote" ? "remote" : "local";
     const vaultName = this.connectedVaultName ?? (mode === "local" ? this.app.vault.getName() : undefined);
     return formatConnectionBadge({
       mode,
@@ -5494,7 +7067,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
     return this.ensureClient();
   }
   createClient() {
-    const useRemote = !import_obsidian6.Platform.isDesktopApp || this.settings.connectionMode === "remote";
+    const useRemote = !import_obsidian7.Platform.isDesktopApp || this.settings.connectionMode === "remote";
     const client = useRemote ? new McpHttpClient({
       serverUrl: this.settings.remoteUrl,
       authToken: this.settings.remoteToken,
@@ -5534,7 +7107,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
         text = typeof data.message === "string" && data.message || JSON.stringify(data);
       }
       if (logger === "obsidian-mcp.reminders" && this.settings.showReminderToasts && text) {
-        new import_obsidian6.Notice(`\uD83D\uDD14 Reminder: ${text}`, 8000);
+        new import_obsidian7.Notice(`\uD83D\uDD14 Reminder: ${text}`, 8000);
         this.scheduleRefreshAllViews();
       }
       return;
@@ -5693,7 +7266,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
         syncBtn.title = "Pull offline mirror";
         syncBtn.disabled = this.mirrorInProgress;
         syncBtn.classList.toggle("is-syncing", this.mirrorInProgress);
-        import_obsidian6.setIcon(syncBtn, "refresh-cw");
+        import_obsidian7.setIcon(syncBtn, "refresh-cw");
         syncBtn.addEventListener("click", () => {
           this.pullOfflineMirror({ quiet: false });
         });
@@ -5801,7 +7374,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
         onSaved: () => this.refreshAllViews()
       }).open();
     } catch (err) {
-      new import_obsidian6.Notice(`Cannot open task modal: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian7.Notice(`Cannot open task modal: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   async openQuickScratchpadModal() {
@@ -5814,7 +7387,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
       const activeFile = this.app.workspace.getActiveFile()?.path;
       new CreateScratchpadModal(this.app, client, spacesRes.spaces ?? [], projectsRes.projects ?? [], undefined, activeFile, () => this.refreshAllViews()).open();
     } catch (err) {
-      new import_obsidian6.Notice(`Cannot open scratchpad modal: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian7.Notice(`Cannot open scratchpad modal: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   async openQuickReminderModal() {
@@ -5827,7 +7400,7 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
       const activeFile = this.app.workspace.getActiveFile()?.path;
       new CreateReminderModal(this.app, client, spacesRes.spaces ?? [], projectsRes.projects ?? [], activeFile, () => this.refreshAllViews()).open();
     } catch (err) {
-      new import_obsidian6.Notice(`Cannot open reminder modal: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian7.Notice(`Cannot open reminder modal: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   async runSyncProjections() {
@@ -5835,10 +7408,31 @@ class ObsidianMcpPlugin extends import_obsidian6.Plugin {
       const client = await this.ensureClient();
       const res = await client.syncProjections();
       const sync = res.projection_sync;
-      new import_obsidian6.Notice(sync ? `Synced ${sync.reconciled_tasks} task(s), ${sync.files_written} file(s).` : "Projections synced.");
+      new import_obsidian7.Notice(sync ? `Synced ${sync.reconciled_tasks} task(s), ${sync.files_written} file(s).` : "Projections synced.");
       await this.refreshAllViews();
     } catch (err) {
-      new import_obsidian6.Notice(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      new import_obsidian7.Notice(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  async persistEmbedResize(file, oldSnippet, newSnippet, updatedContent) {
+    await this.app.vault.modify(file, updatedContent);
+    if (!this.isRemoteMode()) {
+      return;
+    }
+    try {
+      const client = await this.ensureClient();
+      const editRes = await client.editNoteReplace({
+        path: file.path,
+        old_string: oldSnippet,
+        new_string: newSnippet
+      });
+      if (this.settings.offlineMirrorEnabled) {
+        const mirrorFs = createObsidianMirrorFs(this.app.vault.adapter, this.getMirrorManifestPath());
+        await recordMirroredLocalWrite(mirrorFs, file.path, new TextEncoder().encode(updatedContent), editRes.vault_hash);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      new import_obsidian7.Notice(`Resized locally, but could not sync to remote hub: ${msg}`, 6000);
     }
   }
 }

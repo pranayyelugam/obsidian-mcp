@@ -1,4 +1,5 @@
-import { FileSystemAdapter, Notice, Platform, Plugin, setIcon, type WorkspaceLeaf } from "obsidian";
+import { FileSystemAdapter, Notice, Platform, Plugin, setIcon, type TFile, type WorkspaceLeaf } from "obsidian";
+import { EmbedResizeController } from "./embed_resize";
 import {
   effectiveActiveSecs,
   formatConnectionBadge,
@@ -8,7 +9,12 @@ import {
   type TaskDto,
 } from "./helpers";
 import { CreateOrEditTaskModal, CreateReminderModal, CreateScratchpadModal } from "./modals";
-import { createObsidianMirrorFs, pullVaultMirror, type MirrorSyncReport } from "./mirror";
+import {
+  createObsidianMirrorFs,
+  pullVaultMirror,
+  recordMirroredLocalWrite,
+  type MirrorSyncReport,
+} from "./mirror";
 import {
   BaseMcpClient,
   McpHttpClient,
@@ -33,6 +39,7 @@ export default class ObsidianMcpPlugin extends Plugin {
   private mirrorInProgress = false;
   private reconnectAttempts = 0;
   private unloading = false;
+  private embedResizeController: EmbedResizeController | null = null;
 
   async onload(): Promise<void> {
     this.unloading = false;
@@ -168,6 +175,13 @@ export default class ObsidianMcpPlugin extends Plugin {
       this.app.workspace.on("active-leaf-change", () => this.updateWorkspaceIndicators()),
     );
 
+    this.embedResizeController = new EmbedResizeController(this.app, {
+      isEnabled: () => this.settings.enableEmbedDragResize,
+      persistResize: (file, oldSnippet, newSnippet, updatedContent) =>
+        this.persistEmbedResize(file, oldSnippet, newSnippet, updatedContent),
+    });
+    this.embedResizeController.start();
+
     // Connect lazily in background without blocking Obsidian startup.
     void this.ensureClient()
       .then(() => this.syncActiveTimerStatus())
@@ -198,6 +212,10 @@ export default class ObsidianMcpPlugin extends Plugin {
     if (this.mirrorDebounceTimer) {
       clearTimeout(this.mirrorDebounceTimer);
       this.mirrorDebounceTimer = null;
+    }
+    if (this.embedResizeController) {
+      this.embedResizeController.destroy();
+      this.embedResizeController = null;
     }
     if (this.client) {
       const c = this.client;
@@ -838,6 +856,47 @@ export default class ObsidianMcpPlugin extends Plugin {
       await this.refreshAllViews();
     } catch (err) {
       new Notice(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async persistEmbedResize(
+    file: TFile,
+    oldSnippet: string,
+    newSnippet: string,
+    updatedContent: string,
+  ): Promise<void> {
+    await this.app.vault.modify(file, updatedContent);
+
+    if (!this.isRemoteMode()) {
+      return;
+    }
+
+    try {
+      const client = await this.ensureClient();
+      const editRes = await client.editNoteReplace({
+        path: file.path,
+        old_string: oldSnippet,
+        new_string: newSnippet,
+      });
+
+      if (this.settings.offlineMirrorEnabled) {
+        const mirrorFs = createObsidianMirrorFs(
+          this.app.vault.adapter,
+          this.getMirrorManifestPath(),
+        );
+        await recordMirroredLocalWrite(
+          mirrorFs,
+          file.path,
+          new TextEncoder().encode(updatedContent),
+          editRes.vault_hash,
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      new Notice(
+        `Resized locally, but could not sync to remote hub: ${msg}`,
+        6000,
+      );
     }
   }
 }

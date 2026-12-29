@@ -13,6 +13,7 @@ export interface ObsidianMcpSettings {
   autoSyncProjections: boolean;
   showReminderToasts: boolean;
   refreshOnExternalChange: boolean;
+  enableEmbedDragResize: boolean;
   modelDir: string;
   offlineMirrorEnabled: boolean;
   offlineMirrorAutoPull: boolean;
@@ -29,6 +30,7 @@ export const DEFAULT_SETTINGS: ObsidianMcpSettings = {
   autoSyncProjections: true,
   showReminderToasts: true,
   refreshOnExternalChange: true,
+  enableEmbedDragResize: true,
   modelDir: "",
   offlineMirrorEnabled: false,
   offlineMirrorAutoPull: true,
@@ -159,6 +161,20 @@ export class ObsidianMcpSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.refreshOnExternalChange)
           .onChange(async (value) => {
             this.plugin.settings.refreshOnExternalChange = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Drag-to-resize embeds in notes")
+      .setDesc(
+        "Show a drag handle on embedded Excalidraw drawings and images in Markdown notes to resize them and persist the width.",
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.enableEmbedDragResize)
+          .onChange(async (value) => {
+            this.plugin.settings.enableEmbedDragResize = value;
             await this.plugin.saveSettings();
           }),
       );

@@ -1,6 +1,7 @@
 import { Modal, Notice, Setting, type App } from "obsidian";
 import {
   buildProjectHierarchyLabels,
+  normalizeTaskTags,
   type ProjectDto,
   type SpaceDto,
   type TaskDto,
@@ -22,7 +23,146 @@ export interface TaskModalOptions {
   defaultSpaceId?: string;
   defaultProjectId?: string;
   defaultNotePath?: string;
+  defaultTags?: string[];
+  availableTags?: string[];
   onSaved: () => Promise<void> | void;
+}
+
+interface TagEditorHandle {
+  getTags: () => string[];
+  focusInput: () => void;
+}
+
+function createInteractiveTagEditor(opts: {
+  container: HTMLElement;
+  initialTags: string[];
+  availableTags?: string[];
+  suggestionMode: "unused" | "toggle";
+  placeholder: string;
+  onSubmitShortcut?: () => void;
+}): TagEditorHandle {
+  let tags = normalizeTaskTags(opts.initialTags);
+  const allBoardTags = normalizeTaskTags(opts.availableTags ?? []);
+
+  const editorEl = opts.container.createDiv({ cls: "omcp-tag-editor" });
+  const chipListEl = editorEl.createDiv({ cls: "omcp-tag-chip-list" });
+  const inputEl = editorEl.createEl("input", {
+    cls: "omcp-input omcp-tag-input",
+    attr: { type: "text", placeholder: opts.placeholder },
+  });
+  const suggestionsEl = editorEl.createDiv({ cls: "omcp-tag-suggestions" });
+
+  const commitRawText = (raw: string): void => {
+    const incoming = normalizeTaskTags(raw.split(","));
+    if (incoming.length > 0) {
+      tags = normalizeTaskTags([...tags, ...incoming]);
+    }
+  };
+
+  const renderChipsAndSuggestions = (): void => {
+    chipListEl.empty();
+    chipListEl.toggleClass("is-empty", tags.length === 0);
+    for (const tag of tags) {
+      const chip = chipListEl.createSpan({ cls: "omcp-tag-chip" });
+      chip.createSpan({ text: `#${tag}` });
+      const removeBtn = chip.createEl("button", {
+        cls: "omcp-tag-chip-remove",
+        text: "×",
+        attr: {
+          type: "button",
+          title: `Remove #${tag}`,
+          "aria-label": `Remove #${tag}`,
+        },
+      });
+      removeBtn.addEventListener("click", () => {
+        tags = tags.filter((t) => t !== tag);
+        renderChipsAndSuggestions();
+      });
+    }
+
+    suggestionsEl.empty();
+    if (opts.suggestionMode === "unused") {
+      const unused = allBoardTags.filter((t) => !tags.includes(t));
+      suggestionsEl.toggleClass("is-empty", unused.length === 0);
+      for (const tag of unused) {
+        const pill = suggestionsEl.createEl("button", {
+          cls: "omcp-tag-suggestion",
+          text: `+ #${tag}`,
+          attr: { type: "button", title: `Add #${tag}` },
+        });
+        pill.addEventListener("click", () => {
+          tags = normalizeTaskTags([...tags, tag]);
+          renderChipsAndSuggestions();
+        });
+      }
+    } else {
+      const pool = normalizeTaskTags([...allBoardTags, ...tags]);
+      suggestionsEl.toggleClass("is-empty", pool.length === 0);
+      for (const tag of pool) {
+        const isActive = tags.includes(tag);
+        const pill = suggestionsEl.createEl("button", {
+          cls: isActive
+            ? "omcp-tag-suggestion omcp-tag-toggle is-active"
+            : "omcp-tag-suggestion omcp-tag-toggle",
+          text: `#${tag}`,
+          attr: {
+            type: "button",
+            title: isActive ? `Remove #${tag}` : `Add #${tag}`,
+            "aria-pressed": String(isActive),
+          },
+        });
+        pill.addEventListener("click", () => {
+          if (tags.includes(tag)) {
+            tags = tags.filter((t) => t !== tag);
+          } else {
+            tags = normalizeTaskTags([...tags, tag]);
+          }
+          renderChipsAndSuggestions();
+        });
+      }
+    }
+  };
+
+  inputEl.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      opts.onSubmitShortcut?.();
+      return;
+    }
+    if (ev.key === "Enter" || ev.key === ",") {
+      if (inputEl.value.trim().length > 0) {
+        ev.preventDefault();
+        commitRawText(inputEl.value);
+        inputEl.value = "";
+        renderChipsAndSuggestions();
+      } else {
+        ev.preventDefault();
+      }
+      return;
+    }
+    if (ev.key === "Backspace" && inputEl.value.length === 0 && tags.length > 0) {
+      tags = tags.slice(0, -1);
+      renderChipsAndSuggestions();
+    }
+  });
+
+  inputEl.addEventListener("input", () => {
+    if (!inputEl.value.includes(",")) {
+      return;
+    }
+    const parts = inputEl.value.split(",");
+    const remainder = parts.pop() ?? "";
+    commitRawText(parts.join(","));
+    inputEl.value = remainder.trimStart();
+    renderChipsAndSuggestions();
+  });
+
+  renderChipsAndSuggestions();
+
+  return {
+    getTags: () => normalizeTaskTags([...tags, ...inputEl.value.split(",")]),
+    focusInput: () => inputEl.focus(),
+  };
 }
 
 export class CreateOrEditTaskModal extends Modal {
@@ -35,7 +175,7 @@ export class CreateOrEditTaskModal extends Modal {
   private statusVal: TaskStatus;
   private dueVal: string;
   private noteRefVal: string;
-  private tagsVal: string;
+  private initialTags: string[];
 
   constructor(app: App, opts: TaskModalOptions) {
     super(app);
@@ -49,7 +189,7 @@ export class CreateOrEditTaskModal extends Modal {
     this.statusVal = t?.status ?? "todo";
     this.dueVal = t?.due_at_ms ? new Date(t.due_at_ms).toISOString() : "";
     this.noteRefVal = t?.note_ref ?? opts.defaultNotePath ?? "";
-    this.tagsVal = (t?.tags ?? []).join(", ");
+    this.initialTags = normalizeTaskTags(t?.tags ?? opts.defaultTags ?? []);
   }
 
   onOpen(): void {
@@ -170,14 +310,17 @@ export class CreateOrEditTaskModal extends Modal {
         }),
     );
 
-    new Setting(contentEl).setName("Tags (comma-separated)").addText((text) =>
-      text
-        .setPlaceholder("backend, auth")
-        .setValue(this.tagsVal)
-        .onChange((v) => {
-          this.tagsVal = v;
-        }),
-    );
+    const tagSetting = new Setting(contentEl)
+      .setName("Tags")
+      .setDesc("Press Enter or comma to add tags");
+    tagSetting.settingEl.addClass("omcp-tag-setting");
+    const tagEditor = createInteractiveTagEditor({
+      container: tagSetting.controlEl,
+      initialTags: this.initialTags,
+      availableTags: this.opts.availableTags,
+      suggestionMode: "unused",
+      placeholder: "Add tag (e.g. backend, auth)...",
+    });
 
     new Setting(contentEl).addButton((btn) =>
       btn
@@ -189,10 +332,7 @@ export class CreateOrEditTaskModal extends Modal {
             new Notice("Task title cannot be empty.");
             return;
           }
-          const tags = this.tagsVal
-            .split(",")
-            .map((s) => s.trim())
-            .filter((s) => s.length > 0);
+          const tags = tagEditor.getTags();
           btn.setDisabled(true);
           try {
             if (this.opts.existing) {
@@ -228,6 +368,103 @@ export class CreateOrEditTaskModal extends Modal {
           }
         }),
     );
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+export class QuickTagTaskModal extends Modal {
+  private readonly client: BaseMcpClient;
+  private readonly task: TaskDto;
+  private readonly availableTags: string[];
+  private readonly onSaved: () => Promise<void> | void;
+
+  constructor(
+    app: App,
+    opts: {
+      client: BaseMcpClient;
+      task: TaskDto;
+      availableTags: string[];
+      onSaved: () => Promise<void> | void;
+    },
+  ) {
+    super(app);
+    this.client = opts.client;
+    this.task = opts.task;
+    this.availableTags = opts.availableTags;
+    this.onSaved = opts.onSaved;
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.setTitle("Manage Tags");
+
+    contentEl.createDiv({
+      cls: "omcp-quick-tag-subtitle",
+      text: this.task.title,
+    });
+
+    let saving = false;
+    let saveBtnEl: HTMLButtonElement | null = null;
+    let tagEditor: TagEditorHandle | null = null;
+
+    const handleSave = async (): Promise<void> => {
+      if (saving || !tagEditor) return;
+      saving = true;
+      if (saveBtnEl) {
+        saveBtnEl.disabled = true;
+      }
+      try {
+        const tags = tagEditor.getTags();
+        await this.client.updateTask({
+          task_id: this.task.id,
+          tags,
+        });
+        this.close();
+        await this.onSaved();
+      } catch (err) {
+        new Notice(`Tag update failed: ${err instanceof Error ? err.message : String(err)}`);
+        saving = false;
+        if (saveBtnEl) {
+          saveBtnEl.disabled = false;
+        }
+      }
+    };
+
+    tagEditor = createInteractiveTagEditor({
+      container: contentEl,
+      initialTags: this.task.tags,
+      availableTags: this.availableTags,
+      suggestionMode: "toggle",
+      placeholder: "Add tag and press Enter...",
+      onSubmitShortcut: () => {
+        void handleSave();
+      },
+    });
+
+    contentEl.addEventListener("keydown", (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        void handleSave();
+      }
+    });
+
+    new Setting(contentEl).addButton((btn) => {
+      saveBtnEl = btn.buttonEl;
+      btn
+        .setButtonText("Save")
+        .setCta()
+        .onClick(() => {
+          void handleSave();
+        });
+    });
+
+    window.setTimeout(() => {
+      tagEditor?.focusInput();
+    }, 0);
   }
 
   onClose(): void {

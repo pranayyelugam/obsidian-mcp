@@ -1,10 +1,16 @@
 import { ItemView, Notice, setIcon, type WorkspaceLeaf } from "obsidian";
 import {
   buildProjectHierarchyLabels,
+  collectTaskTagsWithCounts,
+  computeTagTransition,
   effectiveActiveSecs,
+  filterTasksByTags,
   formatDurationSecs,
   formatDueLabel,
   formatNoteRefLabel,
+  normalizeTag,
+  normalizeTaskTags,
+  parseQuickAddInput,
   partitionVisibleTags,
   sortKanbanTasks,
   splitInlineCodeSegments,
@@ -15,11 +21,17 @@ import {
   type TaskStatus,
 } from "../helpers";
 import type ObsidianMcpPlugin from "../main";
-import { CreateOrEditTaskModal, CreateProjectModal, CreateSpaceModal } from "../modals";
+import {
+  CreateOrEditTaskModal,
+  CreateProjectModal,
+  CreateSpaceModal,
+  QuickTagTaskModal,
+} from "../modals";
 
 export const VIEW_TYPE_KANBAN = "obsidian-mcp-kanban";
 
 type BoardDensity = "comfortable" | "compact";
+type BoardGroupBy = "status" | "tag";
 
 interface KanbanFilterState {
   spaceId: string;
@@ -27,6 +39,9 @@ interface KanbanFilterState {
   priority: "" | TaskPriority;
   search: string;
   showCancelled: boolean;
+  tags: string[];
+  tagMatch: "any" | "all";
+  untaggedOnly: boolean;
 }
 
 interface BoardScrollState {
@@ -62,6 +77,14 @@ const PRIORITY_LABELS: Record<TaskPriority, string> = {
   low: "Low",
 };
 
+const STATUS_LABELS: Record<TaskStatus, string> = {
+  todo: "Todo",
+  in_progress: "In Progress",
+  blocked: "Blocked",
+  done: "Done",
+  cancelled: "Cancelled",
+};
+
 export class KanbanBoardView extends ItemView {
   private readonly plugin: ObsidianMcpPlugin;
   private filter: KanbanFilterState = {
@@ -70,13 +93,18 @@ export class KanbanBoardView extends ItemView {
     priority: "",
     search: "",
     showCancelled: false,
+    tags: [],
+    tagMatch: "any",
+    untaggedOnly: false,
   };
   private density: BoardDensity = "comfortable";
-  private activeQuickAddStatus: TaskStatus | null = null;
+  private groupBy: BoardGroupBy = "status";
+  private activeQuickAddKey: string | null = null;
   private spaces: SpaceDto[] = [];
   private projects: ProjectDto[] = [];
   private tasks: TaskDto[] = [];
   private draggedTaskId: string | null = null;
+  private draggedSourceTag: string | null = null;
   private isLoading = false;
   private errorMessage: string | null = null;
 
@@ -173,6 +201,7 @@ export class KanbanBoardView extends ItemView {
         this.filter.projectId = "";
       }
     }
+    this.filter.tags = normalizeTaskTags(this.filter.tags);
   }
 
   private hasActiveFilters(): boolean {
@@ -180,7 +209,9 @@ export class KanbanBoardView extends ItemView {
       this.filter.spaceId ||
         this.filter.projectId ||
         this.filter.priority ||
-        this.filter.search.trim(),
+        this.filter.search.trim() ||
+        this.filter.tags.length > 0 ||
+        this.filter.untaggedOnly,
     );
   }
 
@@ -198,6 +229,22 @@ export class KanbanBoardView extends ItemView {
     return `${visibleCount} ${visibleCount === 1 ? "task" : "tasks"}`;
   }
 
+  private allBoardTagNames(): string[] {
+    return collectTaskTagsWithCounts(this.tasks).map((item) => item.tag);
+  }
+
+  private toggleTagFilter(rawTag: string): void {
+    const tag = normalizeTag(rawTag);
+    if (!tag) return;
+    this.filter.untaggedOnly = false;
+    if (this.filter.tags.includes(tag)) {
+      this.filter.tags = this.filter.tags.filter((t) => t !== tag);
+    } else {
+      this.filter.tags = [...this.filter.tags, tag];
+    }
+    this.render();
+  }
+
   private tickActiveTimers(): void {
     const now = Date.now();
     const els = this.contentEl.querySelectorAll<HTMLElement>("[data-timer-task-id]");
@@ -211,9 +258,19 @@ export class KanbanBoardView extends ItemView {
     });
   }
 
+  private spaceProjectScopedTasks(): TaskDto[] {
+    return this.tasks.filter((t) => {
+      if (t.deleted) return false;
+      if (!this.filter.showCancelled && t.status === "cancelled") return false;
+      if (this.filter.spaceId && t.space_id !== this.filter.spaceId) return false;
+      if (this.filter.projectId && t.project_id !== this.filter.projectId) return false;
+      return true;
+    });
+  }
+
   private filteredTasks(): TaskDto[] {
     const q = this.filter.search.trim().toLowerCase();
-    return this.tasks.filter((t) => {
+    const base = this.tasks.filter((t) => {
       if (t.deleted) return false;
       if (!this.filter.showCancelled && t.status === "cancelled") return false;
       if (this.filter.spaceId && t.space_id !== this.filter.spaceId) return false;
@@ -225,6 +282,12 @@ export class KanbanBoardView extends ItemView {
       }
       return true;
     });
+    return filterTasksByTags(
+      base,
+      this.filter.tags,
+      this.filter.tagMatch,
+      this.filter.untaggedOnly,
+    );
   }
 
   private captureScrollState(boardEl?: HTMLElement | null): BoardScrollState {
@@ -233,11 +296,11 @@ export class KanbanBoardView extends ItemView {
     if (!board) {
       return { boardScrollLeft: 0, columnScrollTops };
     }
-    board.querySelectorAll<HTMLElement>(".omcp-col[data-status]").forEach((col) => {
-      const status = col.getAttribute("data-status");
+    board.querySelectorAll<HTMLElement>(".omcp-col[data-col-key]").forEach((col) => {
+      const colKey = col.getAttribute("data-col-key");
       const listEl = col.querySelector<HTMLElement>(".omcp-col-list");
-      if (status && listEl) {
-        columnScrollTops.set(status, listEl.scrollTop);
+      if (colKey && listEl) {
+        columnScrollTops.set(colKey, listEl.scrollTop);
       }
     });
     return {
@@ -248,13 +311,16 @@ export class KanbanBoardView extends ItemView {
 
   private restoreScrollState(boardEl: HTMLElement, state: BoardScrollState): void {
     boardEl.scrollLeft = state.boardScrollLeft;
-    for (const [status, scrollTop] of state.columnScrollTops) {
-      const listEl = boardEl.querySelector<HTMLElement>(
-        `.omcp-col[data-status="${status}"] .omcp-col-list`,
-      );
-      if (listEl) {
-        listEl.scrollTop = scrollTop;
-      }
+    for (const [colKey, scrollTop] of state.columnScrollTops) {
+      const cols = boardEl.querySelectorAll<HTMLElement>(".omcp-col[data-col-key]");
+      cols.forEach((col) => {
+        if (col.getAttribute("data-col-key") === colKey) {
+          const listEl = col.querySelector<HTMLElement>(".omcp-col-list");
+          if (listEl) {
+            listEl.scrollTop = scrollTop;
+          }
+        }
+      });
     }
   }
 
@@ -288,6 +354,38 @@ export class KanbanBoardView extends ItemView {
     });
 
     const headerRight = header.createDiv({ cls: "omcp-kanban-header-right" });
+
+    // Group-by segmented toggle
+    const groupSeg = headerRight.createDiv({
+      cls: "omcp-segmented",
+      attr: {
+        role: "group",
+        "aria-label": "Group columns",
+        title: "Group columns by status or tag",
+      },
+    });
+    const statusGroupBtn = groupSeg.createEl("button", {
+      cls: this.groupBy === "status" ? "omcp-segmented-btn is-active" : "omcp-segmented-btn",
+      text: "Status",
+      attr: { type: "button", title: "Group columns by status or tag" },
+    });
+    const tagGroupBtn = groupSeg.createEl("button", {
+      cls: this.groupBy === "tag" ? "omcp-segmented-btn is-active" : "omcp-segmented-btn",
+      text: "Tags",
+      attr: { type: "button", title: "Group columns by status or tag" },
+    });
+    statusGroupBtn.addEventListener("click", () => {
+      if (this.groupBy === "status") return;
+      this.groupBy = "status";
+      this.activeQuickAddKey = null;
+      this.render();
+    });
+    tagGroupBtn.addEventListener("click", () => {
+      if (this.groupBy === "tag") return;
+      this.groupBy = "tag";
+      this.activeQuickAddKey = null;
+      this.render();
+    });
 
     // Density segmented toggle
     const densitySeg = headerRight.createDiv({
@@ -433,8 +531,13 @@ export class KanbanBoardView extends ItemView {
       this.filter.projectId = "";
       this.filter.priority = "";
       this.filter.search = "";
+      this.filter.tags = [];
+      this.filter.tagMatch = "any";
+      this.filter.untaggedOnly = false;
       this.render();
     });
+
+    this.renderTagBar(root);
 
     if (this.errorMessage) {
       const errBanner = root.createDiv({ cls: "omcp-error-banner" });
@@ -475,6 +578,99 @@ export class KanbanBoardView extends ItemView {
     this.renderColumns(boardEl, spaceById, projectLabels, savedScroll);
   }
 
+  private renderTagBar(root: HTMLElement): void {
+    const scopedTasks = this.spaceProjectScopedTasks();
+    const tagCounts = collectTaskTagsWithCounts(scopedTasks);
+    const untaggedCount = scopedTasks.filter((t) => normalizeTaskTags(t.tags).length === 0).length;
+
+    const countByTag = new Map(tagCounts.map((item) => [item.tag, item.count]));
+    const displayTags: Array<{ tag: string; count: number }> = [...tagCounts];
+    for (const activeTag of this.filter.tags) {
+      if (!countByTag.has(activeTag)) {
+        displayTags.push({ tag: activeTag, count: 0 });
+      }
+    }
+
+    const shouldShow =
+      displayTags.length > 0 || this.filter.tags.length > 0 || this.filter.untaggedOnly;
+    if (!shouldShow) {
+      return;
+    }
+
+    const tagBar = root.createDiv({ cls: "omcp-kanban-tagbar" });
+    const tagLabel = tagBar.createSpan({
+      cls: "omcp-tagbar-label",
+      attr: { title: "Filter by tag" },
+    });
+    setIcon(tagLabel, "tag");
+
+    if (this.filter.tags.length >= 2 && !this.filter.untaggedOnly) {
+      const matchSeg = tagBar.createDiv({
+        cls: "omcp-segmented omcp-tag-match-seg",
+        attr: { role: "group", "aria-label": "Tag filter match mode" },
+      });
+      const anyBtn = matchSeg.createEl("button", {
+        cls: this.filter.tagMatch === "any" ? "omcp-segmented-btn is-active" : "omcp-segmented-btn",
+        text: "Any",
+        attr: { type: "button", title: "Match any selected tag (OR)" },
+      });
+      const allBtn = matchSeg.createEl("button", {
+        cls: this.filter.tagMatch === "all" ? "omcp-segmented-btn is-active" : "omcp-segmented-btn",
+        text: "All",
+        attr: { type: "button", title: "Match all selected tags (AND)" },
+      });
+      anyBtn.addEventListener("click", () => {
+        if (this.filter.tagMatch === "any") return;
+        this.filter.tagMatch = "any";
+        this.render();
+      });
+      allBtn.addEventListener("click", () => {
+        if (this.filter.tagMatch === "all") return;
+        this.filter.tagMatch = "all";
+        this.render();
+      });
+    }
+
+    for (const { tag, count } of displayTags) {
+      const active = !this.filter.untaggedOnly && this.filter.tags.includes(tag);
+      const pill = tagBar.createEl("button", {
+        cls: active ? "omcp-tag-filter-pill is-active" : "omcp-tag-filter-pill",
+        attr: {
+          type: "button",
+          title: active ? `Remove #${tag} filter` : `Filter by #${tag}`,
+          "aria-pressed": String(active),
+        },
+      });
+      pill.createSpan({ text: `#${tag}` });
+      pill.createSpan({ cls: "omcp-tag-filter-count", text: String(count) });
+      pill.addEventListener("click", () => {
+        this.toggleTagFilter(tag);
+      });
+    }
+
+    if (untaggedCount > 0 || this.filter.untaggedOnly) {
+      const untaggedPill = tagBar.createEl("button", {
+        cls: this.filter.untaggedOnly
+          ? "omcp-tag-filter-pill omcp-tag-filter-untagged is-active"
+          : "omcp-tag-filter-pill omcp-tag-filter-untagged",
+        attr: {
+          type: "button",
+          title: "Filter tasks with no tags",
+          "aria-pressed": String(this.filter.untaggedOnly),
+        },
+      });
+      untaggedPill.createSpan({ text: "Untagged" });
+      untaggedPill.createSpan({ cls: "omcp-tag-filter-count", text: String(untaggedCount) });
+      untaggedPill.addEventListener("click", () => {
+        this.filter.untaggedOnly = !this.filter.untaggedOnly;
+        if (this.filter.untaggedOnly) {
+          this.filter.tags = [];
+        }
+        this.render();
+      });
+    }
+  }
+
   private renderColumns(
     boardEl: HTMLElement,
     spaceById: Map<string, SpaceDto>,
@@ -485,15 +681,34 @@ export class KanbanBoardView extends ItemView {
     boardEl.empty();
 
     const visible = this.filteredTasks();
-    const activeColumns = this.filter.showCancelled ? [...COLUMNS, CANCELLED_COLUMN] : COLUMNS;
     const nowMs = Date.now();
 
+    if (this.groupBy === "tag") {
+      this.renderTagColumns(boardEl, visible, spaceById, projectLabels, nowMs);
+    } else {
+      this.renderStatusColumns(boardEl, visible, spaceById, projectLabels, nowMs);
+    }
+
+    this.restoreScrollState(boardEl, scrollState);
+  }
+
+  private renderStatusColumns(
+    boardEl: HTMLElement,
+    visible: TaskDto[],
+    spaceById: Map<string, SpaceDto>,
+    projectLabels: Map<string, string>,
+    nowMs: number,
+  ): void {
+    const activeColumns = this.filter.showCancelled ? [...COLUMNS, CANCELLED_COLUMN] : COLUMNS;
+
     for (const col of activeColumns) {
+      const colKey = `status:${col.status}`;
       const colTasks = sortKanbanTasks(
         visible.filter((t) => t.status === col.status),
         col.status,
       );
       const colEl = boardEl.createDiv({ cls: `omcp-col ${col.cls}` });
+      colEl.setAttr("data-col-key", colKey);
       colEl.setAttr("data-status", col.status);
 
       const colHeader = colEl.createDiv({ cls: "omcp-col-header" });
@@ -514,22 +729,22 @@ export class KanbanBoardView extends ItemView {
         });
         setIcon(addBtn, "plus");
         addBtn.addEventListener("click", () => {
-          this.openColumnQuickAdd(colEl, colHeader, col.status, true);
+          this.openColumnQuickAdd(colEl, colHeader, colKey, col.status, null, true);
         });
       }
 
-      if (this.activeQuickAddStatus === col.status) {
-        this.openColumnQuickAdd(colEl, colHeader, col.status, false);
+      if (this.activeQuickAddKey === colKey) {
+        this.openColumnQuickAdd(colEl, colHeader, colKey, col.status, null, false);
       }
 
       const listEl = colEl.createDiv({ cls: "omcp-col-list" });
-      this.wireDropZone(colEl, col.status);
+      this.wireStatusDropZone(colEl, col.status);
 
       if (colTasks.length === 0) {
         listEl.createDiv({ cls: "omcp-empty-col", text: "Drop tasks here" });
       } else {
         for (const task of colTasks) {
-          this.renderCard(listEl, task, spaceById, projectLabels, nowMs);
+          this.renderCard(listEl, task, spaceById, projectLabels, nowMs, null);
         }
       }
 
@@ -544,21 +759,129 @@ export class KanbanBoardView extends ItemView {
         footerBtn.createSpan({ text: "Add task" });
         footerBtn.addEventListener("click", () => {
           listEl.scrollTop = 0;
-          this.openColumnQuickAdd(colEl, colHeader, "todo", true);
+          this.openColumnQuickAdd(colEl, colHeader, colKey, "todo", null, true);
         });
       }
     }
+  }
 
-    this.restoreScrollState(boardEl, scrollState);
+  private renderTagColumns(
+    boardEl: HTMLElement,
+    visible: TaskDto[],
+    spaceById: Map<string, SpaceDto>,
+    projectLabels: Map<string, string>,
+    nowMs: number,
+  ): void {
+    const sortTagGroup = (tasks: TaskDto[]): TaskDto[] => {
+      const active = sortKanbanTasks(
+        tasks.filter((t) => t.status !== "done" && t.status !== "cancelled"),
+        "todo",
+      );
+      const completed = sortKanbanTasks(
+        tasks.filter((t) => t.status === "done" || t.status === "cancelled"),
+        "done",
+      );
+      return [...active, ...completed];
+    };
+
+    const visibleTagCounts = collectTaskTagsWithCounts(visible);
+    let tagNames: string[];
+    if (this.filter.untaggedOnly) {
+      tagNames = [];
+    } else if (this.filter.tags.length > 0) {
+      const countsMap = new Map(visibleTagCounts.map((item) => [item.tag, item.count]));
+      tagNames = [...this.filter.tags].sort((a, b) => {
+        const diff = (countsMap.get(b) ?? 0) - (countsMap.get(a) ?? 0);
+        return diff !== 0 ? diff : a.localeCompare(b);
+      });
+    } else {
+      tagNames = visibleTagCounts.map((item) => item.tag);
+    }
+
+    const untaggedTasks = visible.filter((t) => normalizeTaskTags(t.tags).length === 0);
+    const includeUntagged =
+      this.filter.untaggedOnly ||
+      (this.filter.tags.length === 0 && (untaggedTasks.length > 0 || tagNames.length === 0));
+
+    interface TagColumnSpec {
+      key: string;
+      tag: string | null;
+      label: string;
+      icon: string;
+      cls: string;
+      tasks: TaskDto[];
+    }
+
+    const tagColumns: TagColumnSpec[] = tagNames.map((tag) => ({
+      key: `tag:${tag}`,
+      tag,
+      label: `#${tag}`,
+      icon: "tag",
+      cls: "omcp-col-tag",
+      tasks: sortTagGroup(visible.filter((t) => normalizeTaskTags(t.tags).includes(tag))),
+    }));
+
+    if (includeUntagged) {
+      tagColumns.push({
+        key: "tag:__untagged__",
+        tag: null,
+        label: "Untagged",
+        icon: "inbox",
+        cls: "omcp-col-untagged",
+        tasks: sortTagGroup(untaggedTasks),
+      });
+    }
+
+    for (const col of tagColumns) {
+      const colEl = boardEl.createDiv({ cls: `omcp-col ${col.cls}` });
+      colEl.setAttr("data-col-key", col.key);
+
+      const colHeader = colEl.createDiv({ cls: "omcp-col-header" });
+      const headerLeft = colHeader.createDiv({ cls: "omcp-col-header-left" });
+      const colIcon = headerLeft.createSpan({ cls: "omcp-col-icon" });
+      setIcon(colIcon, col.icon);
+      headerLeft.createSpan({ cls: "omcp-col-title", text: col.label });
+      headerLeft.createSpan({ cls: "omcp-col-count", text: String(col.tasks.length) });
+
+      const addBtn = colHeader.createEl("button", {
+        cls: "omcp-col-add-btn",
+        attr: {
+          type: "button",
+          title: col.tag ? `Add task with #${col.tag}` : "Add untagged task",
+          "aria-label": col.tag ? `Add task with #${col.tag}` : "Add untagged task",
+        },
+      });
+      setIcon(addBtn, "plus");
+      addBtn.addEventListener("click", () => {
+        this.openColumnQuickAdd(colEl, colHeader, col.key, "todo", col.tag, true);
+      });
+
+      if (this.activeQuickAddKey === col.key) {
+        this.openColumnQuickAdd(colEl, colHeader, col.key, "todo", col.tag, false);
+      }
+
+      const listEl = colEl.createDiv({ cls: "omcp-col-list" });
+      this.wireTagDropZone(colEl, col.tag);
+
+      if (col.tasks.length === 0) {
+        listEl.createDiv({ cls: "omcp-empty-col", text: "Drop tasks here" });
+      } else {
+        for (const task of col.tasks) {
+          this.renderCard(listEl, task, spaceById, projectLabels, nowMs, col.tag);
+        }
+      }
+    }
   }
 
   private openColumnQuickAdd(
     colEl: HTMLElement,
     colHeader: HTMLElement,
+    colKey: string,
     status: TaskStatus,
+    columnTag: string | null,
     focusInput: boolean,
   ): void {
-    this.activeQuickAddStatus = status;
+    this.activeQuickAddKey = colKey;
     const existing = colEl.querySelector<HTMLElement>(".omcp-quick-add");
     if (existing) {
       const existingInput = existing.querySelector<HTMLInputElement>("input");
@@ -576,7 +899,7 @@ export class KanbanBoardView extends ItemView {
       cls: "omcp-input omcp-quick-add-input",
       attr: {
         type: "text",
-        placeholder: "Task title (Enter to add, Esc to cancel)...",
+        placeholder: "Task title (optional #tags, Enter to add)...",
       },
     });
 
@@ -584,16 +907,16 @@ export class KanbanBoardView extends ItemView {
     quickInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
-        this.activeQuickAddStatus = null;
+        this.activeQuickAddKey = null;
         quickRow.remove();
         return;
       }
       if (ev.key === "Enter" && quickInput.value.trim().length > 0 && !submitting) {
         ev.preventDefault();
         submitting = true;
-        const title = quickInput.value.trim();
+        const rawInput = quickInput.value.trim();
         quickInput.disabled = true;
-        void this.handleQuickAdd(title, status, quickInput, () => {
+        void this.handleQuickAdd(rawInput, status, columnTag, quickInput, () => {
           submitting = false;
         });
       }
@@ -601,8 +924,8 @@ export class KanbanBoardView extends ItemView {
 
     quickInput.addEventListener("blur", () => {
       if (!submitting && quickInput.value.trim().length === 0) {
-        if (this.activeQuickAddStatus === status) {
-          this.activeQuickAddStatus = null;
+        if (this.activeQuickAddKey === colKey) {
+          this.activeQuickAddKey = null;
         }
         quickRow.remove();
       }
@@ -613,7 +936,7 @@ export class KanbanBoardView extends ItemView {
     }
   }
 
-  private wireDropZone(colEl: HTMLElement, targetStatus: TaskStatus): void {
+  private wireStatusDropZone(colEl: HTMLElement, targetStatus: TaskStatus): void {
     colEl.addEventListener("dragover", (ev) => {
       ev.preventDefault();
       if (ev.dataTransfer) {
@@ -633,10 +956,49 @@ export class KanbanBoardView extends ItemView {
       colEl.removeClass("omcp-col-dragover");
       const taskId = ev.dataTransfer?.getData("text/plain") || this.draggedTaskId;
       this.draggedTaskId = null;
+      this.draggedSourceTag = null;
       if (!taskId) return;
       const task = this.tasks.find((t) => t.id === taskId);
       if (!task || task.status === targetStatus) return;
       void this.handleTransition(taskId, targetStatus);
+    });
+  }
+
+  private wireTagDropZone(colEl: HTMLElement, targetTag: string | null): void {
+    colEl.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      if (ev.dataTransfer) {
+        ev.dataTransfer.dropEffect = "move";
+      }
+      colEl.addClass("omcp-col-dragover");
+    });
+
+    colEl.addEventListener("dragleave", (ev) => {
+      if (!colEl.contains(ev.relatedTarget as Node | null)) {
+        colEl.removeClass("omcp-col-dragover");
+      }
+    });
+
+    colEl.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      colEl.removeClass("omcp-col-dragover");
+      const taskId = ev.dataTransfer?.getData("text/plain") || this.draggedTaskId;
+      const sourceTag = this.draggedSourceTag;
+      this.draggedTaskId = null;
+      this.draggedSourceTag = null;
+      if (!taskId) return;
+      if (sourceTag === targetTag) return;
+      const task = this.tasks.find((t) => t.id === taskId);
+      if (!task) return;
+      const currentNormalized = normalizeTaskTags(task.tags);
+      const nextTags = computeTagTransition(currentNormalized, sourceTag, targetTag);
+      if (
+        nextTags.length === currentNormalized.length &&
+        nextTags.every((t, i) => t === currentNormalized[i])
+      ) {
+        return;
+      }
+      void this.handleUpdateTags(taskId, nextTags);
     });
   }
 
@@ -665,6 +1027,7 @@ export class KanbanBoardView extends ItemView {
     spaceById: Map<string, SpaceDto>,
     projectLabels: Map<string, string>,
     nowMs: number,
+    sourceTag: string | null,
   ): void {
     const statusCls =
       task.status === "done" || task.status === "cancelled"
@@ -678,6 +1041,7 @@ export class KanbanBoardView extends ItemView {
 
     card.addEventListener("dragstart", (ev) => {
       this.draggedTaskId = task.id;
+      this.draggedSourceTag = sourceTag;
       card.addClass("omcp-card-dragging");
       if (ev.dataTransfer) {
         ev.dataTransfer.effectAllowed = "move";
@@ -686,6 +1050,7 @@ export class KanbanBoardView extends ItemView {
     });
     card.addEventListener("dragend", () => {
       this.draggedTaskId = null;
+      this.draggedSourceTag = null;
       card.removeClass("omcp-card-dragging");
     });
     card.addEventListener("dblclick", (ev) => {
@@ -759,6 +1124,15 @@ export class KanbanBoardView extends ItemView {
     // Footer metadata row
     const metaRow = card.createDiv({ cls: "omcp-card-meta" });
 
+    if (this.groupBy === "tag") {
+      const statusChip = metaRow.createSpan({
+        cls: `omcp-card-status-chip omcp-card-status-${task.status}`,
+        attr: { title: `Status: ${STATUS_LABELS[task.status]}` },
+      });
+      statusChip.createSpan({ cls: "omcp-card-status-dot" });
+      statusChip.createSpan({ text: STATUS_LABELS[task.status] });
+    }
+
     const due = formatDueLabel(task.due_at_ms, nowMs);
     if (due) {
       const dueChip = metaRow.createSpan({
@@ -783,12 +1157,23 @@ export class KanbanBoardView extends ItemView {
       });
     }
 
-    const { visible: visibleTags, overflow: overflowTags } = partitionVisibleTags(task.tags, 3);
+    const { visible: visibleTags, overflow: overflowTags } = partitionVisibleTags(
+      normalizeTaskTags(task.tags),
+      3,
+    );
     for (const tag of visibleTags) {
-      metaRow.createSpan({
-        cls: "omcp-tag",
+      const isTagActive = !this.filter.untaggedOnly && this.filter.tags.includes(tag);
+      const tagBtn = metaRow.createEl("button", {
+        cls: isTagActive ? "omcp-tag omcp-tag-clickable is-active" : "omcp-tag omcp-tag-clickable",
         text: `#${tag}`,
-        attr: { title: `#${tag}` },
+        attr: {
+          type: "button",
+          title: isTagActive ? `Remove #${tag} filter` : `Filter by #${tag}`,
+        },
+      });
+      tagBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.toggleTagFilter(tag);
       });
     }
     if (overflowTags.length > 0) {
@@ -843,6 +1228,10 @@ export class KanbanBoardView extends ItemView {
       });
     }
 
+    this.createQuickActionBtn(quickActions, "tag", "Manage tags", "", () => {
+      this.openQuickTagModal(task);
+    });
+
     this.createQuickActionBtn(quickActions, "pencil", "Edit task", "", () => {
       this.openTaskModal(task);
     });
@@ -859,28 +1248,49 @@ export class KanbanBoardView extends ItemView {
   }
 
   private async handleQuickAdd(
-    title: string,
+    rawInput: string,
     status: TaskStatus,
+    columnTag: string | null,
     inputEl: HTMLInputElement,
     onDone?: () => void,
   ): Promise<void> {
     try {
+      const parsed = parseQuickAddInput(rawInput);
+      if (!parsed.title) {
+        return;
+      }
+      const tags = normalizeTaskTags([
+        ...parsed.tags,
+        ...this.filter.tags,
+        ...(columnTag ? [columnTag] : []),
+      ]);
       const client = await this.plugin.ensureClient();
       await client.createTask({
-        title,
+        title: parsed.title,
         status,
         priority: this.filter.priority || "medium",
         space: this.filter.spaceId || undefined,
         project: this.filter.projectId || undefined,
+        tags: tags.length > 0 ? tags : undefined,
       });
       inputEl.value = "";
-      this.activeQuickAddStatus = null;
+      this.activeQuickAddKey = null;
       await this.plugin.refreshAllViews();
     } catch (err) {
       new Notice(`Quick add failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       inputEl.disabled = false;
       onDone?.();
+    }
+  }
+
+  private async handleUpdateTags(taskId: string, tags: string[]): Promise<void> {
+    try {
+      const client = await this.plugin.ensureClient();
+      await client.updateTask({ task_id: taskId, tags });
+      await this.plugin.refreshAllViews();
+    } catch (err) {
+      new Notice(`Tag update failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -942,6 +1352,19 @@ export class KanbanBoardView extends ItemView {
         defaultSpaceId: this.filter.spaceId || undefined,
         defaultProjectId: this.filter.projectId || undefined,
         defaultNotePath: existing ? undefined : activeFile,
+        defaultTags: !existing && !this.filter.untaggedOnly ? this.filter.tags : undefined,
+        availableTags: this.allBoardTagNames(),
+        onSaved: () => this.plugin.refreshAllViews(),
+      }).open();
+    });
+  }
+
+  private openQuickTagModal(task: TaskDto): void {
+    void this.plugin.ensureClient().then((client) => {
+      new QuickTagTaskModal(this.app, {
+        client,
+        task,
+        availableTags: this.allBoardTagNames(),
         onSaved: () => this.plugin.refreshAllViews(),
       }).open();
     });

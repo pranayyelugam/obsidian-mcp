@@ -309,6 +309,15 @@ export interface ManageRemindersOutput {
   deleted_reminder_id?: string;
 }
 
+export interface EditNoteOutput {
+  rel_path: string;
+  mode: string;
+  content_hash: string;
+  vault_hash: string;
+  size: number;
+  replacements?: number;
+}
+
 export interface McpNotificationEvent {
   method: string;
   params: Record<string, unknown>;
@@ -789,6 +798,21 @@ export abstract class BaseMcpClient {
     return this.callTool<ManageRemindersOutput>("manage_reminders", {
       action: "delete_reminder",
       reminder_id: reminderId,
+    });
+  }
+
+  editNoteReplace(params: {
+    path: string;
+    old_string: string;
+    new_string: string;
+    replace_all?: boolean;
+  }): Promise<EditNoteOutput> {
+    return this.callTool<EditNoteOutput>("edit_note", {
+      path: params.path,
+      mode: "replace",
+      old_string: params.old_string,
+      new_string: params.new_string,
+      replace_all: params.replace_all ?? false,
     });
   }
 }

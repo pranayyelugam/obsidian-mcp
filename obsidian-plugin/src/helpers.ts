@@ -678,3 +678,121 @@ export function formatWorkspaceBanner(opts: {
     cardSubtitle,
   };
 }
+
+/** Normalize a single task tag (trim, strip leading `#`, lowercase, collapse whitespace to `-`). */
+export function normalizeTag(raw: string): string {
+  const stripped = raw.trim().replace(/^[#\s]+/, "").trim();
+  if (!stripped) {
+    return "";
+  }
+  return stripped.toLowerCase().replace(/\s+/g, "-");
+}
+
+/** Normalize, filter empty, and deduplicate task tags while preserving first-seen order. */
+export function normalizeTaskTags(tags: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    const normalized = normalizeTag(raw);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+/**
+ * Parse inline `#tag` tokens out of a quick-add task string, preserving `#` inside URLs
+ * or standalone `#`. Falls back to trimmed raw text if removing tags empties the title.
+ */
+export function parseQuickAddInput(raw: string): { title: string; tags: string[] } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { title: "", tags: [] };
+  }
+
+  const extracted: string[] = [];
+  const stripped = trimmed
+    .replace(/(?:^|\s)#([a-zA-Z0-9][a-zA-Z0-9/_-]*)/g, (_match, tag: string) => {
+      extracted.push(tag);
+      return " ";
+    })
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (extracted.length === 0) {
+    return { title: trimmed, tags: [] };
+  }
+
+  return {
+    title: stripped || trimmed,
+    tags: normalizeTaskTags(extracted),
+  };
+}
+
+/** Count normalized tags across non-deleted tasks, sorted by count desc then tag asc. */
+export function collectTaskTagsWithCounts(
+  tasks: TaskDto[],
+): Array<{ tag: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const task of tasks) {
+    if (task.deleted) continue;
+    for (const tag of normalizeTaskTags(task.tags)) {
+      counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.tag.localeCompare(b.tag);
+    });
+}
+
+/** Filter tasks by selected tags (`any` or `all` match) or `untaggedOnly` mode. */
+export function filterTasksByTags(
+  tasks: TaskDto[],
+  selectedTags: string[],
+  mode: "any" | "all",
+  untaggedOnly: boolean = false,
+): TaskDto[] {
+  if (untaggedOnly) {
+    return tasks.filter((t) => normalizeTaskTags(t.tags).length === 0);
+  }
+  const normalizedSelected = normalizeTaskTags(selectedTags);
+  if (normalizedSelected.length === 0) {
+    return tasks;
+  }
+  return tasks.filter((t) => {
+    const taskTags = new Set(normalizeTaskTags(t.tags));
+    if (mode === "all") {
+      return normalizedSelected.every((tag) => taskTags.has(tag));
+    }
+    return normalizedSelected.some((tag) => taskTags.has(tag));
+  });
+}
+
+/** Compute updated task tags when dragging a card between tag columns in Group-by-Tag mode. */
+export function computeTagTransition(
+  currentTags: string[],
+  fromTag: string | null,
+  toTag: string | null,
+): string[] {
+  if (toTag === null) {
+    return [];
+  }
+  const normalizedTo = normalizeTag(toTag);
+  const normalizedCurrent = normalizeTaskTags(currentTags);
+  if (!normalizedTo) {
+    return normalizedCurrent;
+  }
+  const normalizedFrom = fromTag !== null ? normalizeTag(fromTag) : "";
+  if (normalizedFrom && normalizedFrom === normalizedTo) {
+    return normalizedCurrent;
+  }
+  const remaining = normalizedFrom
+    ? normalizedCurrent.filter((t) => t !== normalizedFrom)
+    : normalizedCurrent;
+  return normalizeTaskTags([...remaining, normalizedTo]);
+}
